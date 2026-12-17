@@ -55,6 +55,7 @@ fn count_label(text: &str) -> Option<String> {
         "file" | "files" => Some(format!("{n} 个文件")),
         "tab" | "tabs" => Some(format!("{n} 个标签页")),
         "terminal" | "terminals" => Some(format!("{n} 个终端")),
+        "matches" => Some(format!("{n} 个匹配项")),
         _ => None,
     }
 }
@@ -85,9 +86,16 @@ mod tests {
                 command.name
             );
         }
-        for label in ["Repair Herdr CN", "File", "Retry", "Settings…", "Quit", "New Tab"] {
-            assert!(LABELS.contains_key(label), "{label}");
+        for label in [
+            "Repair Herdr CN", "File", "Retry", "Settings…", "Quit", "New Tab",
+            "Next match (Enter)", "Previous match (Shift+Enter)", "Close search",
+            "Restart to install the update", "Open Updates", "What changed",
+            "Dismiss update notification", "Dismiss update error", "Core update failed",
+            "Updated to", "is ready to install", "is available",
+        ] {
+            assert!(LABELS.get(label).is_some_and(|s| !s.is_ascii()), "{label}");
         }
+        assert_eq!(count_label("17 matches").as_deref(), Some("17 个匹配项"));
         assert_eq!(tr("terminal.send"), "terminal.send");
     }
 }

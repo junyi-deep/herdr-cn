@@ -1,5 +1,11 @@
 {
   "Repair Herdr CN":"修复 Herdr CN",
+  "Find in terminal":"在终端中查找","Searching…":"正在查找…","No matches":"没有匹配项",
+  "Next match (Enter)":"下一个匹配项（Enter）","Previous match (Shift+Enter)":"上一个匹配项（Shift+Enter）",
+  "Close search":"关闭查找","reconnecting to core…":"正在重新连接 Core…",
+  "Restart to install the update":"重新启动并安装更新","Open Updates":"打开更新设置","What changed":"更新内容",
+  "Dismiss update notification":"关闭更新通知","Dismiss update error":"关闭更新错误提示",
+  "Core update failed":"Core 更新失败","Updated to":"已更新至","is ready to install":"已准备好安装","is available":"可用",
   "Incompatible running Core":"正在运行的 Core 与安装包版本不一致",
   "Incompatible Core protocol":"Core 协议不兼容",
   "Core connection failed":"本地 Core 连接失败",

@@ -31,7 +31,7 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 打开设置的更新页面。自动模式每小时检查、下载并在正常退出或主动重启时应用。仅通知模式由用户发起下载和应用。关闭模式仍可手动检查。启动时设置 `HERDR_APP_NO_UPDATE=1` 可禁用自动和手动升级。源码构建默认不自更新。
 
-在更新网络设置选择直连，或指定 HTTP 代理（例如 `http://127.0.0.1:7890`）。地址不要包含用户名或密码。单独填写用户名、密码，需要时选择可信管理员提供的 PEM 企业 CA 文件。点击“保存并测试”会验证真实签名清单，跟随 HTTPS 重定向，下载当前平台的完整更新归档并校验 SHA-256。测试会消耗与升级文件大小相当的流量，结束后删除测试文件，不安装。首个正式 Release 尚未发布时无可用清单。
+在更新网络设置选择直连，或指定 HTTP 代理（例如 `http://127.0.0.1:7890`）。地址不要包含用户名或密码。单独填写用户名、密码，需要时选择可信管理员提供的 PEM 企业 CA 文件。点击“保存并测试”会验证真实签名清单，跟随 HTTPS 重定向，下载当前平台的完整更新归档并校验 SHA-256。测试会消耗与升级文件大小相当的流量，结束后删除测试文件，不安装。
 
 - 所有更新下载统一走系统 curl，忽略用户 curl 配置、代理环境变量、NO_PROXY 和环境 CA 覆盖。直连禁用代理，手动模式指定代理并清空绕过列表，重定向只允许 HTTPS。此策略不改变终端和 Agent 的环境。
 - 配置保存在数据目录的 `update-network.json`。密码只存 macOS 钥匙串或 Windows 凭据管理器，按代理地址、用户名和随机引用绑定，通过匿名管道传给 curl。地址和用户名未变时留空密码会保留旧凭据。账户更换或点击清除将撤销旧关联。请只使用可信代理，HTTP 代理的认证链路本身没有 TLS。
@@ -96,7 +96,15 @@ Windows 安装程序采用 Inno Setup。[简体中文语言文件](../packaging/
 - Windows 可配置 `WINDOWS_CERTIFICATE_PFX`（Base64）和 `WINDOWS_CERTIFICATE_PASSWORD`。对应用、回报工具和安装程序进行 Authenticode 签名并校验。未提供时标记 unsigned。Core 保留上游二进制，两个平台均由哈希和签名清单覆盖。
 - 仅发布作业有 `contents: write`，使用自动提供的 `GITHUB_TOKEN`。建议限制推送 `v*` 的权限并保护工作流文件。仓库迁移时需同时调整 `packaging/release.py` 和 `crates/herdr-cn-update/src/lib.rs` 的仓库地址以及修复链接。
 
-在主分支更新根 Cargo.toml 的独立产品版本、Cargo.lock 和 CHANGELOG.md 的 `## [x.y.z]` 条目，核对 `upstream.json`、Core 版本及哈希、schema 迁移、API 快照和 notices 后提交。推送版本标签（例如 `git push origin v0.1.2`）触发双平台测试和打包，版本必须精确匹配。签名任务检查两个平台提交、内置 mods 树、schema 及版本一致，创建 Release 草稿，先传主文件和校验签名，最后上传清单，再转为正式最新版。重新运行可继续同标签的草稿，已公开的版本拒绝覆盖。
+在主分支更新根 Cargo.toml 的独立产品版本、Cargo.lock 和 CHANGELOG.md 的 `## [x.y.z]` 条目，核对 `upstream.json`、Core 版本及哈希、schema 迁移、API 快照和 notices 后提交。推送与产品版本精确匹配的新标签即可触发双平台测试和打包。签名任务检查两个平台提交、内置 mods 树、schema 及版本一致，创建 Release 草稿，先传主文件和校验签名，最后上传清单，再转为正式最新版。重新运行可继续同标签的草稿，已公开的版本拒绝覆盖。
+
+在完成上述版本提交后，从仓库根目录执行以下命令。标签取自已提交的产品版本，同名标签已存在时命令会停止。若托管运行器不可用，可在 Actions 中重跑失败的作业。先核对同名 Release 状态，保留已经发布的版本。
+
+```sh
+version=$(git show HEAD:Cargo.toml | python3 -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])') &&
+  git tag -a "v$version" -m "Herdr CN v$version" &&
+  git push origin "refs/tags/v$version"
+```
 
 ## 同步上游
 

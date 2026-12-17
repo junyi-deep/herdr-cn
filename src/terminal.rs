@@ -1115,7 +1115,7 @@ impl TerminalView {
         let input = if let Some(input) = self.search_input.clone() {
             input
         } else {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in terminal"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::cn::tr("Find in terminal")));
             cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     this.search_query = input.read(cx).value().to_string();
@@ -3323,19 +3323,19 @@ impl Render for TerminalView {
         let fit_view = cx.entity().downgrade();
         let selection_view = fit_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
-        let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
+        let ended = self.ended.clone().or_else(|| self.lost.then(|| crate::cn::tr("reconnecting to core…")));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
         let search_progress = self.grid.borrow().vt.search_progress();
         let search_label = if self.search_query.is_empty() {
             String::new()
         } else if !search_progress.complete {
-            if search_progress.total == 0 { "Searching…".to_owned() } else { format!("{}+", search_progress.total) }
+            if search_progress.total == 0 { crate::cn::tr("Searching…") } else { format!("{}+", search_progress.total) }
         } else if search_progress.total == 0 {
-            "No matches".to_owned()
+            crate::cn::tr("No matches")
         } else if let Some(selected) = search_progress.selected {
             format!("{} / {}", selected + 1, search_progress.total)
         } else {
-            format!("{} matches", search_progress.total)
+            crate::cn::tr(&format!("{} matches", search_progress.total))
         };
         let address = self.address.clone();
 
@@ -3634,8 +3634,7 @@ impl Render for TerminalView {
                             )
                         })
                         .child(
-                            div()
-                                .id(SharedString::from(format!("find-next-{address}")))
+                            crate::cn::control(SharedString::from(format!("find-next-{address}")), "Next match (Enter)")
                                 .debug_selector(|| "find-up".to_owned())
                                 .flex_none()
                                 .ml_1()
@@ -3654,8 +3653,7 @@ impl Render for TerminalView {
                                 .child("↑"),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("find-prev-{address}")))
+                            crate::cn::control(SharedString::from(format!("find-prev-{address}")), "Previous match (Shift+Enter)")
                                 .debug_selector(|| "find-down".to_owned())
                                 .flex_none()
                                 .ml_1()
@@ -3674,8 +3672,7 @@ impl Render for TerminalView {
                                 .child("↓"),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("find-close-{address}")))
+                            crate::cn::control(SharedString::from(format!("find-close-{address}")), "Close search")
                                 .flex_none()
                                 .ml_1()
                                 .w(px(26.0))

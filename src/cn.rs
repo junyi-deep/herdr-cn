@@ -6,6 +6,8 @@ pub mod import;
 mod real_tests;
 
 mod language;
+mod tips;
+pub use tips::control;
 use crate::{hc::Core, mods};
 use herdr_cn_runtime::Runtime;
 pub use language::activate as load_language;

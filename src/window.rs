@@ -5808,10 +5808,10 @@ impl AppWindow {
                 .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded_lg().bg(c("popover"))
                 .border_1().border_color(c("border")).text_size(settings::z(13.0)).text_color(c("foreground"))
                 .occlude().flex().items_center().gap(settings::z(8.0))
-                .child(div().id("core-update-error").flex_1().min_w_0().cursor_pointer()
+                .child(crate::cn::control("core-update-error", "Open Updates").flex_1().min_w_0().cursor_pointer()
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.settings", json!({ "section": "updates" }), w, cx)))
-                    .child(format!("herdr-core update failed: {error} · Open Updates")))
-                .child(div().id("core-update-error-dismiss").size(settings::z(24.0)).flex_none()
+                    .child(format!("{} · {error} · {}", crate::cn::tr("Core update failed"), crate::cn::tr("Open Updates"))))
+                .child(crate::cn::control("core-update-error-dismiss", "Dismiss update error").size(settings::z(24.0)).flex_none()
                     .flex().items_center().justify_center().rounded_full().cursor_pointer()
                     .text_color(c("dim")).hover(|s| s.bg(c("raised")).text_color(c("foreground"))).child("×")
                     .on_click(cx.listener(|this, _, w, cx| this.close_overlay("core-update-error", w, cx))))
@@ -5920,28 +5920,21 @@ impl Element for OverlaySlot {
 const UPDATE_PILL_HEIGHT: f32 = 34.0;
 
 impl AppWindow {
-    /// "Herdr 0.2.0 is ready · Restart": the frame's, so no layout or mod can hide it.
-    /// What's waiting, in words: the pill shows it until clicked or dismissed.
+    /// The bundled Core and app always update together.
     fn update_label() -> Option<String> {
-        let core = crate::update::core();
-        let core = core.ready.filter(|_| !core.updating && core.managed.is_none());
-        let ready = crate::update::ready();
-        let available = crate::update::available_for_notification();
-        match (ready, available, core) {
-            (Some(a), _, Some(c)) => Some(format!("Herdr {a} is ready · herdr-core {c} is available")),
-            (Some(a), _, None) => Some(format!("Herdr {a} is ready")),
-            (None, Some(a), Some(c)) => Some(format!("Herdr {a} and herdr-core {c} are available")),
-            (None, Some(a), None) => Some(format!("Herdr {a} is available")),
-            (None, None, Some(c)) => Some(format!("herdr-core {c} is available")),
-            (None, None, None) => None,
-        }
+        let (version, status) = match crate::update::ready() {
+            Some(version) => (version, "is ready to install"),
+            None => (crate::update::available_for_notification()?, "is available"),
+        };
+        Some(format!("Herdr CN {version} {}", crate::cn::tr(status)))
     }
 
     fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let app_version = crate::update::ready();
         let app_ready = app_version.is_some();
         let success = self.update_ready.is_none() && self.update_success;
-        let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", env!("CARGO_PKG_VERSION"))))?;
+        let label = self.update_ready.clone().or_else(|| success.then(|| format!("{} {}", crate::cn::tr("Updated to"), env!("CARGO_PKG_VERSION"))))?;
+        let notes = if app_ready || success { "What changed" } else { "Open Updates" };
         let dismissal = app_version.map(|v| format!("app:{v}")).unwrap_or_else(|| label.clone());
         if self.update_dismissed.as_ref() == Some(&dismissal) { return None; }
         let pill = div()
@@ -5961,8 +5954,7 @@ impl AppWindow {
             .text_size(settings::z(13.0))
             .child(div().text_color(c("foreground")).child(label.clone()))
             .when(app_ready, |pill| pill.child(
-                div()
-                    .id("update-restart")
+                crate::cn::control("update-restart", "Restart to install the update")
                     .h(settings::z(24.0))
                     .px(settings::z(10.0))
                     .flex()
@@ -5973,18 +5965,17 @@ impl AppWindow {
                     .text_color(c("accent_foreground"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(|s| s.opacity(0.9))
-                    .child("Restart")
+                    .child(crate::cn::tr("Restart"))
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.update", json!({}), w, cx))),
             ))
-            .child(div().id("update-notes").px(settings::z(6.0)).cursor_pointer().text_color(c("accent"))
-                .child(if app_ready || success { "What changed" } else { "Open Updates" })
+            .child(crate::cn::control("update-notes", notes).px(settings::z(6.0)).cursor_pointer().text_color(c("accent"))
+                .child(crate::cn::tr(notes))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if success { this.update_success = false; }
                     this.run("app.settings", json!({ "section": "updates" }), w, cx);
                 })))
             .child(
-                div()
-                    .id("update-dismiss")
+                crate::cn::control("update-dismiss", "Dismiss update notification")
                     .size(settings::z(24.0))
                     .flex()
                     .items_center()
