@@ -180,6 +180,7 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
             Err("检查或退出时无法修改 / Read-only during check or shutdown".into())
         }
         "preferences.save" => save_preferences(req),
+        "artifact.read" => read_artifact(&req).map(Value::String),
         "proxy.test" | "proxy.set" => {
             let result = crate::update::proxy(req)?;
             changed();
@@ -187,6 +188,68 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
         }
         _ => runtime()?.request(req),
     }
+}
+
+// A file reference reported by an agent is untrusted. Resolve both paths,
+// reject traversal and special files, and bound the actual read as well.
+fn read_artifact(req: &Value) -> Result<String, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 256 * 1024;
+    let error = "无法预览，请选择项目内的 UTF-8 文件（最大 256 KiB） / Expected a UTF-8 project file up to 256 KiB";
+    let root = Path::new(req["root"].as_str().ok_or(error)?);
+    let path = Path::new(req["path"].as_str().ok_or(error)?);
+    if !root.is_absolute()
+        || !root.is_dir()
+        || path
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        || (cfg!(windows) && path.to_string_lossy().contains(':'))
+    {
+        return Err(error.into());
+    }
+    let root = root.canonicalize().map_err(|_| error)?;
+    let file = root.join(path).canonicalize().map_err(|_| error)?;
+    if !file.starts_with(root) || !file.is_file() {
+        return Err(error.into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .map_err(|_| error)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error)?;
+    if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
+        return Err(error.into());
+    }
+    String::from_utf8(bytes).map_err(|_| error.into())
+}
+
+#[test]
+fn preview_stays_in_project_and_rejects_binary_or_oversize_files() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let project = root.join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(root.join("outside"), "private").unwrap();
+    std::fs::write(project.join("note"), "结果").unwrap();
+    std::fs::write(project.join("large"), vec![1; 262145]).unwrap();
+    std::fs::write(project.join("binary"), [0, 2]).unwrap();
+    let read = |path: &str| read_artifact(&json!({"root":project,"path":path}));
+    assert_eq!(read("./note").unwrap(), "结果");
+    for bad in [
+        "../outside",
+        "large",
+        "binary",
+        ".",
+        root.join("outside").to_str().unwrap(),
+    ] {
+        assert!(read(bad).is_err());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("outside"), project.join("link")).unwrap();
+        assert!(read("link").is_err());
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 pub fn prepare_update() -> Result<(), String> {
     runtime()?.prepare_update()

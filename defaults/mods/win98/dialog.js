@@ -1,3 +1,4 @@
+import { tr, zh } from "./kit.js";
 // Win98 dialogs, one overlay each: props { kind, ... }.
 //   prompt    a name: { title, text, icon, value, command: { name, args }, machines }
 //   confirm   { title, text, icon, buttons: [{ label, default, act }] }
@@ -15,7 +16,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  props, closeOverlay, run, shared, setShared, terminals, spaces, agents, updates, hc, layout, openOverlay, home, settings,
+  props, closeOverlay, run, shared, setShared, terminals, spaces, agents, updates, checking, layout, openOverlay, home, settings,
 } from "herdr";
 import {
   C, ASSETS, FONT, DOS, unit, root, win, bevel, button, field, well, label, plain, icon, programIcon, sfx, perform, etch,
@@ -38,7 +39,7 @@ const KIND_TITLE = {
 };
 
 function lines(text) {
-  return String(text ?? "")
+  return tr(text)
     .split("\n")
     .map((l) => div().child(l || " "));
 }
@@ -62,16 +63,8 @@ export default class Dialog {
     }
     if (this.kind === "confirm" || this.kind === "message") sfx(p.icon === "error" ? "chord" : p.icon === "question" ? "ding" : "ding");
     if (this.kind === "shutdown" || this.kind === "logoff") sfx("ding");
-    if ((this.kind === "prompt" && p.machines) || this.kind === "network")
-      cx.spawn(async (cx) => {
-        try {
-          const r = await hc(["machine", "ls", "--json"]);
-          this.machines = r.code === 0 ? (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary) : [];
-        } catch {}
-        cx.notify();
-      });
     if (this.kind === "screen") this.screen(cx);
-    if (this.kind === "datetime") cx.timer.every(1000, (cx) => cx.notify());
+    if (this.kind === "datetime" && !checking()) cx.timer.every(1000, (cx) => cx.notify());
   }
 
   close() {
@@ -474,7 +467,7 @@ export default class Dialog {
               .flex_1()
               .gap(u(2))
               .child("Herdr 98")
-              .child(`Version ${up?.app?.version ?? "4.10.1998"} Second Edition`)
+              .child(`${tr("Version")} ${up?.app?.version ?? "4.10.1998"} ${tr("Second Edition")}`)
               .child("Copyright \u00a9 1981-2026 The Herd Corp.")
               .child(div().h(u(6)))
               .child("This product is licensed to:")
@@ -483,8 +476,8 @@ export default class Dialog {
               .child(div().h(u(6)))
               .child(etch(u))
               .child(div().h(u(4)))
-              .child(`Terminals running:  ${n}`)
-              .child(`Agents at work:  ${a}`)
+              .child(`${tr("Terminals running")} · ${n}`)
+              .child(`${tr("Agents at work")} · ${a}`)
               .child(`herdr-core:  ${up?.core?.version ?? "?"}`)
               .child("Physical memory available to agents:  64.0 MB RAM"),
           ),
@@ -517,7 +510,7 @@ export default class Dialog {
               cx.notify();
             })
             .child(programIcon(u, t.program, 16))
-            .child(div().flex_1().truncate().child(`${t.name}${t.status ? ` (${t.status})` : ""}`))
+            .child(div().flex_1().truncate().child(`${t.name}${t.status ? ` (${tr(t.status)})` : ""}`))
             .child(div().text_color(i === this.sel ? C.selectText : C.gray).child(t.address)),
         ),
       );
@@ -635,7 +628,7 @@ export default class Dialog {
         .child(this.radio(u, "s1", "&Small Fonts (pixel perfect)", scaleNow === 1, () => setShared("win98.scale", 1)))
         .child(this.radio(u, "s2", "&Large Fonts (every pixel doubled)", scaleNow === 2, () => setShared("win98.scale", 2)))
         .child(etch(u))
-        .child(v_flex().text_color(C.gray).children(lines(`Herdr's zoom is ${settings()?.zoom ?? 1}x; Herdr 98 draws whole\npixels at any zoom.`))),
+        .child(v_flex().text_color(C.gray).children(lines(zh() ? `herdr-cn 缩放为 ${settings()?.zoom ?? 1}x。\n${tr("Herdr 98 keeps whole pixels at every zoom.")}` : `Herdr's zoom is ${settings()?.zoom ?? 1}x; Herdr 98 draws whole\npixels at any zoom.`))),
     ][this.page];
     return v_flex()
       .p(u(8))
@@ -666,7 +659,7 @@ export default class Dialog {
     for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
     const cal = v_flex()
       .bg(C.white)
-      .child(h_flex().bg(C.gray).text_color(C.white).children(["S", "M", "T", "W", "T", "F", "S"].map((x) => div().w(u(22)).flex().justify_center().child(x))))
+      .child(h_flex().bg(C.gray).text_color(C.white).children((zh() ? [..."日一二三四五六"] : ["S", "M", "T", "W", "T", "F", "S"]).map((x) => div().w(u(22)).flex().justify_center().child(x))))
       .children(
         weeks.map((w) =>
           h_flex().children(
@@ -683,8 +676,8 @@ export default class Dialog {
           ),
         ),
       );
-    const month = d.toLocaleDateString("en-US", { month: "long" });
-    const time = d.toLocaleTimeString("en-US");
+    const month = zh() ? (mo+1)+"月" : d.toLocaleDateString("en-US", { month: "long" });
+    const time = zh() ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(v=>String(v).padStart(2,"0")).join(":") : d.toLocaleTimeString("en-US");
     const offset = -d.getTimezoneOffset();
     const offsetHours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
     const offsetMinutes = String(Math.abs(offset) % 60).padStart(2, "0");
@@ -704,7 +697,7 @@ export default class Dialog {
           )
           .child(v_flex().gap(u(6)).items_center().child(clockFace(u, d)).child(field(u, div().w(u(90)).flex().justify_center().child(time)))),
       )
-      .child(div().child(`Time zone: ${timeZone}`))
+      .child(div().child(`${tr("Time zone")} · ${timeZone}`))
       .child(this.buttons(u, [this.btn(u, "ok", "OK", () => this.close(), { default: true }), this.btn(u, "cancel", "Cancel", () => this.close())], "end"));
   }
 
@@ -763,7 +756,7 @@ export default class Dialog {
     }));
     items.push({ label: "Control Panel", icon: "control", act: { run: ["app.settings", {}] } });
     items.push({ label: "Printers", icon: "printer", act: { dialog: { kind: "message", title: "Printers", icon: "error", text: "There are no printers installed.\nPrinting a terminal is a choice, not a feature." } } });
-    return this.explorer(u, items, `${items.length} object(s)`);
+    return this.explorer(u, items, zh() ? `${items.length} 个对象` : `${items.length} object(s)`);
   }
 
   renderNetwork(u) {
@@ -776,7 +769,7 @@ export default class Dialog {
         act: { dialog: { kind: "prompt", title: `New Space on ${m.name}`, text: `Type a name for the new space on ${m.name}:`, icon: "netdrive", command: { name: "space.new", args: { machine: m.name } } } },
       })),
     ];
-    return this.explorer(u, items, `${items.length} object(s)`);
+    return this.explorer(u, items, zh() ? `${items.length} 个对象` : `${items.length} object(s)`);
   }
 
   renderWelcome(u) {
@@ -896,7 +889,7 @@ export default class Dialog {
         network: () => this.renderNetwork(u),
         bin: () => this.renderBin(u),
         welcome: () => this.renderWelcome(u),
-      }[this.kind]?.() ?? div().p(u(10)).child(`Unknown dialog ${this.kind}`);
+      }[this.kind]?.() ?? div().p(u(10)).child(`${tr("Unknown dialog")} ${this.kind}`);
     const explorerish = ["mycomputer", "network", "bin"].includes(this.kind);
     const iconFor = { mycomputer: "computer", network: "network", bin: "bin", display: "display", run: "run", taskman: "taskman", datetime: "clock" }[this.kind];
     return root(

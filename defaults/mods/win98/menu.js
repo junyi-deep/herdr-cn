@@ -1,3 +1,4 @@
+import { plain } from "./kit.js";
 // A Win98 popup menu: props { items, parents, start }. Hover opens
 // submenus to the right; a choice closes the whole chain and acts.
 // The Start menu (start: true) has big rows and the Herdr98 banner.
@@ -151,7 +152,7 @@ export default class Menu {
           .when(Boolean(it.icon) && !it.checked && !it.radio, (el) => el.child(icon(u, it.icon, 16)))
           .when(Boolean(it.img) && !it.icon, (el) => el.child(image(it.img).w(u(16)).h(u(16))));
     return h_flex()
-      .id(`mi-${i}`)
+      .id(`mi-${i}`).role("button").accessibility_label(plain(it.label)).tooltip(plain(it.label))
       .h(u(h))
       .w_full()
       .items_center()

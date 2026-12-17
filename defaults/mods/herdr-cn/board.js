@@ -1,4 +1,4 @@
-import { run, panes, props, closeOverlay } from "herdr";
+import { cn, run, panes, props, closeOverlay } from "herdr";
 import { row, column, text, title, label, block, line, button, badge, choices, fields, values, field, time } from "./controls.js";
 
 const events = ["dispatch","progress","result","review","approve","changes","question","answer","message","received","processed","event","error"];
@@ -7,7 +7,40 @@ const attention = state => ["failed","interrupted"].includes(state);
 const identity = (t,id) => ["user","system"].includes(id) ? t.state(id) : id;
 const retryWarning = "Inspect the terminal before retrying. An earlier attempt may already have changed files or submitted a commit.";
 
+// References are untrusted reporter text. Show one relative path per line. Only a
+// click reaches the host, which verifies containment and applies the file size limit.
+function artifactPaths(refs) {
+  const paths = refs.split(/\r?\n/).map(line => line.trim().replaceAll("\\","/").replace(/^\.\//,""));
+  return [...new Set(paths.filter(path => path.length <= 512 && path.includes(".")
+    && path.split("/").every(part => /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(part) && !/[. ]$/.test(part))))].slice(0,20);
+}
+
 export const board = {
+  artifacts(t,m,task) {
+    const {l} = t;
+    const author = m.crew.members.find(member => member.id === task.member);
+    const root = author?.worktree || author?.cwd || m.project;
+    const paths = root ? artifactPaths(task.artifacts) : [];
+    const preview = this.preview;
+    return column().child(line(t,l("Artifacts"),task.artifacts))
+      .child(row().child(button(t,"copy-artifacts",l("Copy"),cx => this.copy(cx,task.artifacts),"plain"))
+        .children(paths.map((path,i) => button(t,"preview-"+i,path,() => {
+          this.clear();
+          this.preview = null;
+          if (preview?.path === path) return;
+          try {
+            const body = cn({op:"artifact.read",root,path});
+            if (typeof body !== "string" || body.includes("\0")) return this.fail("Cannot preview this text file.");
+            this.preview = {path,body:body.slice(0,12000),truncated:body.length > 12000};
+          } catch (e) { this.error = String(e.message ?? e); }
+        },preview?.path === path ? "on" : "","file-text",
+        l(preview?.path === path ? "Hide" : "Preview file")+" · "+path))))
+      .when(!!preview && paths.includes(preview.path),el => el.child(column().bg(t.background).rounded(6).p(9)
+        .child(label(t,preview.path))
+        .child(text(preview.body,t.foreground))
+        .when(preview.truncated,el => el.child(label(t,l("Preview truncated"))))));
+  },
+
   history(t) {
     const {l} = t;
     return column()
@@ -81,8 +114,7 @@ export const board = {
         .when(task.session, el => el.child(line(t,l("Session"),task.session)))
         .when(task.result, el => el.child(line(t,l("Result"),task.result)))
         .when(task.verification, el => el.child(line(t,l("Verification"),task.verification)))
-        .when(task.artifacts, el => el.child(line(t,l("Artifacts"),task.artifacts))
-          .child(button(t,"copy-artifacts",l("Copy"),cx => this.copy(cx,task.artifacts),"plain")))
+        .when(task.artifacts, el => el.child(this.artifacts(t,m,task)))
         .when(!closed(m.state), el => el.child(row()
           .child(button(t,"message",l("New message"),() => this.compose(task),"","square-pen"))
           .when(editable, el => el

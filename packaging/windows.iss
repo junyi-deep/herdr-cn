@@ -34,7 +34,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\target\cn-package\herdr-cn\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{userprograms}\Herdr CN"; Filename: "{app}\herdr-app.exe"; WorkingDir: "{userprofile}"
+Name: "{userprograms}\Herdr CN"; Filename: "{app}\herdr-app.exe"; WorkingDir: "{%USERPROFILE}"
 
 [Run]
-Filename: "{app}\herdr-app.exe"; WorkingDir: "{userprofile}"; Description: "Herdr CN"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\herdr-app.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Herdr CN"; Flags: nowait postinstall skipifsilent

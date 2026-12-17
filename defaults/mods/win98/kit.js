@@ -7,7 +7,11 @@
 
 import { div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { settings, shared, setShared, playSound, run, layout, openOverlay, closeOverlay, exec, window as appWindow } from "herdr";
+import { cn, settings, shared, setShared, playSound, run, layout, openOverlay, closeOverlay, exec, window as appWindow } from "herdr";
+
+// Translate before splitting accelerator labels, leaving keyboard mnemonics intact.
+export const tr = value => typeof cn === "function" ? cn({op:"translate",text:String(value ?? "")}) : String(value ?? "");
+export const zh = () => typeof cn === "function" && cn({op:"preferences"}).locale === "zh-CN";
 
 export const C = {
   face: "#c0c0c0",
@@ -54,7 +58,7 @@ export function unit() {
 
 /** A label in the Win98 font. `&File` underlines the F (its access key). */
 export function label(text, o = {}) {
-  const s = String(text ?? "");
+  const s = tr(text);
   const amp = o.noAccess ? -1 : s.indexOf("&");
   let el;
   if (amp >= 0 && amp < s.length - 1) {
@@ -71,7 +75,7 @@ export function label(text, o = {}) {
 }
 
 export function plain(text) {
-  return String(text ?? "").replace(/&(.)/, "$1");
+  return tr(text).replace(/&(.)/, "$1");
 }
 
 /** The root of every role: Win98 font, size and text color. */
@@ -160,7 +164,8 @@ export function button(u, id, content, onClick, o = {}) {
   if (o.w) b = b.w(u(o.w));
   if (o.minW) b = b.min_w(u(o.minW));
   if (o.h) b = b.h(u(o.h));
-  if (o.tooltip) b = b.tooltip(o.tooltip);
+  const tip = o.tooltip || (typeof content === "string" ? plain(content) : null);
+  if (tip) b = b.role("button").accessibility_label(tip).tooltip(tip);
   b = b.on_mouse_down("left", (e, cx) => {
     cx.stop_propagation();
     o.onDown?.(e, cx);
@@ -234,7 +239,7 @@ export function control(u, id, kind, onClick, tooltip) {
     w: 16,
     h: 14,
     pad: [0, 0],
-    tooltip,
+    tooltip: tooltip || ({min:"Minimize",max:"Maximize",restore:"Restore",close:"Close",help:"Help"})[kind],
   }).flex_none();
 }
 
@@ -334,7 +339,7 @@ export function menuSize(items, start = false) {
       continue;
     }
     rows++;
-    longest = Math.max(longest, plain(it.label).length);
+    longest = Math.max(longest, plain(it.label).replace(/[^\x00-\x7f]/g,"xx").length);
     keys = Math.max(keys, (it.shortcut ?? "").length);
   }
   const row = start ? MENU.startRow : MENU.row;

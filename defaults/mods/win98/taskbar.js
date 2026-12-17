@@ -1,3 +1,4 @@
+import { tr, zh } from "./kit.js";
 // The taskbar: Start, Quick Launch, the shown space's tabs as windows (the
 // shown one pressed in; click it to minimize = settle), open games, and the
 // tray: agents, the speaker, the clock. It also owns the layout's key
@@ -36,12 +37,14 @@ function lead(all, tab) {
 function clock(d) {
   let h = d.getHours();
   const m = String(d.getMinutes()).padStart(2, "0");
+  if (zh()) return String(h).padStart(2,"0")+":"+m;
   const pm = h >= 12;
   h = h % 12 || 12;
   return `${h}:${m} ${pm ? "PM" : "AM"}`;
 }
 
 function longDate(d) {
+  if (zh()) return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日`;
   return d.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
 }
 
@@ -132,7 +135,7 @@ export default class Taskbar {
       case "new_tab":
         return openDialog("prompt", { title: "New Tab", text: "Type a name for the new tab:", icon: "dos", command: { name: "tab.new", args: {} } });
       case "new_space":
-        return openDialog("prompt", { title: "New Space", text: "Type a name for the new space:", icon: "folder", machines: true, command: { name: "space.new", args: {} } });
+        return openDialog("prompt", { title: "New Space", text: "Type a name for the new space:", icon: "folder", command: { name: "space.new", args: {} } });
       case "rename_tab":
         if (tab) openDialog("prompt", { title: "Rename", text: "Type a new name for this tab:", icon: "rename", value: tab.name, command: { name: "tab.rename", args: { id: tab.id } } });
         return;
@@ -167,7 +170,6 @@ export default class Taskbar {
       case "sol":
         return setApp(c, "open");
       case "mycomputer":
-      case "network":
       case "bin":
       case "datetime":
       case "logoff":
@@ -212,6 +214,7 @@ export default class Taskbar {
       act: { run: ["layout.switch", { name }] },
     }));
     return [
+      { label: "Missions and crews", icon: "programs", act: { run: ["mod.open", { name: "herdr-cn" }] } },
       { label: "Herdr Update", icon: "update", act: { run: ["app.settings", { section: "updates" }] } },
       { sep: true },
       {
@@ -233,7 +236,7 @@ export default class Taskbar {
           },
           { label: "Agents", icon: "programs", sub: agentItems.length ? agentItems : [{ label: "(Empty)", disabled: true }] },
           { label: "DOS Prompt", icon: "dos", act: { run: ["tab.new", { name: "DOS Prompt" }] } },
-          { label: "New Space...", icon: "folder", act: { dialog: { kind: "prompt", title: "New Space", text: "Type a name for the new space:", icon: "folder", machines: true, command: { name: "space.new", args: {} } } } },
+          { label: "New Space...", icon: "folder", act: { dialog: { kind: "prompt", title: "New Space", text: "Type a name for the new space:", icon: "folder", command: { name: "space.new", args: {} } } } },
         ],
       },
       { label: "&Spaces", icon: "documents", sub: spaceItems.length ? spaceItems : [{ label: "(Empty)", disabled: true }] },
@@ -258,7 +261,7 @@ export default class Taskbar {
       { label: "&Help", icon: "help", act: { run: ["app.help", {}] } },
       { label: "&Run...", icon: "run", act: { dialog: { kind: "run" } } },
       { sep: true },
-      { label: `&Log Off ${userName()}...`, icon: "logoff", act: { dialog: { kind: "logoff" } } },
+      { label: zh() ? tr("&Log Off")+" "+userName()+"…" : `&Log Off ${userName()}...`, icon: "logoff", act: { dialog: { kind: "logoff" } } },
       { label: "Sh&ut Down...", icon: "shutdown", act: { dialog: { kind: "shutdown" } } },
     ];
   }
@@ -407,7 +410,7 @@ export default class Taskbar {
           .id(`tray-${a.address}`)
           .relative()
           .flex_none()
-          .tooltip(`${a.program?.name ?? a.app ?? "Agent"}: ${a.status} - ${a.space_name} \\ ${a.tab_name}`)
+          .tooltip(`${a.program?.name ?? a.app ?? "Agent"}: ${tr(a.status)} - ${a.space_name} \\ ${a.tab_name}`)
           .on_click(() => run("agent.focus", { terminal: a.address }))
           .child(programIcon(u, a.program, 16))
           .when(Boolean(badge), (el) =>
@@ -468,6 +471,7 @@ export default class Taskbar {
       null,
       {
         toggled: startOpen,
+        tooltip: "Show the Start menu",
         pad: [0, 3],
         h: 22,
         onDown: (e) => {
@@ -520,7 +524,7 @@ export function closeTabAsk(s, tab) {
   return {
     title: "Close Tab",
     icon: "warning",
-    text: `Are you sure you want to close '${tab.name}'?\nIts programs will be ended.`,
+    text: zh() ? tab.name+"\n"+tr("Confirm closure of this tab")+"\n"+tr("Its programs will be ended.") : `Are you sure you want to close '${tab.name}'?\nIts programs will be ended.`,
     buttons: [
       { label: "&Yes", default: true, act: { run: ["tab.close", { id: tab.id }] } },
       { label: "&No" },
@@ -532,7 +536,7 @@ export function closeSpaceAsk(s) {
   return {
     title: "Confirm Folder Delete",
     icon: "warning",
-    text: `Are you sure you want to close the space '${s.name}' and all its tabs?\nEvery program in it will be ended.`,
+    text: zh() ? s.name+"\n"+tr("Confirm closure of this space")+"\n"+tr("Its programs will be ended.") : `Are you sure you want to close the space '${s.name}' and all its tabs?\nEvery program in it will be ended.`,
     buttons: [
       { label: "&Yes", default: true, act: { run: ["space.close", { id: s.id, confirmed: true }] } },
       { label: "&No" },

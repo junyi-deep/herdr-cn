@@ -729,12 +729,18 @@ fn relaunch_exe(root: Option<PathBuf>, expected: Option<&str>) -> Option<PathBuf
 #[cfg(windows)]
 fn relaunch_expected(expected: Option<&str>) -> bool {
     let Some(exe) = relaunch_exe(root(), expected) else { return false };
-    let exe = exe.to_string_lossy().replace('\'', "''");
+    // Windows PowerShell Start-Process expects an ordinary drive path.
+    // Pass it as data, never as interpolated PowerShell source.
+    let exe = exe.to_string_lossy();
+    let exe = exe.strip_prefix(r"\\?\")
+        .filter(|s| s.as_bytes().get(1..3) == Some(b":\\"))
+        .unwrap_or(&exe);
     let script = format!(
-        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process '{exe}'",
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath $env:HERDR_CN_RELAUNCH_PATH",
         std::process::id()
     );
     let mut command = crate::spawn::command(system(r"WindowsPowerShell\v1.0\powershell"));
+    command.env("HERDR_CN_RELAUNCH_PATH", exe);
     if let Some(expected) = expected {
         command.env("HERDR_APP_UPDATE_EXPECTED", expected);
     }
@@ -837,6 +843,10 @@ pub fn restart_bundled() -> Result<(), String> {
     Ok(())
 }
 
+fn matches_update(marker: &serde_json::Value, owner: &str) -> bool {
+    marker["to"] == env!("CARGO_PKG_VERSION") && !owner.is_empty() && marker["core_id"] == owner
+}
+
 /// Only called after the host has validated Core and opened/migrated the
 /// scheduler database. Never roll old code onto a newer database automatically.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
@@ -844,17 +854,21 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
     let Some(owner) = connected.hello["core"]["id"].as_str() else {
         return;
     };
-    let _ = OWNER.set(owner.to_owned());
-    if !marker().exists() {
+    let owner = owner.to_owned();
+    if matches!(marker().try_exists(), Ok(false)) {
+        let _ = OWNER.set(owner);
         return;
     }
     std::thread::spawn(move || {
-        if !connected
+        let expected = std::fs::read(marker()).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .is_some_and(|record| matches_update(&record, &owner));
+        if !expected || !connected
             .call("server.status", serde_json::json!({}))
             .is_ok_and(|s| s["version"] == crate::core_bin::PIN && s["core"]["id"] == connected.hello["core"]["id"])
         {
             UPDATER.state.lock().unwrap().error =
-                Some("升级后 Core 健康检查失败，已保留旧版本 / Core health check failed. Previous version retained".into());
+                Some("升级版本或 Core 健康检查失败，已保留旧版本 / Update health check failed. Previous version retained".into());
             return;
         }
         let old = beside(&root, ".old");
@@ -863,13 +877,26 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
         {
             tracing::warn!("Waiting for old program handles to close: {err}");
         }
-        let _ = std::fs::remove_file(marker());
+        if std::fs::remove_file(marker()).is_ok() {
+            let _ = OWNER.set(owner);
+        } else {
+            UPDATER.state.lock().unwrap().error = Some("升级记录无法清理，请检查目录权限 / Cannot clear upgrade marker. Check permissions".into());
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_or_foreign_core_never_authorizes_cleanup() {
+        let record = serde_json::json!({"to":env!("CARGO_PKG_VERSION"),"core_id":"mine"});
+        assert!(matches_update(&record, "mine"));
+        assert!(!matches_update(&record, "another"));
+        assert!(!matches_update(&serde_json::json!({"to":"1.2.3-other","core_id":"mine"}), "mine"));
+        assert!(!matches_update(&serde_json::json!({}), "mine"));
+    }
 
     #[test]
     fn no_update_env_matches_package_manager_values() {

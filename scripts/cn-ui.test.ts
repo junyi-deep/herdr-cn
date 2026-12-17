@@ -42,6 +42,7 @@ function bridge(req:any) {
     case "preferences": return {...prefs};
     case "preferences.save": return {...prefs,...req};
     case "snapshot": return structuredClone(data);
+    case "artifact.read": return "preview body";
     case "proxy.get": return {...proxy};
     case "proxy.set": if(failure) throw Error(failure); return {...proxy,authenticated:!!req.password};
     case "proxy.test": proxy.testing=true;return proxy;
@@ -241,4 +242,20 @@ test("create paused to attach an existing session before the first assignment",(
   f.rows[0].input.title.ref.set_value("A");
   click("form-paused");
   expect(sent("create")[0].paused).toBeTrue();
+});
+
+test("artifacts stay inert until a user selects a scoped relative file",()=>{
+  mission();
+  data.mission.project="/tmp/project";
+  data.tasks[0]={...task,artifacts:"../secret.txt\n/tmp/private.md\nC:\\secret.md\nsha:abcdef\ndocs/说明.md\ndocs/说明.md"};
+  click("detail-T1");
+  const previewButtons = [...draw().buttons.keys()].filter(key=>key.startsWith("cn-preview-"));
+  expect(previewButtons).toEqual(["cn-preview-0"]);
+  expect(sent("artifact.read")).toHaveLength(0);
+  click("preview-0");
+  expect(sent("artifact.read")).toEqual([{op:"artifact.read",path:"docs/说明.md",root:"/tmp/project"}]);
+  expect(draw().labels).toContain("preview body");
+  click("preview-0");
+  expect(draw().labels).not.toContain("preview body");
+  expect(sent("artifact.read")).toHaveLength(1);
 });

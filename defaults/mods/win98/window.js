@@ -1,3 +1,4 @@
+import { tr } from "./kit.js";
 // A pane's title bar (the layout's pane header): the focused pane's is blue,
 // the others gray. _ minimizes the tab to the taskbar (settle), [] maximizes
 // the pane (zoom), x closes it. Double-click maximizes; right-click is the
@@ -11,7 +12,7 @@ export function paneTitle(p) {
   if (!p) return "";
   if (p.mod) return p.title || p.mod;
   const prog = p.program;
-  if (!prog || prog.shell) return `DOS Prompt - ${dosPath(p.cwd, home())}`;
+  if (!prog || prog.shell) return `${tr("DOS Prompt")} - ${dosPath(p.cwd, home())}`;
   const t = (p.title ?? "").trim();
   return t && t !== prog.name ? `${prog.name} - ${t}` : `${prog.name} - ${dosPath(p.cwd, home())}`;
 }

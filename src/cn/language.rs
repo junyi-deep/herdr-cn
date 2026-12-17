@@ -31,6 +31,9 @@ pub fn tr(text: &str) -> String {
         if let Some(label) = LABELS.get(text) {
             return label.clone();
         }
+        if let Some(label) = count_label(text) {
+            return label;
+        }
         if text.trim() != text
             && let Some(label) = LABELS.get(text.trim())
         {
@@ -38,6 +41,22 @@ pub fn tr(text: &str) -> String {
         }
     }
     text.to_owned()
+}
+
+fn count_label(text: &str) -> Option<String> {
+    let number = text.strip_prefix("· ").unwrap_or(text);
+    let (n, tail) = number.split_once(' ')?;
+    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    match tail {
+        "agent" | "agents" => Some(format!("{n} 个智能体")),
+        "need you" | "needs you" => Some(format!("· {n} 个待处理")),
+        "file" | "files" => Some(format!("{n} 个文件")),
+        "tab" | "tabs" => Some(format!("{n} 个标签页")),
+        "terminal" | "terminals" => Some(format!("{n} 个终端")),
+        _ => None,
+    }
 }
 
 pub fn command_description(name: &str, original: &str) -> String {
@@ -54,6 +73,9 @@ mod tests {
     use super::*;
     #[test]
     fn translation_coverage() {
+        assert_eq!(count_label("· 2 need you").as_deref(), Some("· 2 个待处理"));
+        assert_eq!(count_label("1 agent").as_deref(), Some("1 个智能体"));
+        assert_eq!(count_label("project files"), None);
         for command in crate::commands::COMMANDS {
             assert!(
                 COMMANDS

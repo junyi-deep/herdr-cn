@@ -177,6 +177,8 @@ pub fn fill_path() {
     if let Some(path) = merged_path(login_shell_path().as_deref(), &usual_dirs(&home)[..3], &current) {
         // SAFETY: called at startup, before other threads read the environment.
         unsafe { std::env::set_var("PATH", path) };
+        // A login shell may also have placed the global hc before our helper.
+        use_core(bundled());
     }
 }
 

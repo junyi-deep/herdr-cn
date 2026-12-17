@@ -1,3 +1,4 @@
+import { tr, zh } from "./kit.js";
 // The desktop's icons, down the left edge of the teal: My Computer, the
 // Recycle Bin, every space as a folder (the shown one selected, its agents'
 // state as a badge), the games, Network Neighborhood. One click opens (Win98's
@@ -19,7 +20,7 @@ export default class Desktop {
     const on = o.selected ?? this.sel === key;
     const badge = o.badge;
     return v_flex()
-      .id(`dk-${key}`)
+      .id(`dk-${key}`).role("button").accessibility_label(text).tooltip(text)
       .flex_none()
       .w(u(76))
       .pt(u(4))
@@ -84,7 +85,7 @@ export default class Desktop {
           open: () => run("space.select", { id: s.id }),
           menu: () => [
             { label: "&Open", bold: true, act: { run: ["space.select", { id: s.id }] } },
-            { label: "New &Tab...", act: { dialog: { kind: "prompt", title: "New Tab", text: `Type a name for the new tab in '${s.name}':`, icon: "dos", command: { name: "tab.new", args: { space: s.id } } } } },
+            { label: "New &Tab...", act: { dialog: { kind: "prompt", title: "New Tab", text: zh() ? tr("New tab in")+" · "+s.name+"\n"+tr("Enter the new tab name.") : `Type a name for the new tab in '${s.name}':`, icon: "dos", command: { name: "tab.new", args: { space: s.id } } } } },
             { sep: true },
             { label: "Re&name", act: { dialog: { kind: "prompt", title: "Rename", text: "Type a new name for this space:", icon: "folder", value: s.name, command: { name: "space.rename", args: { id: s.id } } } } },
             { label: "&Delete", act: { dialog: { kind: "confirm", ...closeSpaceAsk(s) } } },
@@ -94,9 +95,9 @@ export default class Desktop {
               act: {
                 dialog: {
                   kind: "message",
-                  title: `${s.name} Properties`,
+                  title: zh() ? s.name+" · "+tr("Space properties") : `${s.name} Properties`,
                   icon: "folder",
-                  text: `Type:  Space\nLocation:  ${s.machine ?? "This computer"}\nFolder:  ${s.folder || "~"}\nBranch:  ${s.branch ?? "(none)"}\nContains:  ${s.tabs.length} tab(s)\nStatus:  ${s.status ?? "idle"}`,
+                  text: zh() ? [tr("Space"),tr("Location")+" · "+(s.machine ?? tr("This computer")),tr("Folder")+" · "+(s.folder || "~"),tr("Branch")+" · "+(s.branch ?? tr("(none)")),tr("Tabs")+" · "+s.tabs.length,tr("Status")+" · "+tr(s.status ?? "idle")].join("\n") : `Type:  Space\nLocation:  ${s.machine ?? "This computer"}\nFolder:  ${s.folder || "~"}\nBranch:  ${s.branch ?? "(none)"}\nContains:  ${s.tabs.length} tab(s)\nStatus:  ${s.status ?? "idle"}`,
                 },
               },
             },
@@ -105,7 +106,7 @@ export default class Desktop {
       ),
       this.item(u, "mines", "mines", "Mines", { open: () => perform({ app: "mines" }) }),
       this.item(u, "sol", "sol", "Solitaire", { open: () => perform({ app: "sol" }) }),
-      this.item(u, "net", "network", "Network Neighborhood", { open: () => openDialog("network", {}) }),
+      this.item(u, "missions", "programs", "Missions", { open: () => run("mod.open", { name: "herdr-cn" }) }),
     ];
     return root(
       u,
@@ -133,7 +134,7 @@ export default class Desktop {
             {
               label: "Ne&w",
               sub: [
-                { label: "&Space...", icon: "folder", act: { dialog: { kind: "prompt", title: "New Space", text: "Type a name for the new space:", icon: "folder", machines: true, command: { name: "space.new", args: {} } } } },
+                { label: "&Space...", icon: "folder", act: { dialog: { kind: "prompt", title: "New Space", text: "Type a name for the new space:", icon: "folder", command: { name: "space.new", args: {} } } } },
                 { label: "&Tab...", icon: "dos", act: { dialog: { kind: "prompt", title: "New Tab", text: "Type a name for the new tab:", icon: "dos", command: { name: "tab.new", args: {} } } } },
               ],
             },

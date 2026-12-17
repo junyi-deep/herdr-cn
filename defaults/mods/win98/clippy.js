@@ -1,3 +1,4 @@
+import { tr, zh } from "./kit.js";
 // The Office Assistant, floating over the desktop. When an agent needs you
 // (blocked) or finished while you looked away (done), it pops a balloon that
 // takes you there. Click it for a tip. Display Properties (or its balloon)
@@ -43,7 +44,7 @@ export default class Clippy {
     if (a) {
       const name = a.program?.name ?? a.app ?? "Your agent";
       const where = `'${a.space_name} \\ ${a.tab_name}'`;
-      const text =
+      const text = zh() ? [tr(name),where,tr(a.status === "blocked" ? "Agent awaiting input" : "Agent finished"),"",tr("Show details?")].join("\n") :
         a.status === "blocked"
           ? `It looks like ${name} in\n${where} is waiting for you.\n\nWould you like help?`
           : `It looks like ${name} finished\nin ${where}.\n\nWant to see what it did?`;
@@ -68,7 +69,7 @@ export default class Clippy {
     }
     const clip = own(
       div()
-        .id("clippy")
+        .id("clippy").role("button").accessibility_label("Office Assistant").tooltip(this.tip === null ? "Show a tip" : "Close tip")
         .relative()
         .flex_none()
         .cursor_pointer()
@@ -102,7 +103,7 @@ export default class Clippy {
       .rounded(u(8))
       .child(
         v_flex().children(
-          String(text)
+          tr(text)
             .split("\n")
             .map((l) => div().child(l || " ")),
         ),
@@ -114,7 +115,7 @@ export default class Clippy {
             actions.map(([t, fn], i) =>
               own(
                 h_flex()
-                  .id(`clip-${i}`)
+                  .id(`clip-${i}`).role("button").accessibility_label(t).tooltip(t)
                   .gap(u(5))
                   .items_center()
                   .cursor_pointer()

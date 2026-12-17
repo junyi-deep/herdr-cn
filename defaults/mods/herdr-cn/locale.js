@@ -1,5 +1,6 @@
 // Translate application labels only. Content from a terminal, user or reporter is never translated.
 const zh = {
+  "Preview file": "预览文件", "Preview truncated": "仅显示文件开头", "Cannot preview this text file.": "无法预览该文本文件。",
   "Create paused": "创建并暂停", "Link existing terminals before dispatch": "在首次派发前关联已有终端",
   "Current folder": "当前目录", "No executable selected": "未配置可执行文件",
   "The CLI manages sign-in. A detected executable does not confirm the account is ready.": "请在相应 CLI 中完成登录。检测到可执行文件不代表已登录。",

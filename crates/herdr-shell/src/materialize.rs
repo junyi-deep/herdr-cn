@@ -831,7 +831,7 @@ fn materialize_node(
                     _ => None,
                 });
         }
-        if behavior.tooltip.is_some() && !behavior.disabled && behavior.on_click.is_some()
+        if TRANSLATOR.get().is_some() && behavior.tooltip.is_some() && !behavior.disabled && behavior.on_click.is_some()
             && behavior.tab_stop != Some(false) && behavior.focus_handle.is_none() {
             behavior.tab_index.get_or_insert(0);
         }

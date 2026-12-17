@@ -85,7 +85,7 @@ export default class Workbench extends View {
     this.clear();
     this.releaseForm();
     this.mode = mode;
-    this.taskId = this.expanded = null;
+    this.taskId = this.expanded = this.preview = null;
     this.filter = false;
     this.query = defaults();
     this.scroll.scroll_to_item(0);
