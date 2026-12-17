@@ -96,7 +96,7 @@ Windows 安装程序采用 Inno Setup。[简体中文语言文件](../packaging/
 - Windows 可配置 `WINDOWS_CERTIFICATE_PFX`（Base64）和 `WINDOWS_CERTIFICATE_PASSWORD`。对应用、回报工具和安装程序进行 Authenticode 签名并校验。未提供时标记 unsigned。Core 保留上游二进制，两个平台均由哈希和签名清单覆盖。
 - 仅发布作业有 `contents: write`，使用自动提供的 `GITHUB_TOKEN`。建议限制推送 `v*` 的权限并保护工作流文件。仓库迁移时需同时调整 `packaging/release.py` 和 `crates/herdr-cn-update/src/lib.rs` 的仓库地址以及修复链接。
 
-在主分支更新根 Cargo.toml 的独立产品版本、Cargo.lock 和 CHANGELOG.md 的 `## [x.y.z]` 条目，核对 `upstream.json`、Core 版本及哈希、schema 迁移、API 快照和 notices 后提交。推送版本标签（例如 `git push origin v0.1.1`）触发双平台测试和打包，版本必须精确匹配。签名任务检查两个平台提交、内置 mods 树、schema 及版本一致，创建 Release 草稿，先传主文件和校验签名，最后上传清单，再转为正式最新版。重新运行可继续同标签的草稿，已公开的版本拒绝覆盖。
+在主分支更新根 Cargo.toml 的独立产品版本、Cargo.lock 和 CHANGELOG.md 的 `## [x.y.z]` 条目，核对 `upstream.json`、Core 版本及哈希、schema 迁移、API 快照和 notices 后提交。推送版本标签（例如 `git push origin v0.1.2`）触发双平台测试和打包，版本必须精确匹配。签名任务检查两个平台提交、内置 mods 树、schema 及版本一致，创建 Release 草稿，先传主文件和校验签名，最后上传清单，再转为正式最新版。重新运行可继续同标签的草稿，已公开的版本拒绝覆盖。
 
 ## 同步上游
 

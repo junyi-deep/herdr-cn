@@ -117,7 +117,8 @@ def mac_bundle(app: Path, bin_dir: Path):
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copy2("assets/icons/Herdr.icns", app / "Contents/Resources")
     for file in bin_dir.iterdir():
-        run("lipo", "-verify_arch", "arm64", file)
+        # Xcode 16 lipo consumes every argument after -verify_arch as a CPU.
+        run("lipo", file, "-verify_arch", "arm64")
     run("bash", "packaging/mac-sign.sh", app)
 
 
