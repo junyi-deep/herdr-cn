@@ -1,5 +1,13 @@
 # herdr-app: drive the person's window
 
+The herdr-cn edition uses the bundled hc, a private HC_SESSION and a
+local-only desktop. Use the CLI from this installation. Do not run a
+separate Core updater or use remote setup commands from upstream references.
+Open the collaboration panel with "herdr-app do mod.open:herdr-cn".
+A Mission assignment includes a herdr-cn-report command with its own ID.
+Keep that ID when reporting, and send result evidence or a question through
+the helper. Terminal output and a successful paste cannot certify completion.
+
 Herdr shows spaces, tabs and panes. herdr-core (`hc`) runs their terminals
 and keeps them alive when the window closes. Use `herdr-app` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
@@ -161,7 +169,7 @@ always follows the sub-agent tree. Both walks stop at children with a pane or a
 
 ## Customize layouts, keys, or mods
 
-First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if
+First read `~/.config/herdr-cn/AGENTS.md` (or `$HERDR_CN_HOME/AGENTS.md` if
 set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
@@ -196,7 +204,7 @@ those files or the generated guide. The app rewrites them on start.
   that would reveal missing mods are unavailable in Settings. `layout()`
   returns the layout as written with saved clicks. Option sets affect
   the window only.
-- Home defaults to `~/.config/herdr-app`; `HERDR_APP_HOME` selects another.
+- Home defaults to `~/.config/herdr-cn`; `HERDR_CN_HOME` selects another.
 - `worktrees.directory` in settings.json sets the shipped New worktree destination,
   e.g. `{"worktrees":{"directory":"~/Developer/worktrees"}}`. Default:
   `~/.herdr/worktrees`; checkouts use `<directory>/<repo>/<branch>` (slashes in
@@ -238,7 +246,7 @@ those files or the generated guide. The app rewrites them on start.
 After every mod change:
 
 ```sh
-herdr-app check ~/.config/herdr-app/mods/<name>
+herdr-app check ~/.config/herdr-cn/mods/<name>
 herdr-app status
 herdr-app shot /tmp/mod.png   # then look at the picture
 ```
@@ -260,7 +268,7 @@ absolute path (default: `herdr-shot.png` in your current folder). It is the
 app's own rendering at full pixel size: terminals, images, overlays and
 floats included, even when the window is covered or minimized. No screen
 capture or permissions. It needs a running window that has drawn a frame;
-`HERDR_APP_HOME` selects the window, as for `status`.
+`HERDR_CN_HOME` selects the window, as for `status`.
 
 ## Problems and safety
 

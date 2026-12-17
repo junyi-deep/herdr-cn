@@ -5,15 +5,15 @@ import { MONO, palette, ui } from "./ui.js";
 import { store } from "./store.js";
 import { lookPage } from "./pages/look.js";
 import { keyboardPage } from "./pages/keyboard.js";
-import { herdEnabled, herdPage } from "./pages/herd.js";
+import { herdPage } from "./pages/herd.js";
 import { alertsPage } from "./pages/alerts.js";
 import { updatesPage } from "./pages/updates.js";
+import { cnPage } from "./pages/cn.js";
 import { privacyPage } from "./pages/privacy.js";
 
 const sections = () => [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
-  { id: "machines", title: herdEnabled() ? "Your herd" : "Machines", icon: "server" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -27,6 +27,7 @@ export default class Settings extends View {
     this.handle = cx.focus_handle();
     this.picking = null;
     this.initLook();
+    this.initCN();
     this.initHerd();
     this.selectSection(props()?.section ?? "look", cx);
     cx.spawn(async (cx) => {
@@ -58,11 +59,11 @@ export default class Settings extends View {
     this.cancelHerdEdit();
     if (previous !== section) {
       if (previous === "machines") this.leaveHerd();
-      if (previous === "updates") this.stopUpdateCheck();
+      if (previous === "updates") { this.stopUpdateCheck(); this.leaveProxy(); }
       this.section = section;
       this.rootScroll?.release();
       this.rootScroll = ScrollHandle.new();
-      if (section === "machines") this.enterHerd(cx);
+      if (section === "updates") this.loadProxy(cx);
     }
     this.focus(cx);
     cx.notify();
@@ -104,7 +105,7 @@ export default class Settings extends View {
       .gap(10).items_center().border_b(1).border_color(t.subtleBorder)
       .on_mouse_down("left", (_e, cx) => this.focus(cx))
       .when(Boolean(detail), el => el
-        .child(h_flex().id("st-device-back").flex_none().h(26).pl(4).pr(8).gap(3).rounded(6).items_center()
+        .child(h_flex().id("st-device-back").role("button").tab_index(0).accessibility_label("Back").tooltip("Back").flex_none().h(26).pl(4).pr(8).gap(3).rounded(6).items_center()
           .text_size(12.5).text_color(t.dim).cursor_pointer().role("button")
           .hover(s => s.bg(t.controlHover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -138,7 +139,7 @@ export default class Settings extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(v_flex().min_h_full().px(8).pb(8).gap(2).children(sections().map(({ id, title, icon }) => {
           const selected = id === this.section;
-          return h_flex().id("st-s-" + id).relative().h(30).flex_none().gap(9).px(9).items_center()
+          return h_flex().id("st-s-" + id).role("button").tab_index(0).accessibility_label(title).tooltip(title).relative().h(30).flex_none().gap(9).px(9).items_center()
             .rounded(6).cursor_pointer()
             .when(selected, el => el.bg(t.navActive).font_medium()
               .child(div().absolute().left(0).top(6).w(2).h(16).rounded(1).bg(t.accent)))
@@ -149,14 +150,7 @@ export default class Settings extends View {
             .child(div().flex_1().min_w(0).truncate().text_size(13).child(title))
             .when(id === "updates" && waiting, el => el.child(div().w(7).h(7).flex_none().rounded_full().bg(t.accent)));
         }))
-        .child(div().flex_1())
-        .child(div().mt(8).pt(6).border_t(1).border_color(t.subtleBorder)
-          .child(h_flex().id("st-feedback").h(28).px(9).gap(8).items_center().rounded(6)
-            .text_size(12).text_color(t.dim).cursor_pointer().role("button")
-            .hover(s => s.bg(t.navHover).text_color(t.foreground))
-            .on_click(() => run("app.feedback"))
-            .child(svg("frame/welcome/messages.svg").size(13))
-            .child("Send feedback")))));
+        .child(div().flex_1())));
   }
 
   render(cx) {
@@ -202,4 +196,4 @@ export default class Settings extends View {
   }
 }
 
-Object.assign(Settings.prototype, ui, store, lookPage, keyboardPage, herdPage, alertsPage, updatesPage, privacyPage);
+Object.assign(Settings.prototype, ui, store, cnPage, lookPage, keyboardPage, herdPage, alertsPage, updatesPage, privacyPage);

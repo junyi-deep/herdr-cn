@@ -1,3 +1,12 @@
+# herdr-cn 本机工作台
+
+默认目录是 `~/.config/herdr-cn`，开发测试用 `HERDR_CN_HOME` 选择独立目录。随包 Core 固定版本，仅连接本地的产品专属会话。下面保留上游扩展 API 参考，其中全局 Core 选择、单独升级 Core、远程主机和 WSL 配置不用于此产品。
+
+- 在 `main` 布局打开 `herdr-cn` 面板，或运行 `herdr-app do mod.open:herdr-cn`。
+- Mod 可通过 `import { cn } from "herdr"` 读取 `cn({op:"revision"})` 和 `cn({op:"snapshot"})`。渲染期间只读取快照。写操作在交互回调提交，并为同一操作复用 `operation_id`。
+- 任务回报使用消息附带的 `herdr-cn-report` 命令。不要直接编辑 mission 数据库、代替用户批准、复用他人的消息编号或自动重放不确定的投递。
+- 个人扩展可通过 `herdr-app import-mod <目录> [名称]` 导入。导入前审查其代码和依赖。
+
 # Herdr app
 
 <!-- Written by the Herdr app on every start. Edits here are overwritten. -->
@@ -73,7 +82,7 @@ images, overlays, popups and floats. It captures the app, not the desktop,
 at the window’s physical pixel size, even when covered or minimized. No
 screen-recording permission is needed. Herdr must be running; before its
 first frame or during GPU recovery it reports an error instead of a PNG.
-`HERDR_APP_HOME` selects which running window to ask, as with `status`.
+`HERDR_CN_HOME` selects which running window to ask, as with `status`.
 
 ## The files
 
@@ -956,7 +965,7 @@ What's about the user, never a look:
   When an agent needs the person, or finishes while they aren't looking at
   it, Herdr plays a sound and (unless they're looking) posts a notification
   that goes there when clicked. `done` / `blocked` replace the bundled MP3s
-  (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
+  (path absolute or relative to `~/.config/herdr-cn`). Changes apply live,
   including the Play buttons in Settings > Alerts.
 - `notifications`: `"in_app"` (default) shows app and agent notifications as
   toasts. `"system"` sends them to the OS. Change this live in Settings > Alerts.
@@ -1127,7 +1136,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 ## Mods: `mods/<name>/`
 
 ```
-~/.config/herdr-app/mods/<name>/
+~/.config/herdr-cn/mods/<name>/
   main.js       the mod's view, if it has one
   link.js       the terminal link handler, if it has one
   mod.json      where it first appears: { "place": "right" | "left" | "top" | "bottom" | "none", "size": 320 }
@@ -1163,7 +1172,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   timers keep running while hidden, so poll gently. Another layout starts its
   mods fresh (pane mods belong to their tab and stay); a block removed or given
   another mod or props starts over. `<mod>.<command>` reaches shown copies only.
-- Images and SVGs are referenced from `~/.config/herdr-app`:
+- Images and SVGs are referenced from `~/.config/herdr-cn`:
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
   mod showing it, including images that were missing or invalid on first load.
@@ -1224,7 +1233,7 @@ answer. A load or handler error stops the click, shows a toast and appears in
 ### Check before you finish
 
 ```sh
-herdr-app check ~/.config/herdr-app/mods/<name>
+herdr-app check ~/.config/herdr-cn/mods/<name>
 ```
 
 Loads and renders the mod's view if it has one. It validates link rules.
@@ -1515,7 +1524,7 @@ All of it is in `herdr.d.ts`. In short:
 
 Mods are trusted code: commands and network access (including `fetch`) are unrestricted.
 Other built-ins: `localStorage` (shared by mod and props), `console.log`, `fetch`,
-`import * as fs from "fs/promises"` (read in home, write under `~/.config/herdr-app`).
+`import * as fs from "fs/promises"` (read in home, write under `~/.config/herdr-cn`).
 
 ## herdr-core (`hc`)
 

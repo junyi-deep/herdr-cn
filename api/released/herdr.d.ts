@@ -18,7 +18,7 @@ export function hc(args: string[]): Promise<ExecResult>;
 
 /** The user's home directory. */
 export function home(): string;
-/** The app's folder (`~/.config/herdr-app`, or `$HERDR_APP_HOME`): settings.json, keys.json, layouts/. */
+/** The app's folder (`~/.config/herdr-cn`, or `$HERDR_CN_HOME`): settings.json, keys.json, layouts/. */
 export function appHome(): string;
 /** True while `herdr-app check` loads this mod: `init()` runs for real there
  *  (exec and writeTextFile included), so guard process side effects. */
@@ -49,7 +49,7 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
- *  file (absolute, or relative to ~/.config/herdr-app). */
+ *  file (absolute, or relative to ~/.config/herdr-cn). */
 export function playSound(sound: string): null;
 
 /**
@@ -356,6 +356,20 @@ export function setWindowTitle(title: string | null): null;
  *  when the text changes, not on every render. */
 export function setBadge(text: string | null): null;
 
+/** Posts a native notification (Notification Center on macOS) as Herdr. A newer one from this mod
+ *  with the same `tag` replaces the older one; another mod's tags never clash with yours. Nothing
+ *  decides for you when to post: check `window().active` yourself if it should only show while
+ *  the person is away. On macOS this requires an app bundle and notification permission. */
+export function systemNotify(notification: { tag: string; title: string; body?: string }): null;
+
+/** Takes down this mod's notification with `tag`, if it is still up. */
+export function withdrawSystemNotification(tag: string): null;
+
+/** Waits for a click on a notification this mod posted, after Herdr comes forward. A click on one
+ *  from an earlier run waits for a listening copy if the OS opens Herdr.
+ *   cx.spawn(async () => { for (;;) { const { tag } = await nextSystemNotificationClick(); ... } }); */
+export function nextSystemNotificationClick(): Promise<{ tag: string }>;
+
 /** For a floating mod: where it sits now. `vertical` on the left/right edges, horizontal on
  *  top/bottom; while dragged, where it would land. `hovered` is true while the pointer is on it
  *  (or it's dragged); a `peek` drawer is open then. Null for mods that don't float. */
@@ -481,8 +495,8 @@ export function openOverlay(spec: OverlaySpec): string;
  *  dialog or popup. A kept window closed this way stays closed. */
 export function closeOverlay(id: string): null;
 
-/** Posts a notification. Shown by the `toast` mod (replaceable), which runs `action` when clicked.
- *  Herdr posts one itself when an agent needs you or finished while you weren't looking. Returns its id. */
+/** Posts a notification using the delivery selected in Settings > Alerts. Clicking runs `action`
+ *  in the session that posted it. Returns its id. */
 export function notify(n: {
   title: string;
   body?: string;
@@ -526,10 +540,11 @@ export type HandleLink = (click: LinkClick) => "handled" | "pass" | Promise<"han
  * The exported View may implement async close(cx) for bounded final cleanup. */
 export function props(): any;
 
-/** Reads a value every mod can see (persisted). */
+/** Reads a value every mod can see (persisted). Live: a copy that read a key
+ *  (in render, a callback or a child) re-renders when that key changes. */
 export function shared(key: string): unknown;
 
-/** Sets a shared value; every mod re-renders so it can react. */
+/** Sets a shared value; the copies that read that key re-render so they can react. */
 export function setShared(key: string, value: unknown): null;
 
 /**
@@ -562,3 +577,8 @@ export interface FolderWatch extends Promise<string[]> {
   /** Resolves with [] and releases this call's watch. Safe to call again or after settlement. */
   cancel(): void;
 }
+
+/** herdr-cn only. Reads subscribe this view to committed changes. Use revision or
+ * snapshot in render. Mutations belong in event handlers and accept operation_id.
+ * Errors throw. The CLI and updater never run on a JavaScript timer. */
+export function cn(request: { op: string; [key: string]: unknown }): any;

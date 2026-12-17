@@ -59,9 +59,10 @@ function own(el) {
 }
 
 function windowButton(id, icon, command) {
+  const label = {"win-min":"Minimize","win-max":"Maximize","win-restore":"Restore","win-close":"Close window"}[icon];
   return own(
     div()
-      .id(id)
+      .id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
       .flex_none()
       .w(24)
       .h(24)
@@ -79,8 +80,9 @@ function windowButton(id, icon, command) {
 }
 
 function iconButton(id, icon, onClick) {
+  const label = id === "tm-keys" ? "Search or run" : "New tab";
   return own(div())
-    .id(id)
+    .id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
     .flex_none()
     .p(7)
     .rounded(8)
@@ -103,7 +105,7 @@ export default class TerminalsBar extends View {
       const p = lead(all, c.id);
       const where = folder(p?.cwd);
       return own(h_flex())
-        .id(`tm-${c.id}`)
+        .id(`tm-${c.id}`).role("button").tab_index(0).accessibility_label(c.name).tooltip(c.name)
         .flex_shrink(1)
         .w(260)
         .min_w(0)
@@ -141,7 +143,7 @@ export default class TerminalsBar extends View {
       .when(w.platform === "macos" && w.titlebar === "none" && !w.fullscreen, (el) => el.pl(72))
       .child(
         own(h_flex())
-          .id("tm-space")
+          .id("tm-space").role("button").tab_index(0).accessibility_label("Go to space or tab…").tooltip("Go to space or tab…")
           .flex_none()
           .h(30)
           .pl(10)

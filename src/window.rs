@@ -625,6 +625,9 @@ pub struct AppWindow {
     update_dismissed: Option<String>,
     core_update_error_dismissed: Option<String>,
     update_success: bool,
+    cn_revision: u64,
+    #[cfg(target_os="macos")]
+    cn_locale: bool,
     update_status: String,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
@@ -745,6 +748,9 @@ impl AppWindow {
             update_dismissed: None,
             core_update_error_dismissed: None,
             update_success: false,
+            cn_revision: 0,
+            #[cfg(target_os="macos")]
+            cn_locale: false,
             update_status: String::new(),
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
@@ -964,7 +970,7 @@ impl AppWindow {
                         }).is_err() { return; }
                     }
                     cx.background_executor().timer(delay).await;
-                    if let Ok(core) = cx.background_executor().spawn(async { Core::connect() }).await {
+                    if let Ok(core) = cx.background_executor().spawn(async { crate::setup::connect() }).await {
                         break core;
                     }
                     failures = failures.saturating_add(1);
@@ -1057,6 +1063,7 @@ impl AppWindow {
 
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
+        crate::cn::replace_core(core.clone());
         self.core_generation += 1;
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
@@ -2134,7 +2141,7 @@ impl AppWindow {
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let mut copy = Copy { inst, id: 0, root: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
-            copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
+            copy.error = Some(format!("no mod folder ~/.config/herdr-cn/mods/{}", copy.inst.name));
             return copy;
         };
         copy.id = mods::prepare_load(&copy.inst);
@@ -4212,6 +4219,10 @@ impl AppWindow {
                 if !matches!(from.as_str(), "person" | "agent") {
                     return self.fail("from must be person or agent");
                 }
+                if !crate::feedback::available() {
+                    cx.open_url("https://github.com/junyi-deep/herdr-cn/issues/new");
+                    return;
+                }
                 // A window, not a dialog: the app stays usable behind it (copy an error, paste it in).
                 let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680,
                     "props": { "message": Self::owned(a, "message").unwrap_or_default(), "from": from, "layout": self.layout_name } });
@@ -4844,6 +4855,17 @@ impl AppWindow {
         if ready != self.update_ready {
             self.update_ready = ready;
             cx.notify();
+        }
+        let revision = crate::cn::revision();
+        if revision != self.cn_revision {
+            self.cn_revision = revision;
+            #[cfg(target_os="macos")]
+            if self.cn_locale != crate::cn::chinese() {
+                self.cn_locale = crate::cn::chinese();
+                crate::macos::refresh_menus(cx);
+            }
+            mods::cn_changed();
+            self.refresh_mods_matching(mods::snapshot_changed, None, cx);
         }
         // The settings screen shows versions and progress: redraw mods when they move.
         let status = crate::update::status().to_string();
@@ -7262,7 +7284,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("window::tests::{name}"), "--nocapture", "--test-threads=1"])
-            .env("HERDR_APP_HOME", &home)
+            .env("HERDR_CN_HOME", &home)
             .env("HERDR_TEST_WINDOW", name)
             .envs(env.iter().copied())
             .output()

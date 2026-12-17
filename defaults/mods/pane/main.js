@@ -43,8 +43,9 @@ export default class Pane extends View {
   }
 
   button(t, id, icon, command, args) {
+    const label = {"split-right":"Split right","split-down":"Split down",zoom:"Zoom pane",unzoom:"Show all panes",close:"Close pane"}[icon];
     return div()
-      .id(id)
+      .id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
       .p(3)
       .rounded(4)
       .text_color(t.dim)

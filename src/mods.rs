@@ -1,4 +1,4 @@
-//! Mods: folders of JavaScript under ~/.config/herdr-app/mods that agents write and
+//! Mods: folders of JavaScript under ~/.config/herdr-cn/mods that agents write and
 //! Herdr runs live (gpui-shell), plus the `herdr` module they import.
 
 use crate::{layout::Node, links};
@@ -61,11 +61,13 @@ pub fn note_fonts(cx: &gpui::App) {
     *FONTS.lock().unwrap() = names;
 }
 
-/// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
-/// `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app`, on every OS.
+/// The app's home: `$HERDR_CN_HOME`, else
+/// `$XDG_CONFIG_HOME/herdr-cn`, else `~/.config/herdr-cn`, on every OS.
 pub fn app_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("HERDR_APP_HOME").unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-app"))
+    env("HERDR_CN_HOME")
+        .or_else(|| if cfg!(debug_assertions) { env("HERDR_APP_HOME") } else { None })
+        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-cn"))
 }
 
 pub fn mods_dir() -> PathBuf {
@@ -324,6 +326,10 @@ pub fn copy_layout_state(home: &Path, name: &str, to: &str) -> std::io::Result<(
         }
         Err(e) => Err(e),
     }
+}
+
+pub fn shipped(name: &str) -> bool {
+    DEFAULT_MODS.iter().any(|(file,_)| file.split('/').next().is_some_and(|v|v.eq_ignore_ascii_case(name)))
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -810,6 +816,8 @@ pub fn publish_spaces(v: Value) -> bool {
 pub fn publish_agents(v: Value) -> bool {
     publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
 }
+pub fn cn_changed() { bump_revision("herdr-cn"); }
+
 pub fn panes_scrolled() {
     bump_revision("panes");
 }
@@ -1399,7 +1407,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let clicks = std::cell::OnceCell::new();
     let click_mod = inst.name.clone();
     let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
+    let cn_reads = reads.clone();
     let module = HostModule::new("herdr")
+        .function("cn", move |a| {
+            record(&cn_reads, "herdr-cn");
+            let req = from_host(a.value(0)?);
+            crate::cn::call(req, checking()).map(|value| to_host(&value)).map_err(HostError::new)
+        })
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
@@ -1600,7 +1614,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 .iter()
                 .map(|c| {
                     let args: Vec<Value> = c.args.iter().map(|a| json!({ "name": a.name, "required": a.required })).collect();
-                    json!({ "name": c.name, "args": args, "about": c.about })
+                    json!({ "name": c.name, "args": args, "about": crate::cn::command_description(c.name,c.about) })
                 })
                 .collect();
             Ok(to_host(&Value::Array(list)))
@@ -1788,6 +1802,10 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let policy = herdr_shell::policy::Policy::new()
         .with_application(inst.key())
+        .with_display_translator(if inst.name != "herdr-cn" && (inst.name.starts_with("frame-")
+            || shipped(&inst.name)) {
+            Some(crate::cn::tr)
+        } else { None })
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(path)

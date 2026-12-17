@@ -1,0 +1,16 @@
+{
+  "macos-arm64": {
+    "rust": "aarch64-apple-darwin",
+    "core_archive": "herdr-core-macos-aarch64.tar.gz",
+    "sha256": "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09",
+    "root": "Herdr CN.app",
+    "installer": "dmg"
+  },
+  "windows-amd64": {
+    "rust": "x86_64-pc-windows-msvc",
+    "core_archive": "herdr-core-windows-x86_64.zip",
+    "sha256": "453e31fdb4827b087ae0e8e596e73882fe66be0d6c9e9d27afe4a90f8b31d723",
+    "root": "herdr-cn",
+    "installer": "exe"
+  }
+}

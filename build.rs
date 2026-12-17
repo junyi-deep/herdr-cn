@@ -13,6 +13,8 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
+        // Generated locally by the mod checker; never ship them in each mod.
+        if matches!(p.file_name().and_then(|s|s.to_str()), Some("gpui-kit.d.ts" | "jsconfig.json")) { continue; }
         if p.is_dir() {
             walk(&p, base, root, out);
         } else {

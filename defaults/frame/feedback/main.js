@@ -48,7 +48,7 @@ export default class Feedback extends View {
   shots_row(t) {
     const thumb = (path, i) => div().id(`shot-${i}`).relative().h(72).rounded(6).overflow_hidden().border_1().border_color(t.border)
       .child(image(path).h(72))
-      .child(div().id(`shot-x-${i}`).absolute().top(4).right(4).size(20).rounded(10).bg(t.raised).text_color(t.foreground)
+      .child(div().id(`shot-x-${i}`).role("button").tab_index(0).accessibility_label("Remove screenshot").tooltip("Remove screenshot").absolute().top(4).right(4).size(20).rounded(10).bg(t.raised).text_color(t.foreground)
         .flex().items_center().justify_center().text_size(12).cursor_pointer()
         .on_click((_e, cx) => { this.shots.splice(i, 1); this.error = null; cx.notify(); }).child("×"));
     return h_flex().w_full().gap(8).items_center()

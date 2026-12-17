@@ -207,10 +207,7 @@ fn fetch_media(notes: &[Note], manual: bool) {
         if !manual && !crate::update::background_updates_allowed() { return; }
         // The same URL may be in both the startup and newly fetched feed.
         let temp = file.with_extension(format!("{:?}.new", std::thread::current().id()));
-        let result = crate::spawn::command(crate::update::system("curl"))
-            .args(["-fsSL", "--max-time", "30", "--max-filesize", "16777216", "-o"])
-            .arg(&temp).arg(url).stdin(std::process::Stdio::null()).output();
-        if result.is_ok_and(|out| out.status.success())
+        if herdr_cn_update::download(&crate::mods::app_dir(),url,&temp,16777216).is_ok()
             && std::fs::rename(&temp, &file).is_ok()
         {
             MEDIA.lock().unwrap().0.remove(&file);

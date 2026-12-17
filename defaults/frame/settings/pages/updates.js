@@ -1,6 +1,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, updates } from "herdr";
+import * as frame from "herdr";
 import { MONO } from "../ui.js";
 
 export const updatesPage = {
@@ -21,6 +22,7 @@ export const updatesPage = {
 
 
   updates(t) {
+    const tr = text => frame.cn?.({op:"translate",text}) ?? text;
     const u = updates();
     const a = u.app;
     const c = u.core;
@@ -30,9 +32,9 @@ export const updatesPage = {
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     };
     const asked = this.asked && Date.now() - this.asked < 3000;
-    const current = !a.ready && !a.available && !c.ready;
+    const current = !a.ready && !a.available;
     const result = u.checking ? null : u.checked
-      ? `${current ? `${asked ? "✓ " : ""}Up to date. ` : ""}Checked at ${at(u.checked)}.`
+      ? `${current ? (asked ? "✓ " : "") + tr("Up to date.") + " " : ""}${tr("Last checked")} · ${at(u.checked)}`
       : u.check_failed
         ? "No successful check. Check your connection and try again."
         : u.mode === "off" ? "Automatic checks are off." : "Checks for updates every hour.";
@@ -48,10 +50,10 @@ export const updatesPage = {
     const disabled = "Updates are turned off by HERDR_APP_NO_UPDATE.";
     const ready = !u.off_because && a.updates && a.ready;
     const staged = !ready ? null : u.mode === "auto"
-      ? `${ready} is ready. It installs when you quit or restart.`
-      : `${ready} is ready. Restart to install it.`;
+      ? ready+" · "+tr("Ready to install when you quit or restart.")
+      : ready+" · "+tr("Restart to install the update.");
     const appCanDownload = !u.off_because && a.updates && !a.downloading && Boolean(a.available);
-    const primaryId = ready ? "st-app-update" : appCanDownload ? "st-app-download" : c.error ? "st-core-retry" : "st-core-update";
+    const primaryId = ready ? "st-app-update" : appCanDownload ? "st-app-download" : null;
     const action = (id, label, callback) =>
       this.button(t, id, label, callback, id === primaryId ? "primary" : "secondary");
     let app;
@@ -60,29 +62,15 @@ export const updatesPage = {
     } else if (!a.updates) {
       app = ["This build updates with git.", null];
     } else if (a.downloading) {
-      app = [a.available ? `Downloading ${a.available}…` : "Downloading…", null];
+      app = [a.available ? tr("Downloading…")+" "+a.available : "Downloading…", null];
     } else if (a.available || a.error) {
       app = [
-        a.error ? `Download failed. ${a.error}` : `${a.available} is available.`,
+        a.error ? tr("Update failed.")+" "+a.error : tr("Update available")+" · "+a.available,
         a.available ? action("st-app-download", a.error ? "Try again" : "Download", () => run("app.download_update")) : null,
       ];
     } else {
       app = [null, null];
     }
-    const core = u.off_because
-      ? ["In-app core updates are off.", null]
-      : c.managed
-        ? [`Managed by ${c.managed}.${c.ready ? ` ${c.ready} is available.` : ""}`, null]
-        : c.updating
-          ? ["Updating… your terminals keep running.", null]
-          : c.error
-            ? [`The update failed: ${c.error}`, action("st-core-retry", "Try again", () => run("app.update_core"))]
-            : c.ready
-              ? [`${c.ready} is available. Your terminals keep running through the update.`, action("st-core-update", "Update herdr-core", () => run("app.update_core"))]
-              : checks
-                ? [null, null]
-                : ["This build does not check for new core releases.", null];
-
     const version = (label, value) => h_flex().items_center().gap(6).child(label)
       .when(Boolean(value), el => el.child(div().font_family(MONO).text_size(12).text_color(t.dim).child(value)));
     const descriptions = {
@@ -100,14 +88,15 @@ export const updatesPage = {
         }, cx, "updates")), "updates"),
         this.row(t, "Check for updates", result, check),
       ])))
-      .child(this.group(t, "Herdr", [
-        this.row(t, version("Herdr", a.version), [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
+      .child(this.group(t, "herdr-cn", [
+        this.row(t, version("herdr-cn", a.version), [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
           .child(this.button(t, "st-whats-new", "What's new", () => run("app.whats_new")))
           .when(Boolean(app[1]), (el) => el.child(app[1]))
           .when(Boolean(ready), (el) => el.child(action("st-app-update", "Restart to update", () => run("app.update"))))),
       ]))
       .child(this.group(t, "herdr-core", [
-        this.row(t, version("herdr-core", c.version), core[0], core[1]),
-      ]));
+        this.row(t, version("herdr-core", c.version), c.error || "Bundled with herdr-cn. The app and Core update together.", null),
+      ]))
+      .child(this.proxySettings(t));
   },
 };

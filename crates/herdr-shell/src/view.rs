@@ -297,7 +297,7 @@ impl Render for ScriptView {
         if self.is_dirty() {
             self.rebuild(window, cx);
         }
-        self.draw(window, cx)
+        crate::materialize::with_display(self.policy.display, || self.draw(window, cx))
     }
 }
 

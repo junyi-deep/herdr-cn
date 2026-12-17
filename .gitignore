@@ -3,3 +3,15 @@
 /.brain
 /AGENTS.local.md
 /node_modules
+/crates/herdr-cn-runtime/target/
+/crates/herdr-cn-update/target/
+.DS_Store
+*.pem
+*.p12
+.env
+__pycache__/
+*.pyc
+/defaults/mods/*/gpui-kit.d.ts
+/defaults/mods/*/jsconfig.json
+/defaults/frame/*/gpui-kit.d.ts
+/defaults/frame/*/jsconfig.json

@@ -52,7 +52,7 @@ export default class Peek extends View {
 
   button(t, id, label, onClick) {
     return div()
-      .id(id)
+      .id(id).role("button").tab_index(0).accessibility_label(id === "close" ? "Close" : label).tooltip(id === "close" ? "Close" : label)
       .px(8)
       .py(2)
       .rounded(5)

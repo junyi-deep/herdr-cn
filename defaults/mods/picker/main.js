@@ -6,7 +6,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { cn, agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+const tr = text => typeof cn === "function" ? cn({op:"translate",text}) : text;
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
@@ -45,7 +46,7 @@ function spaceAvatar(name) {
 export default class Picker extends View {
   init(_props, cx) {
     this.filter = "";
-    this.input = InputState.new({ placeholder: "Go to a tab, space or agent…" });
+    this.input = InputState.new({ placeholder: tr("Go to a tab, space or agent…") });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
       this.at = this.filter ? Math.max(0, this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "ctx")) : 0;
@@ -177,7 +178,7 @@ export default class Picker extends View {
       }
       if (r.kind === "earlier") {
         return h_flex()
-          .id("pk-earlier")
+          .id("pk-earlier").role("button").tab_index(0).accessibility_label(this.showEarlier ? "Collapse group" : "Expand group").tooltip(this.showEarlier ? "Collapse group" : "Expand group")
           .mt(6)
           .px(10)
           .py(6)
@@ -189,13 +190,13 @@ export default class Picker extends View {
           .when(r === sel, (el) => el.bg(t.hover).text_color(t.foreground))
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.go(r, cx))
-          .child(`earlier: ${r.count} quiet space${r.count > 1 ? "s" : ""} ${this.showEarlier ? "▴" : "▾"}`);
+          .child(tr("Earlier workspaces")+" · "+r.count+(this.showEarlier ? " ▴" : " ▾"));
       }
       const on = r === sel;
       if (r.kind === "new" || r.kind === "space") {
         const label = r.kind === "new" ? "new tab" : r.machine ? `new space on ${r.machine}` : "new space";
         return h_flex()
-          .id(r.kind === "new" ? "pk-new" : `pk-space-${r.machine ?? "here"}`)
+          .id(r.kind === "new" ? "pk-new" : `pk-space-${r.machine ?? "here"}`).role("button").tab_index(0).accessibility_label(label).tooltip(label)
           .mx(4)
           .when(r.kind === "new", (el) => el.mt(4))
           .px(10)
@@ -214,7 +215,7 @@ export default class Picker extends View {
       const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
       const here = r.w.active && r.ctx.active;
       return h_flex()
-        .id(`pk-${r.ctx.id}`)
+        .id(`pk-${r.ctx.id}`).role("button").tab_index(0).accessibility_label(r.ctx.name).tooltip(r.ctx.name)
         .mx(4)
         .px(10)
 .h(32)

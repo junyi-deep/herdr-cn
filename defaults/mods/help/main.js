@@ -3,7 +3,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { keys, props, closeOverlay, theme, window } from "herdr";
+import { cn, keys, props, closeOverlay, theme, window } from "herdr";
+const tr = text => typeof cn === "function" ? cn({op:"translate",text}) : text;
 
 const GROUPS = [
   ["spaces", /^space\./],
@@ -62,16 +63,17 @@ function formatShortcut(keys, mac) {
 }
 
 function label(action) {
-  if (action.startsWith("send:")) return "type " + JSON.stringify(action.slice(5));
+  if (action.startsWith("send:")) return tr("Type")+" "+JSON.stringify(action.slice(5));
   const [name, arg] = action.split(":");
   const words = name.replace(/[._]/g, " ");
-  return arg ? `${words} ${arg}` : words;
+  const shown = tr(words);
+  return arg ? shown + " " + tr(arg) : shown;
 }
 
 export default class Help extends View {
   init(_props, cx) {
     this.filter = "";
-    this.input = InputState.new({ placeholder: "Type to filter…" });
+    this.input = InputState.new({ placeholder: tr("Type to filter…") });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());

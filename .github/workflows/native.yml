@@ -1,0 +1,135 @@
+name: Native build and tests
+on:
+  workflow_call:
+    inputs:
+      sync:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: package-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  RUST_VERSION: "1.99.0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "5"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+  HERDR_APP_RELEASE: "1"
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+  PYTHONUTF8: "1"
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15, triple: aarch64-apple-darwin }
+          - { name: windows-amd64, runner: windows-2022, triple: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      PRODUCT: ${{ matrix.name }}
+    steps:
+      - name: Preserve repository line endings
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Trial-merge upstream in a disposable checkout
+        if: inputs.sync
+        run: python packaging/upstream.py
+      - name: Save upstream diff and conflicts
+        if: always() && inputs.sync
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: upstream-${{ matrix.name }}
+          path: target/upstream
+          if-no-files-found: error
+      - name: Validate target, Core pin and version
+        run: |
+          python -c 'import sys,os; sys.path.insert(0,"packaging"); import package as p; assert p.TARGETS[os.environ["PRODUCT"]]["rust"] == os.environ["TRIPLE"]; print(p.metadata())'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.triple }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: "0.16.0"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.5"
+      - name: Mod UI and API contract
+        run: |
+          bun install --frozen-lockfile
+          bun test scripts/cn-ui.test.ts
+      - name: TypeScript API compatibility with the released baseline
+        if: runner.os == 'macOS'
+        run: bun test scripts/api-lock.test.ts
+      - name: Pre-fetch hash-locked Ghostty VT sources
+        run: python packaging/zig.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: ${{ !inputs.sync }}
+        with:
+          key: herdr-cn-${{ matrix.name }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      - name: Windows tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup install failed" }
+          }
+      - name: Runtime and update fault-injection tests
+        run: |
+          cargo test --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-runtime/Cargo.toml
+          cargo test --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-update/Cargo.toml
+      - name: Build report CLI and GPUI host
+        run: |
+          cargo build --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-runtime/Cargo.toml --bin herdr-cn-report
+          cargo build --release --target "$TRIPLE" --locked -p herdr-app
+      - name: Host integration and compatibility tests
+        run: |
+          cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- update::tests:: update_notes::tests:: core_bin::tests:: cn::
+          cargo test --release --target "$TRIPLE" --locked -p herdr-app --test notices --test api_lock
+      - name: Package and verify installed artifacts
+        env:
+          APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_KEY: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+          WINDOWS_CERTIFICATE_PFX: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'Windows' && secrets.WINDOWS_CERTIFICATE_PFX || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'Windows' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+        run: python packaging/package.py "$PRODUCT"
+      - name: Exercise an isolated PTY with helpers extracted from the update
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          helpers="$PWD/target/cn-package/verify/Herdr CN.app/Contents/MacOS"
+          export HERDR_CN_TEST_CORE="$helpers/herdr-core" HERDR_CN_TEST_REPORT="$helpers/herdr-cn-report"
+          cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- --ignored --exact cn::real_tests::isolated_core_pty --nocapture --test-threads=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

@@ -188,7 +188,7 @@ export default class Menu extends View {
           v_flex()
             .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
-            .id(`mi-${i}`)
+            .id(`mi-${i}`).role("button").accessibility_label(it[0]).tooltip(it[0])
             .h(31)
             .px(8)
             .gap(9)

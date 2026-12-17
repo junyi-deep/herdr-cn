@@ -25,7 +25,7 @@ export default class Probe extends View {
         if let Some(text) = original { std::fs::write(&path, text).unwrap(); }
         let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
             .arg("check").arg(&module)
-            .env("HERDR_APP_HOME", &home)
+            .env("HERDR_CN_HOME", &home)
             .env("HC_SESSION", format!("check-shared-{}", std::process::id()))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_STATE_HOME", root.join("state"))
@@ -62,7 +62,7 @@ export default class Probe extends View {
 }
 "#).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
-        .arg("check").arg(&module).env("HERDR_APP_HOME", &home)
+        .arg("check").arg(&module).env("HERDR_CN_HOME", &home)
         .env("HC_SESSION", format!("check-wsl-{}", std::process::id())).output().unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -78,7 +78,7 @@ fn check_rejects_wsl(distro: &str) -> String {
     // This link-only mod would pass without a desktop if the checker ignored discovery failure.
     std::fs::write(module.join("link.js"), "export function handleLink() { return false; }").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
-        .arg("check").arg(module).env("HERDR_APP_HOME", &home)
+        .arg("check").arg(module).env("HERDR_CN_HOME", &home)
         .env("HC_SESSION", format!("check-rejected-{}", std::process::id())).output().unwrap();
     std::fs::remove_dir_all(home).unwrap();
     assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
@@ -109,7 +109,7 @@ fn commands_need_no_window_or_app_home() {
     ));
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-app"))
         .arg("commands")
-        .env("HERDR_APP_HOME", &home)
+        .env("HERDR_CN_HOME", &home)
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

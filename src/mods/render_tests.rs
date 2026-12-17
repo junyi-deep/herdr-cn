@@ -194,6 +194,25 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
+    module = module.function("cn", |a| {
+        let request = from_host(a.value(0)?);
+        let reply = match request["op"].as_str().unwrap() {
+            "revision" => json!(1),
+            "preferences" => json!({"locale": "en", "claude": "/fixture/claude", "codex": "/fixture/codex"}),
+            "translate" => request["text"].clone(),
+            "attention" => json!({"count": 2}),
+            "proxy.get" => json!({
+                "mode":"direct", "address":"", "username":"", "ca_file":"",
+                "authenticated":false, "testing":false, "test":null,
+            }),
+            "snapshot" => json!({
+                "crews":[], "missions":[], "mission":null, "tasks":[],
+                "feed":[], "questions":[], "unresolved":[], "more": false,
+            }),
+            op => panic!("unexpected herdr.cn call during render: {op}"),
+        };
+        Ok(to_host(&reply))
+    });
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
             &json!({"available":true,"body":{"message":a.string(0)?,"email":a.string(1)?}}),
@@ -645,8 +664,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         (json!({"part":"spaces"}), "Spaces"),
         (json!({"part":"agents"}), "Agents"),
         (json!({"part":"top"}), "Search"),
-        (json!({"part":"foot"}), "This computer"),
-        (json!({"menu":"machines"}), "Manage machines"),
+        (json!({"part":"foot"}), "Missions and crews"),
         (json!({"menu":"space","space":"s1"}), "Color"),
     ] {
         let mut values = fixture(true, props, updates("current", "current"));
@@ -730,6 +748,7 @@ fn herdr_tabs_keep_window_controls_and_the_active_tab_in_narrow_windows(cx: &mut
             for visible in ["tab-tab1", "tab-new", "win-min.svg", "win-restore.svg", "win-close.svg"] {
                 assert!(tree.contains(visible), "{platform}, {width}, {sidebar}: {tree}");
             }
+            assert_eq!(tree.contains("panel-herdr-cn"), panels, "{tree}");
             assert_eq!(tree.contains("mods/files/file.svg"), panels, "{tree}");
             assert_eq!(tree.contains("mods/changes/changes.svg"), panels, "{tree}");
         }
@@ -1438,8 +1457,8 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
     }
     for (mode, app, disabled, expected) in [
         ("off", "current", false, "Automatic checks are off."),
-        ("notify", "available", false, "0.1.1 is available."),
-        ("notify", "downloading", false, "Downloading 0.1.1…"),
+        ("notify", "available", false, "Update available · 0.1.1"),
+        ("notify", "downloading", false, "Downloading… 0.1.1"),
         ("notify", "failed", false, "Try again"),
         ("notify", "ready", false, "Restart to update"),
         ("off", "source", true, "Updates are turned off by HERDR_APP_NO_UPDATE."),
@@ -1459,13 +1478,14 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn settings_can_check_again_when_both_updates_are_available(cx: &mut TestAppContext) {
+fn settings_only_updates_the_app_and_core_together(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut update = updates("available", "ready");
     update["mode"] = json!("off");
     let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), update, None).unwrap();
-    for label in ["Download", "Update herdr-core", "Check now"] {
+    assert!(!tree.contains("Update herdr-core"), "{tree}");
+    for label in ["Download", "The app and Core update together.", "Check now", "Update network"] {
         assert!(tree.contains(label), "{label}: {tree}");
     }
     assert_eq!(tree.matches("st-check-updates").count(), 1, "{tree}");
@@ -1476,9 +1496,9 @@ fn settings_keeps_restart_available_while_a_newer_update_is_offered(cx: &mut Tes
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for (app, status, download) in [
-        ("available", "0.1.2 is available.", Some("Download")),
-        ("failed", "Download failed. offline", Some("Try again")),
-        ("downloading", "Downloading 0.1.2…", None),
+        ("available", "Update available · 0.1.2", Some("Download")),
+        ("failed", "Update failed. offline", Some("Try again")),
+        ("downloading", "Downloading… 0.1.2", None),
     ] {
         let mut u = updates(app, "current");
         u["mode"] = json!("notify");
@@ -1486,7 +1506,7 @@ fn settings_keeps_restart_available_while_a_newer_update_is_offered(cx: &mut Tes
         u["app"]["available"] = json!("0.1.2");
         let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), u, None).unwrap();
         assert!(tree.contains(status), "{app}: {tree}");
-        assert!(tree.contains("0.1.1 is ready. Restart to install it."), "{app}: {tree}");
+        assert!(tree.contains("0.1.1 · Restart to install the update."), "{app}: {tree}");
         assert!(tree.contains("Restart to update"), "{app}: {tree}");
         assert_eq!(tree.contains("st-app-download"), download.is_some(), "{app}: {tree}");
         if let Some(label) = download {
@@ -1521,7 +1541,7 @@ fn update_dots_stay_quiet_during_an_automatic_download(cx: &mut TestAppContext) 
             assert_eq!(tree.contains(marker), dot, "{entry}/{mode}/{app}/{ready}: {tree}");
             if entry == "frame/settings" && app == "downloading" {
                 let version = u["app"]["available"].as_str().unwrap();
-                assert!(tree.contains(&format!("Downloading {version}…")), "{tree}");
+                assert!(tree.contains(&format!("Downloading… {version}")), "{tree}");
             }
         }
     }
@@ -1641,7 +1661,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
     let staged = Staged::new();
-    for page in 1..=4 {
+    for page in 1..=3 {
         let tree = describe(
             cx,
             &staged,
@@ -1652,7 +1672,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
             Some(&format!("this.page = {page};")),
         )
         .unwrap();
-        let expected = ["Herdr runs your terminals in the background", "Add your other machines", "Choose your panels", "Make it yours"][page - 1];
+        let expected = ["Your local agent workspace", "Agent setup", "Choose your panels"][page - 1];
         assert!(tree.contains(expected), "welcome page {page}: {tree}");
     }
     for setup in ["", "this.sent = true;", "this.error = 'Fixture error';"] {
@@ -1847,137 +1867,50 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
+fn stale_machine_links_open_local_settings_even_with_saved_wsl_data(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let mut p = props();
-    p["section"] = json!("machines");
-    let mut values = fixture(true, p, updates("current", "current"));
-    values.insert("unavailableLayoutOptions".into(), json!({}));
-    values.get_mut("window").unwrap()["platform"] = json!("windows");
-    let calls = Rc::new(RefCell::new(Calls::default()));
-    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
-    let root = staged.wrapper(
-        "frame/settings",
-        "this.picking = 'wsl'; cx.spawn(async (cx) => { await this.loadMachines(); this.selectWsl('Debian', cx); });",
-    );
-    let window = cx.add_window(|_, _| Empty);
-    let mut session = window
-        .update(cx, |_, window, cx| {
-            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
-        })
-        .unwrap();
-    cx.run_until_parked();
-    let tree = window
-        .update(cx, |_, window, cx| {
-            let tree = session.describe(window, cx).unwrap();
-            window.remove_window();
-            tree
-        })
-        .unwrap();
-    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
-    assert!(tree.contains("st-wsl-button"), "WSL dropdown button must render on This computer: {tree}");
-    // The hint only appears once settings.json accepted the choice (save sets person.wsl).
-    assert!(tree.contains("Restart to switch to Debian"), "the chosen distro must be saved and offered a restart: {tree}");
-
-    assert!(tree.contains("st-wsl-restart"), "the pending choice must offer Restart: {tree}");
-
-    // Opening the dropdown lists Windows, Ubuntu, and Debian (excluding docker-desktop).
-    let mut p3 = props();
-    p3["section"] = json!("machines");
-    let mut values3 = fixture(true, p3, updates("current", "current"));
-    values3.insert("unavailableLayoutOptions".into(), json!({}));
-    values3.get_mut("window").unwrap()["platform"] = json!("windows");
-    let calls3 = Rc::new(RefCell::new(Calls::default()));
-    let policy3 = Policy::new().with_host_module(module(values3, calls3.clone())).unwrap();
-    let root3 = staged.wrapper("frame/settings", "this.picking = 'wsl';");
-    let window3 = cx.add_window(|_, _| Empty);
-    let mut session3 = window3
-        .update(cx, |_, window, cx| {
-            DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root3, policy3, window, cx).unwrap()
-        })
-        .unwrap();
-    cx.run_until_parked();
-    let tree3 = window3
-        .update(cx, |_, window, cx| {
-            let tree = session3.describe(window, cx).unwrap();
-            window.remove_window();
-            tree
-        })
-        .unwrap();
-    assert!(calls3.borrow().unexpected.is_empty(), "{:?}", calls3.borrow().unexpected);
-    assert!(
-        tree3.contains("Popup \"st-wsl-popover\"") && tree3.contains("@trigger") && tree3.contains("@content"),
-        "dropdown must open in an anchored Popup attached to its trigger button: {tree3}"
-    );
-    assert!(tree3.contains("st-wsl-list"), "dropdown list must render when picking='wsl': {tree3}");
-    let list_line = tree3.lines().find(|l| l.contains("st-wsl-list")).unwrap();
-    assert!(!list_line.contains(".w_full"), "dropdown popover must not stretch w_full: {list_line}");
-    assert!(tree3.contains("st-wsl-windows"), "Windows option must render: {tree3}");
-    assert!(tree3.contains("st-wsl-Ubuntu") && tree3.contains("Ubuntu (WSL)"), "Ubuntu (WSL) option must render: {tree3}");
-    assert!(tree3.contains("st-wsl-Debian") && tree3.contains("Debian (WSL)"), "Debian (WSL) option must render: {tree3}");
-    assert!(!tree3.contains("docker-desktop"), "docker-desktop must be filtered out: {tree3}");
-
-    // A saved but not yet applied choice keeps the picker and the active connection visible.
-    let mut p4 = props();
-    p4["section"] = json!("machines");
-    let mut values4 = fixture(true, p4, updates("current", "current"));
-    values4.get_mut("window").unwrap()["platform"] = json!("windows");
-    let tree4 = describe_with_values(
-        cx,
-        &staged,
-        "frame/settings",
-        values4,
-        Some("this.wslDistros = ['Ubuntu']; this.person.wsl = 'Ubuntu';"),
-    )
-    .unwrap();
-    assert!(tree4.contains("Restart to switch to Ubuntu"), "pending distro must be explicit: {tree4}");
-    assert!(tree4.contains("st-wsl-button") && tree4.contains("Ubuntu (WSL)"), "selector must show the saved choice: {tree4}");
-    assert!(tree4.contains("Connected · hc"), "active connection must remain visible: {tree4}");
-    let mut local_lines = tree4.lines().skip_while(|line| !line.contains("st-local-machine"));
-    let local_row = local_lines.next().expect("This computer row");
-    let indent = local_row.len() - local_row.trim_start().len();
-    let local = local_lines.take_while(|line| line.len() - line.trim_start().len() > indent).collect::<Vec<_>>().join("\n");
-    assert!(local.contains(".w[Number(7.0)] .h[Number(7.0)]"), "This computer's status dot must remain visible: {local}");
-}
-
-#[gpui::test]
-fn settings_wsl_list_error_keeps_selected_or_active_picker(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    for active in [false, true] {
-        let mut p = props();
-        p["section"] = json!("machines");
-        let mut values = fixture(true, p, updates("current", "current"));
-        values.get_mut("window").unwrap()["platform"] = json!("windows");
-        values.get_mut("settings").unwrap()["wsl"] = if active { json!("Ubuntu") } else { Value::Null };
-        let setup = format!("this.wslDistros = []; this.person.wsl = {}; this.wslListError = \"Couldn't list WSL distros: unavailable\";", if active { "null" } else { "'Ubuntu'" });
-        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&setup)).unwrap();
-        assert!(tree.contains("Couldn't list WSL distros: unavailable"), "list failure must be visible: {tree}");
-        assert!(tree.contains("st-wsl-button"), "selected or active WSL must keep the picker: {tree}");
+    for platform in ["linux", "windows", "macos"] {
+        let mut values = fixture(true, json!({"section":"machines"}), updates("current", "current"));
+        values.get_mut("window").unwrap()["platform"] = json!(platform);
+        values.get_mut("settings").unwrap()["wsl"] = json!("Ubuntu");
+        let tree = describe_with_values(
+            cx, &staged, "frame/settings", values,
+            Some("this.wslDistros = ['Ubuntu', 'Debian']; this.person.wsl = 'Debian';"),
+        ).unwrap();
+        for label in ["st-s-look", "Agent executables", "st-paths-save", "Interface language"] {
+            assert!(tree.contains(label), "{platform} / {label}: {tree}");
+        }
+        for label in ["st-s-machines", "st-wsl", "st-local-machine", "Debian", "Ubuntu"] {
+            assert!(!tree.contains(label), "{platform} / {label}: {tree}");
+        }
     }
 }
 
 #[gpui::test]
-fn settings_wsl_distinguishes_active_and_pending_distros(cx: &mut TestAppContext) {
+fn local_missions_show_attention_and_paths(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let mut p = props();
-    p["section"] = json!("machines");
-    let mut values = fixture(true, p, updates("current", "current"));
-    values.get_mut("window").unwrap()["platform"] = json!("windows");
-    values.get_mut("settings").unwrap()["wsl"] = json!("Ubuntu");
-    values.get_mut("updates").unwrap()["core"]["version"] = Value::Null;
-    let tree = describe_with_values(
-        cx,
-        &staged,
-        "frame/settings",
-        values,
-        Some("this.wslDistros = ['Ubuntu', 'Debian']; this.person.wsl = 'Debian';"),
-    ).unwrap();
-    assert!(tree.contains("WSL (Ubuntu)"), "active distro remains Ubuntu until restart: {tree}");
-    assert!(tree.contains("Restart to switch to Debian"), "pending distro must be explicit even before core version arrives: {tree}");
-    assert!(tree.contains("st-wsl-restart"), "restart must not depend on the core version check: {tree}");
+    let foot = describe(cx, &staged, "mods/sheet-side", true, json!({"part":"foot"}), updates("current", "current"), None).unwrap();
+    assert!(foot.contains("sheet-missions") && foot.contains("sheet-attention"), "{foot}");
+    assert!(!foot.contains("This computer") && !foot.contains("Manage machines"), "{foot}");
+    let panel = describe(cx, &staged, "mods/herdr-cn", true, json!({"docked":true}), updates("current", "current"), None).unwrap();
+    for label in ["Set up your team", "/fixture/claude", "/fixture/codex", "Create crew", "Database backup", "Hide panel"] {
+        assert!(panel.contains(label), "{label}: {panel}");
+    }
+}
+
+#[gpui::test]
+fn update_proxy_initially_hides_http_credentials(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for http in [true, false] {
+        let setup = http.then_some("this.proxyMode = 'http';");
+        let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), updates("current", "current"), setup).unwrap();
+        assert!(tree.contains("Save and test") && tree.contains("Trusted enterprise CA"), "{tree}");
+        assert_eq!(tree.contains("Proxy password"), http, "{tree}");
+        assert_eq!(tree.contains("Proxy username"), http, "{tree}");
+    }
 }
 
 #[gpui::test]

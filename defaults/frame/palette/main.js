@@ -9,7 +9,8 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exists, readdir, readFile } from "fs/promises";
-import { appHome, commands, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+import { cn, appHome, commands, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+const tr = text => typeof cn === "function" ? cn({op:"translate",text}) : text;
 
 // The list keeps one height while you move: rows and group titles have fixed
 // heights, and the window shows as many as fit in LIST_H.
@@ -65,6 +66,7 @@ const NAMED = [
 
 // Commands that act on something you point at (ids, terminals): not for a list.
 const HIDDEN = new Set([
+  "app.feedback", "app.update_core",
   "space.move", "tab.move", "space.select", "tab.select", "pane.focus", "terminal.keep",
   "terminal.park", "terminal.kill", "terminal.show", "agent.focus", "layout.set", "layout.toggle",
   "layout.show", "layout.hide", "layout.resize", "layout.select", "mod.open", "overlay.close",
@@ -277,7 +279,7 @@ function fuzzy(q, text) {
 export default class Palette extends View {
   init(_props, cx) {
     this.query = "";
-    this.input = InputState.new({ placeholder: "Type a command…" });
+    this.input = InputState.new({ placeholder: tr("Type a command…") });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); this.at = 0; cx.notify(); });
     this.input.on("submit", () => this.go(this.rows()[this.at]?.e));
     this.input.focus();
@@ -317,7 +319,13 @@ export default class Palette extends View {
 
   // The rows to show: grouped when empty, ranked while typing.
   rows() {
-    const all = entries(this.mods);
+    const all = entries(this.mods).map(entry => {
+      if (typeof cn !== "function") return entry;
+      const title = entry.name === "app.theme" ? tr("Theme")+entry.title.slice(5)
+        : entry.name === "layout.switch" && entry.args.name ? tr("Layout")+entry.title.slice(6)
+        : tr(entry.title);
+      return {...entry,title, words:entry.title + " " + entry.words};
+    });
     const q = this.query.trim().toLowerCase().replace(/\s+/g, "");
     if (!q) {
       const recent = this.recent.map((id) => all.find((e) => e.id === id)).filter(Boolean).slice(0, 5);
@@ -399,7 +407,7 @@ export default class Palette extends View {
       const k = keyOf(r.e, bound);
       list.push(
         place(h_flex(), row, row + ROW_H)
-          .id(`pl-${i}`)
+          .id(`pl-${i}`).role("button").accessibility_label(r.e.title).tooltip(r.e.title)
           .mx(6)
           .px(10)
           .gap(10)

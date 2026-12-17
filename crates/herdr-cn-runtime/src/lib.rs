@@ -1,0 +1,232 @@
+//! Durable in-process Mission scheduler and offline reporting.
+//!
+//! The application creates one Runtime per data directory. Multiple windows and
+//! hot-reloaded mods use clones. All external calls happen outside the SQL mutex.
+mod commands;
+mod inbox;
+mod model;
+mod scheduler;
+mod store;
+mod transport;
+
+pub use inbox::validate_report;
+pub use transport::*;
+
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use store::Store;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone)]
+pub struct Runtime(Arc<Control>);
+
+struct Control {
+    shared: Arc<Shared>,
+    worker: thread::Thread,
+    done: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+    }
+}
+struct Shared {
+    store: Mutex<Option<Store>>,
+    stop: AtomicBool,
+    revision: AtomicU64,
+}
+
+impl Shared {
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Store>>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "数据库线程异常，请重启 / Storage thread failed. Restart".into())
+    }
+    fn changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn diagnostic(e: anyhow::Error) -> String {
+    if matches!(
+        e.downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DiskFull)
+    ) {
+        format!("磁盘已满，请释放空间 / Disk full. Free space and retry: {e:#}")
+    } else {
+        format!("{e:#}")
+    }
+}
+
+const STOPPED: &str = "调度器已停止 / Scheduler stopped";
+
+impl Runtime {
+    pub fn start(home: PathBuf, transport: impl Transport) -> Result<Self, String> {
+        let mut store = Store::open(&home).map_err(diagnostic)?;
+        scheduler::recover(&mut store).map_err(diagnostic)?;
+        let shared = Arc::new(Shared {
+            store: Mutex::new(Some(store)),
+            stop: AtomicBool::new(false),
+            revision: AtomicU64::new(1),
+        });
+        let (done, rx) = mpsc::channel();
+        let own = shared.clone();
+        let worker = thread::Builder::new()
+            .name("herdr-cn-mission".into())
+            .spawn(move || {
+                work(&own, transport);
+                if let Ok(mut db) = own.lock() {
+                    db.take();
+                }
+                let _ = done.send(());
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self(Arc::new(Control {
+            shared,
+            worker: worker.thread().clone(),
+            done: Mutex::new(rx),
+        })))
+    }
+
+    pub fn request(&self, request: Value) -> Result<Value, String> {
+        let mut guard = self.0.shared.lock()?;
+        if self.0.shared.stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
+        let result = guard
+            .as_mut()
+            .ok_or(STOPPED)?
+            .request(&request)
+            .map_err(diagnostic)?;
+        if request["op"] != "snapshot" && request["op"] != "attention" {
+            self.0.shared.changed();
+            self.0.worker.unpark();
+        }
+        Ok(result)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.0.shared.revision.load(Ordering::Acquire)
+    }
+
+    /// Hold all new work while the app drains windows on quit. A subsequent
+    /// prepare_update still checks for in-flight work and takes a backup.
+    pub fn freeze(&self) {
+        if let Ok(mut guard) = self.0.shared.lock()
+            && let Some(s) = guard.as_mut()
+        {
+            s.updating = true;
+        }
+    }
+
+    pub fn prepare_update(&self) -> Result<(), String> {
+        let mut guard = self.0.shared.lock()?;
+        guard
+            .as_mut()
+            .ok_or(STOPPED)?
+            .prepare_update()
+            .map_err(diagnostic)
+    }
+
+    pub fn cancel_update(&self) {
+        if let Ok(mut guard) = self.0.shared.lock()
+            && let Some(s) = guard.as_mut()
+        {
+            s.updating = false;
+            self.0.worker.unpark();
+        }
+    }
+
+    /// Stop claiming work immediately; an unresponsive Core cannot hold up
+    /// shutdown forever. In-flight intents are already durable in SQLite.
+    pub fn shutdown(&self) {
+        self.0.shared.stop.store(true, Ordering::Release);
+        self.0.worker.unpark();
+        if let Ok(done) = self.0.done.lock() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+fn work(shared: &Shared, mut transport: impl Transport) {
+    let mut outstanding: Option<scheduler::Outcome> = None;
+    let mut tick = Instant::now();
+    loop {
+        let stopping = shared.stop.load(Ordering::Acquire);
+        if stopping && outstanding.is_none() {
+            break;
+        }
+        let action = {
+            let Ok(mut guard) = shared.lock() else { break };
+            let Some(store) = guard.as_mut() else { break };
+            let changes = store.db.total_changes();
+            let result = (|| {
+                // If SQLite cannot write, retry this exact outcome first.
+                // Never repeat its transport call.
+                if let Some(outcome) = &outstanding {
+                    outcome.commit(&mut store.db)?;
+                    outstanding = None;
+                    store.busy = false;
+                }
+                if shared.stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let due = Instant::now() >= tick;
+                let action = scheduler::prepare(store, due)?;
+                store.busy = action.is_some();
+                if due {
+                    tick = Instant::now() + Duration::from_millis(500);
+                }
+                Ok(action)
+            })();
+            if changes != store.db.total_changes() {
+                shared.changed();
+            }
+            match result {
+                Ok(action) => {
+                    if !store.diagnostic.is_empty() {
+                        store.diagnostic.clear();
+                        shared.changed();
+                    }
+                    action
+                }
+                Err(error) => {
+                    let text = diagnostic(error);
+                    if store.diagnostic != text {
+                        eprintln!("herdr-cn-runtime: {text}");
+                        store.diagnostic = text;
+                        shared.changed();
+                    }
+                    if stopping {
+                        break;
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(action) = action {
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+            outstanding = Some(action.run(&mut transport));
+        } else if !shared.stop.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,12 @@
+name: Upstream compatibility
+on:
+  schedule:
+    - cron: "18 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  trial:
+    uses: ./.github/workflows/native.yml
+    with:
+      sync: true

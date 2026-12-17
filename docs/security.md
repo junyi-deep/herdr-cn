@@ -1,69 +1,19 @@
-# Security and privacy
+# 安全与隐私
 
-## Mods have your access
+## 本机权限
 
-A mod is trusted JavaScript running inside Herdr. It can run programs with your environment, fetch URLs and read files.
-The built-in file API limits writes to the app home, but a mod can run a program to write elsewhere. That is not a security boundary.
-Mods can also run programs on connected machines.
+mod 是以当前用户权限运行的受信代码。它可以读取文件、启动程序、访问网络和调用宿主 API。布局也可引用 mod。导入检查会执行代码。只安装已审查的扩展，避免在陌生项目中批准危险的终端操作。运行时的归属检查用于防止串线，同一系统账户下的恶意进程仍可能伪造消息。
 
-There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
-Layouts can load mods. Check those references too.
+本机控制端点允许检查窗口、调用命令和截图。Core 使用按产品数据目录派生的独立会话和端点。限制数据目录权限，勿与不信任的用户共用系统账户。上游 Core 的通用 CLI 仍保有上游能力，应用不提供远程主机管理。
 
-## What stays on disk
+## 本地数据
 
-The default app home is `~/.config/herdr-app`, including on macOS and Windows (under your user home).
-`XDG_CONFIG_HOME` changes the config root. `HERDR_APP_HOME` selects an app home directly and takes precedence.
+`HERDR_CN_HOME` 指定数据目录，默认 `$XDG_CONFIG_HOME/herdr-cn` 或 `~/.config/herdr-cn`。其中包含个人设置、按键、布局、窗口状态、扩展、共享状态、更新设置和 `mission` 目录。调试构建兼容上游测试变量 `HERDR_APP_HOME`。工作区文档和 PTY 由隔离会话的 Core 管理。删除应用配置不会终止这些进程。
 
-This folder holds your settings, keys, layouts, mods, generated agent guide and API types.
-It also holds mod data, shared state, window positions, this screen's focus and zoom, update notes and cached media, and telemetry while enabled.
-Mods may store sensitive data here. Herdr does not encrypt this folder.
-The [installed guide's file map](../defaults/AGENTS.md#the-files) explains the files.
+任务、参数、回报、离线文件和备份以本机用户可读的形式保存。启动参数也可能在进程列表中可见。不要把密钥填入提示词、参数、消息或产物 URL。请用 CLI 自身的登录工具。更新代理密码仅写系统凭据库，普通 JSON 保存引用。请在卸载前按需清除代理凭据。
 
-Spaces, tabs and splits are stored in each machine's core document, not in the app home.
-Terminals and their output belong to [herdr-core](https://github.com/herdrdev/herdr-core).
-Removing the app home does not stop the core or erase its data.
+产品关闭上游遥测。提交反馈时请自己检查即将公开的内容。第三方扩展、Agent 和终端程序各自决定其网络访问。应用的更新网络参数只影响更新请求。
 
-The app exposes a local control socket in its home so agents can inspect and drive the window.
-Treat access to that home as access to the window and its commands.
-Remote connections use SSH through the core.
+## 发布信任
 
-## Updates and signing
-
-Installed releases check the Herdr release service, download an update, and check its SHA-256 checksum against the release manifest before unpacking it.
-In Automatic mode, the app switches to the downloaded version on quit. Notify only fetches release metadata hourly and downloads on request. Off checks only on request. In Notify only and Off, a staged update applies when you choose Restart to update. Set `HERDR_APP_NO_UPDATE=1` to disable in-app checks and updates.
-On macOS, Finder and Dock launches don’t inherit shell environment variables. Set `"updates": "off"` in `settings.json` to turn off automatic updates for GUI installs, including Homebrew casks.
-Source builds do not update themselves. Core updates run through the core's updater. The app only starts a core update automatically in Automatic mode, after an app update.
-
-A checksum from the same service detects a damaged download; it is not an independent signature on the manifest.
-The app does not verify a separate cryptographic signature on update manifests.
-
-The release pipeline supports Apple Developer ID signing on macOS and Azure artifact signing on Windows when their credentials are configured.
-Without them, packages can be unsigned or ad hoc signed.
-On macOS the installer and updater verify certificate-signed bundles and preserve their signatures.
-Apple notarization is tested separately; it is not required for publishing a release.
-Do not assume every download is notarized or signed.
-
-## Telemetry
-
-Usage telemetry is **on by default**. Release builds send a small daily report to `https://telemetry.herdr.dev/v1/report` with a random install ID.
-Reports include app and core versions, OS and architecture, bucketed usage time and counts, known agent names, built-in layout names, mod counts, app command names, and fixed event counters.
-Custom layout names become `custom`; custom mod names are not sent.
-Terminal text, prompts, file contents, folder paths and free-text names are not included.
-
-Turn it off in **Settings → Privacy**. That page also lets you inspect the report.
-Or set this field in your existing `settings.json`:
-
-```json
-{
-  "telemetry": false
-}
-```
-
-Turning it off deletes the local install ID and unsent reports. It cannot recall reports already sent.
-For one run, set `DO_NOT_TRACK=1` or `HERDR_TELEMETRY=0`. CI environments disable collection too.
-Ordinary source builds collect locally while enabled but do not send, unless pointed at a test endpoint with `HERDR_TELEMETRY_URL`.
-
-Telemetry being off does not stop update checks, mod network requests or feedback you choose to send.
-Feedback is drafted for you to review and send, not sent silently.
-
-[Back to Herdr](../README.md)
+更新公钥固定在客户端，校验 Ed25519 签名、目标架构、版本和文件摘要。更新程序保持系统 TLS 校验。不要为代理错误禁用证书验证。检查 [签名、升级和回退说明](cn-release.md) 了解安装包签名状态、首次信任和恢复步骤。

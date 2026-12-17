@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, hc, keys, layout, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
+import { agents, checking, cn, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -17,43 +17,18 @@ export default class SheetSide extends View {
       this.scroll = ScrollHandle.new();
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
-      if (shared("herd.enabled") && persist && !shared("herd.discoveryDismissed")) {
-        const refresh = cx => {
-          if (!window()?.visible || this.loadingHerd || this.herdUnsupported || shared("herd.discoveryDismissed")) return;
-          this.loadingHerd = true;
-          cx.spawn(async cx => {
-            try {
-              const result = await hc(["--json", "network", "status"]);
-              let status = null;
-              try { status = JSON.parse(result.stdout || result.stderr); } catch {}
-              if (result.code !== 0) {
-                const kind = status?.error?.kind;
-                if (!status || ["usage", "unknown_method", "method_not_found"].includes(kind)) {
-                  this.herdUnsupported = true;
-                }
-                return;
-              }
-              this.unpaired = status.joined === false && status.sync_state !== "removed";
-              if (status.joined) setShared("herd.discoveryDismissed", true);
-              cx.notify();
-            } catch {} finally { this.loadingHerd = false; }
-          });
-        };
-        refresh(cx);
-        cx.timer.every(60000, refresh);
-      }
     }
   }
 
   button(t, id, glyph, label, action) {
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
-      .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
+      .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().role("button").tab_index(0).accessibility_label(label).tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, 15));
   }
 
   search(t, mac, width) {
     const hint = formatShortcut(keys().find(k => k.section === "global" && k.action === "app.palette")?.keys, mac);
-    return h_flex().id("sheet-search").h(28).flex_1().min_w(0).items_center().px(9).gap(8).rounded(7)
+    return h_flex().id("sheet-search").role("button").tab_index(0).accessibility_label("Search or run").tooltip("Search or run").h(28).flex_1().min_w(0).items_center().px(9).gap(8).rounded(7)
       .bg(t.hover).text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => run("app.palette"))
       .child(image("frame/welcome/herdr.png").size(16).rounded(4).flex_none())
@@ -93,24 +68,40 @@ export default class SheetSide extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title);
   }
 
+  attention() {
+    if (checking() || typeof cn !== "function") return 0;
+    try {
+      const revision = cn({op:"revision"});
+      if (this.attentionRevision !== revision) {
+        this.pendingCount = cn({op:"attention"}).count;
+        this.attentionRevision = revision;
+      }
+      return this.pendingCount;
+    } catch {
+      // The workbench itself shows a detailed diagnostic if the database is unavailable.
+      return 0;
+    }
+  }
+
   footer(t, narrow) {
-    const machine = spaces().find(s => s.active)?.machine ?? null;
-    const label = machine ?? "This computer";
-    const openMachines = () => openOverlay({ mod: "sheet-side", kind: "popup", width: 220, height: 320,
-      props: { menu: "machines" } });
+    const pending = this.attention();
+    const label = "Missions and crews";
+    const openMissions = () => run("mod.open",{name:"herdr-cn"});
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
+      .child(this.button(t, "sheet-missions", "layers", label, openMissions).w(22).relative()
+        .when(pending > 0, el => el.child(div().id("sheet-attention").absolute().top(2).right(0).size(6).rounded_full().bg(t.blocked))))
       .child(settings.w(22));
 
-    // A hairline like the one over Agents: a long list ends here instead of running into the footer.
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
-      .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
-        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
-        .child(icon(machine ? "server" : "monitor", 15))
-        .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
+      .child(h_flex().id("sheet-missions").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
+        .role("button").tab_index(0).accessibility_label(label).tooltip(label)
+        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMissions)
+        .child(icon("layers", 15))
+        .child(div().min_w(0).truncate().child(label))
+        .when(pending > 0, el => el.child(div().id("sheet-attention").flex_none().text_color(t.blocked).font_semibold().child(String(pending)))))
       .child(settings);
   }
 
@@ -154,18 +145,6 @@ export default class SheetSide extends View {
         .children(spaceRows));
   }
 
-  herdDiscovery(t) {
-    return v_flex().id("herd-discovery").flex_none().mx(8).mb(7).p(8).gap(4).rounded(8)
-      .bg(t.raised).border_1().border_color(t.border)
-      .child(h_flex().items_start().gap(5)
-        .child(div().flex_1().min_w(0).font_medium().text_size(12).text_color(t.foreground).child("Reach your spaces from anywhere"))
-        .child(this.button(t, "herd-discovery-dismiss", "x", "Dismiss herd setup", () => setShared("herd.discoveryDismissed", true)).size(19)))
-      .child(div().text_size(11.5).line_height("15px").text_color(t.muted).child("Pair your phone or other computers without SSH config."))
-      .child(div().id("herd-discovery-setup").self_start().px(7).py(3).rounded(5).bg(t.hover).text_size(11.5)
-        .text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.selected))
-        .on_click(() => run("mod.open", { name: "machine-add" })).child("Set up"));
-  }
-
   agentList(t, narrow) {
     const grouped = groupedBySpace();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
@@ -178,7 +157,6 @@ export default class SheetSide extends View {
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))
-      .when(!narrow && this.unpaired && !shared("herd.discoveryDismissed"), el => el.child(this.herdDiscovery(t)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

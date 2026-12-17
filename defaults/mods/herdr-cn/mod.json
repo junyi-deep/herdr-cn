@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Missions",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 640, "height": 0.82, "modal": true },
+  "palette": [
+    { "title": "Missions and crews", "command": "mod.open", "args": { "name": "herdr-cn" }, "words": "编队 协作 任务 计划 动态 成员 agents teams missions crew feed" }
+  ]
+}

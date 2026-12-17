@@ -18,7 +18,7 @@ export function hc(args: string[]): Promise<ExecResult>;
 
 /** The user's home directory. */
 export function home(): string;
-/** The app's folder (`~/.config/herdr-app`, or `$HERDR_APP_HOME`): settings.json, keys.json, layouts/. */
+/** The app's folder (`~/.config/herdr-cn`, or `$HERDR_CN_HOME`): settings.json, keys.json, layouts/. */
 export function appHome(): string;
 /** True while `herdr-app check` loads this mod: `init()` runs for real there
  *  (exec and writeTextFile included), so guard process side effects. */
@@ -49,7 +49,7 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
- *  file (absolute, or relative to ~/.config/herdr-app). */
+ *  file (absolute, or relative to ~/.config/herdr-cn). */
 export function playSound(sound: string): null;
 
 /**
@@ -577,3 +577,8 @@ export interface FolderWatch extends Promise<string[]> {
   /** Resolves with [] and releases this call's watch. Safe to call again or after settlement. */
   cancel(): void;
 }
+
+/** herdr-cn only. Reads subscribe this view to committed changes. Use revision or
+ * snapshot in render. Mutations belong in event handlers and accept operation_id.
+ * Errors throw. The CLI and updater never run on a JavaScript timer. */
+export function cn(request: { op: string; [key: string]: unknown }): any;

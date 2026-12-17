@@ -1,6 +1,6 @@
 //! `herdr-app do <command> [--arg value ... | json]`, `herdr-app ls`, `herdr-app commands`
 //! and `herdr-app status`: drive a running window from a shell (agents, tests)
-//! over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
+//! over `$HERDR_CN_HOME/herdr-app.sock`, one JSON line each way.
 
 use crate::mods::{self, Request};
 use serde_json::{Value, json};

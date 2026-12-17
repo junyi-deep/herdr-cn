@@ -13,7 +13,7 @@ export const keyboardPage = {
     const rows = choices.map(([value, label], i) => {
       const on = (this.person.option_as_alt ?? "auto") === value;
       return h_flex()
-        .id(`st-option-${value}`)
+        .id(`st-option-${value}`).role("button").tab_index(0).accessibility_label(label).tooltip(label)
         .gap(10)
         .min_h(52)
         .px(16)

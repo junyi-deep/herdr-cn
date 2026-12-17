@@ -2474,7 +2474,23 @@ impl Interactivity {
                             .hover_state
                             .get_or_insert_with(Default::default);
                     }
-                    if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
+                    // herdr-cn: keyboard focus uses the same viewport-fitted
+                    // window layer as hover, anchored to the focused control.
+                    if window.last_input_was_keyboard()
+                        && let Some(focus) = self.tracked_focus_handle.as_ref()
+                        && focus.is_focused(window)
+                        && let Some(builder) = self.tooltip_builder.as_ref()
+                    {
+                        let view = (builder.build)(window, cx);
+                        let focus = focus.clone();
+                        self.tooltip_id = Some(window.set_tooltip(AnyTooltip {
+                            view,
+                            mouse_position: bounds.bottom_left(),
+                            check_visible_and_update: Rc::new(move |_, window, _| {
+                                window.last_input_was_keyboard() && focus.is_focused(window)
+                            }),
+                        }));
+                    } else if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                         if self.tooltip_builder.is_some() {
                             self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
                         } else {

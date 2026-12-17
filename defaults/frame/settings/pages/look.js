@@ -1,6 +1,9 @@
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popup } from "gpui-base";
-import { run, theme, themes, fonts, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile } from "herdr";
+import { run, theme, themes, fonts, settings, layout, layoutOptions, layouts, shared, appHome, readTextFile } from "herdr";
+import * as frame from "herdr";
+
+const tr = text => frame.cn?.({op:"translate",text}) ?? text;
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -21,7 +24,7 @@ export const lookPage = {
     this.previews = Object.create(null);
     this.previewsOf = "";
     this.layoutTitles = Object.create(null);
-    this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
+    this.fontInput = InputState.new({ placeholder: tr("Type to search fonts") });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
   },
 
@@ -140,7 +143,8 @@ export const lookPage = {
 
   layoutOptionRows(t) {
     const shown = layout();
-    const unavailable = unavailableLayoutOptions();
+    // The standalone checker runs without the private settings-frame API.
+    const unavailable = frame.unavailableLayoutOptions?.() ?? {};
     const entries = Object.entries(shown?.options ?? {}).filter(([, option]) => option.kind === "switch" || option.kind === "choice");
     if (!entries.length) return null;
 
@@ -163,7 +167,7 @@ export const lookPage = {
     return v_flex()
       .w_full()
       .child(h_flex().px(16).pt(10).gap(8).flex_wrap().items_center()
-        .child(div().text_size(12).font_medium().text_color(t.muted).child(`${title} options`))
+        .child(div().text_size(12).font_medium().text_color(t.muted).child(tr(title)+" · "+tr("Layout options")))
         .child(div().text_size(12).text_color(t.muted).child("Only affects this layout.")))
       .child(this.rows(t, entries.map(([key, option]) => {
         const id = `st-opt-${key}`;
@@ -352,7 +356,7 @@ export const lookPage = {
           .h(200)
           .p(4)
           .overflow_y_scrollbar()
-          .when(!q, (el) => el.child(item(`st-fd-${which}`, `Default (${def})`, def, (_e, cx) => choose(null, cx))))
+          .when(!q, (el) => el.child(item(`st-fd-${which}`, tr("Default")+" ("+def+")", def, (_e, cx) => choose(null, cx))))
           .children(matches.map((f, i) => item(`st-fi-${which}-${i}`, f, f, (_e, cx) => choose(f, cx)))),
       );
   },
@@ -399,7 +403,7 @@ export const lookPage = {
       this.row(
         t,
         "Terminal font weight",
-        own("font_weight", s.font_weight, 500) ? override : `Bold text is ${s.font_weight_bold ?? 700} (font_weight_bold in settings.json).`,
+        own("font_weight", s.font_weight, 500) ? override : tr("Bold weight")+" · "+(s.font_weight_bold ?? 700)+" (settings.json · font_weight_bold)",
         this.stepper(t, "st-font_weight", `${fontWeight}`, (_e, cx) => step("font_weight", fontWeight, -100, 100, 900, cx), (_e, cx) => step("font_weight", fontWeight, 100, 100, 900, cx)),
         "font_weight",
       ),
@@ -421,6 +425,7 @@ export const lookPage = {
     return v_flex()
       .w_full()
       .gap(20)
+      .child(this.languageAndAgents(t))
       .child(this.layoutPicker(t, cx))
       .child(this.group(t, "Appearance", [
         this.row(t, "Color mode", "Applies across layouts.", this.appearancePicker(t), "appearance"),

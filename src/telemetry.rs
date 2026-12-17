@@ -81,7 +81,7 @@ fn dir() -> PathBuf {
 /// Why it's off for this run, whatever the setting says.
 fn env_off() -> Option<&'static str> {
     static OFF: OnceLock<Option<&'static str>> = OnceLock::new();
-    *OFF.get_or_init(read_env_off)
+    *OFF.get_or_init(|| read_env_off().or(Some("herdr-cn")))
 }
 
 fn read_env_off() -> Option<&'static str> {

@@ -98,6 +98,7 @@ import {
   home,
   appHome,
   checking,
+  cn,
   readTextFile,
   writeTextFile,
   knownAgents,
@@ -434,6 +435,7 @@ export default class KitchenSink extends View {
     void home();
     void appHome();
     void checking();
+    void cn({ op: "revision" });
     playSound("done");
     run("space.next");
     void machines();

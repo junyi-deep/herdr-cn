@@ -146,7 +146,7 @@ export const ui = {
       .when(confirm, el => el.bg(t.dangerFill).text_color("#ffffff").font_semibold())
       .when(danger, el => el.text_color(t.danger))
       .when(kind === "secondary", el => el.border_1().border_color(t.border).bg(t.control).text_color(t.foreground))
-      .when(Boolean(onClick), el => el.role("button").cursor_pointer()
+      .when(Boolean(onClick), el => el.role("button").tab_index(0).accessibility_label(label).tooltip(label).cursor_pointer()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .hover(s => primary || confirm ? s.opacity(0.88) : s.bg(danger ? t.blocked + "16" : t.controlHover))
         .on_click(onClick))
@@ -160,7 +160,7 @@ export const ui = {
 
   stepper(t, id, value, onMinus, onPlus) {
     const button = (key, label, action) =>
-      div().id(`${id}-${key}`).w(28).h(28).flex().items_center().justify_center()
+      div().id(`${id}-${key}`).role("button").tab_index(0).tooltip(key === "minus" ? "Decrease" : "Increase").accessibility_label(key === "minus" ? "Decrease" : "Increase").w(28).h(28).flex().items_center().justify_center()
         .cursor_pointer().text_size(15).text_color(t.dim)
         .hover(s => s.bg(t.controlHover).text_color(t.foreground))
         .on_click(action).child(label);
@@ -185,7 +185,7 @@ export const ui = {
     return h_flex().p(2).gap(2).rounded(8).border_1().border_color(t.subtleBorder).bg(t.rail)
       .children(options.map(([value, label]) => {
         const selected = current === value;
-        return div().id(`${id}-${label}`).px(10).h(24).flex().items_center().rounded(6)
+        return div().id(`${id}-${label}`).role("button").tab_index(0).accessibility_label(label).tooltip(label).px(10).h(24).flex().items_center().rounded(6)
           .text_size(12.5).font_medium().text_color(selected ? t.foreground : t.muted).cursor_pointer()
           .when(selected, el => el.bg(t.control).border_1().border_color(t.border))
           .hover(s => s.bg(t.controlHover).text_color(t.foreground))

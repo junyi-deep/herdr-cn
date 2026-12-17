@@ -17,8 +17,9 @@ export default class TerminalsPane extends View {
   }
 
   button(id, icon, command, args) {
+    const label = {"split-right":"Split right","split-down":"Split down",zoom:"Zoom pane",unzoom:"Show all panes",close:"Close pane"}[icon];
     return div()
-      .id(id)
+      .id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
       .p(4)
       .rounded(5)
       .text_color("#5d6168")

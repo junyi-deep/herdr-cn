@@ -70,6 +70,7 @@ const DEFAULT_APPLICATION: &str = "app";
 /// Built once by the host and shared by handle: a view holds one, a call frame
 /// borrows it, and two plugins hold two.
 pub struct Policy {
+    pub(crate) display: Option<fn(&str) -> String>,
     /// The name this application's panels are filed under.
     ///
     /// A dock layout persists a panel by name, and two applications that both
@@ -122,12 +123,20 @@ impl Policy {
     /// A policy that permits nothing. Every grant is added deliberately.
     pub fn new() -> Self {
         Self {
+            display: None,
             application: Rc::from(DEFAULT_APPLICATION),
             capabilities: Capabilities::default(),
             modules: Rc::new(RefCell::new(Rc::new(HostModules::default()))),
             store: Rc::new(RefCell::new(None)),
             session: Rc::new(RefCell::new(Some(Storage::in_memory()))),
         }
+    }
+
+    /// Localize display strings only for the application that supplied them.
+    /// Identifiers, values, inputs, the script snapshot and PTYs are untouched.
+    pub fn with_display_translator(mut self, translator: Option<fn(&str) -> String>) -> Self {
+        self.display = translator;
+        self
     }
 
     /// Names the application this policy answers for.
@@ -287,6 +296,7 @@ impl Policy {
             // Carried, not reset: the name is what the application's persisted
             // panels are filed under, and a copy that renamed them would lose
             // the layout the user had.
+            display: self.display,
             application: self.application.clone(),
             capabilities: self.capabilities.clone(),
             modules: self.modules.clone(),

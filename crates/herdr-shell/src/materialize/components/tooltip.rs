@@ -82,6 +82,7 @@ impl Render for TooltipLabel {
             .border_1()
             .border_color(colors.border)
             .rounded(radius.md)
+            .max_w(gpui::px(320.))
             .text_sm()
             .child(self.text.clone())
     }
@@ -101,8 +102,9 @@ where
     };
 
     // HERDR: embedded mods have an AppWindow root, so use GPUI's window-owned tooltip.
-    if window.root::<ShellRoot>().flatten().is_none() {
-        return element.tooltip(move |_, cx| cx.new(|_| TooltipLabel { text: text.clone() }).into());
+    // GPUI permits only one on_hover handler. Keep a mod's own listener.
+    if behavior.on_hover.is_some() || window.root::<ShellRoot>().flatten().is_none() {
+        return element.tooltip_show_delay(std::time::Duration::from_millis(220)).tooltip(move |_, cx| cx.new(|_| TooltipLabel { text: text.clone() }).into());
     }
 
     // The trigger's own box, written during prepaint and read when the pointer

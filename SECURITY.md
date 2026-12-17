@@ -1,9 +1,5 @@
-# Security
+# 安全报告
 
-Report vulnerabilities privately through [GitHub's Report a vulnerability](https://github.com/herdrdev/herdr-app/security/advisories/new). Don't post exploit details in a public issue.
+请优先通过仓库 Security 页的私密漏洞报告功能联系维护者。若该入口不可用，请在 Issues 中仅请求建立私下沟通渠道，不要公开攻击步骤、敏感数据或密钥。报告中写明平台、产品版本、触发条件和可观察影响。请使用脱敏的最小复现。
 
-Include the Herdr version, OS, what you found, steps to reproduce it, and the impact. A small proof of concept helps. Remove secrets and personal data from logs.
-
-Only the latest release is supported.
-
-For how Herdr handles trusted mods, updates and telemetry, see [security and privacy](docs/security.md).
+请阅读 [本地信任边界](docs/security.md) 和 [发行文件核验方式](docs/cn-release.md#首次安装前核验)。

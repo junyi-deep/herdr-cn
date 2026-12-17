@@ -149,7 +149,7 @@ export default class Agents extends View {
       .text_size(12.8)
       .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
       .children(SORTS.map((s) => h_flex()
-        .id(`sort-${s.id}`)
+        .id(`sort-${s.id}`).role("button").tab_index(0).accessibility_label(s.label).tooltip(s.label)
         .h(31)
         .px(8)
         .gap(9)
@@ -269,7 +269,7 @@ export default class Agents extends View {
         .items_center()
         .rounded(4)
         .text_size(11)
-        .text_color(open ? t.dim : (t[top] ?? t.dim))
+        .text_color(open ? t.dim : (t[top] ?? t.dim)).role("button").tab_index(0).accessibility_label(open ? "Hide helpers" : "Show helpers").tooltip(open ? "Hide helpers" : "Show helpers")
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
@@ -307,7 +307,7 @@ export default class Agents extends View {
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       if (collapsed) {
         return h_flex()
-          .id(`ag-${a.address}`)
+          .id(`ag-${a.address}`).role("button").tab_index(0).accessibility_label(a.space_name + " · " + a.tab_name).tooltip(a.space_name + " · " + a.tab_name)
           .h(26)
           .mx(6)
           .px(2)
@@ -346,7 +346,7 @@ export default class Agents extends View {
       const full = byPriority || isPinned;
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       return h_flex()
-        .id(`ag-${a.address}`)
+        .id(`ag-${a.address}`).role("button").tab_index(0).accessibility_label(a.space_name + " · " + a.tab_name).tooltip(a.space_name + " · " + a.tab_name)
         .px(8)
         .h(30)
         .flex_none()
@@ -362,7 +362,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
+        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`).role("button").tab_index(0).accessibility_label(this.folded.has(a.address) ? "Show helpers" : "Hide helpers").tooltip(this.folded.has(a.address) ? "Show helpers" : "Hide helpers")
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
             this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);

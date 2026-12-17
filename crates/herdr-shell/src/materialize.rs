@@ -766,6 +766,32 @@ pub(crate) fn try_materialize_subtree(
     with_error_frame(|| materialize_subtree(runtime, arena, root, window, cx))
 }
 
+// Nested views temporarily replace the parent translator. The guard also
+// restores it when a broken mod unwinds.
+type Translator = fn(&str) -> String;
+thread_local! {
+    static TRANSLATOR: Cell<Option<Translator>> = const { Cell::new(None) };
+}
+pub(crate) fn with_display<R>(translator: Option<Translator>, body: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Translator>);
+    impl Drop for Reset {
+        fn drop(&mut self) { TRANSLATOR.set(self.0); }
+    }
+    let _reset = Reset(TRANSLATOR.replace(translator));
+    body()
+}
+
+fn button_text(arena: &SpecArena, id: SpecId) -> Option<String> {
+    let node = arena.node(id)?;
+    if let Component::Text(text) = node.component()? {
+        let text = text.trim();
+        if !text.is_empty() && text.chars().count() <= 100 {
+            return Some(text.into());
+        }
+    }
+    node.children().iter().find_map(|child| button_text(arena, *child))
+}
+
 /// Materializes one node, carrying the text color down the description.
 ///
 /// GPUI resolves inherited text color while painting, but an svg needs the
@@ -791,6 +817,33 @@ fn materialize_node(
     };
 
     let (mut refinement, mut behavior, states, motions, slot_specs) = resolve_ops(arena, node);
+    // Infer a visible name only when the mod has not supplied a richer tip.
+    // The element itself owns both keyboard focus and the window overlay.
+    if (behavior.on_click.is_some() || !behavior.on_mouse_down.is_empty())
+        && matches!(component, Component::Button(_) | Component::Div | Component::HFlex | Component::VFlex)
+    {
+        if behavior.tooltip.is_none() {
+            behavior.tooltip = behavior.accessibility_label.clone()
+                .or_else(|| button_text(arena, id).map(SharedString::from))
+                .or_else(|| behavior.key.clone())
+                .or_else(|| match &component {
+                    Component::Button(name) => Some(name.clone().into()),
+                    _ => None,
+                });
+        }
+        if behavior.tooltip.is_some() && !behavior.disabled && behavior.on_click.is_some()
+            && behavior.tab_stop != Some(false) && behavior.focus_handle.is_none() {
+            behavior.tab_index.get_or_insert(0);
+        }
+    }
+    if let Some(translate) = TRANSLATOR.get() {
+        for text in [&mut behavior.tooltip, &mut behavior.accessibility_label].into_iter().flatten() {
+            *text = translate(text).into();
+        }
+    }
+    if behavior.accessibility_label.is_none() {
+        behavior.accessibility_label.clone_from(&behavior.tooltip);
+    }
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
     let svg_animation = if matches!(component, Component::Svg(_)) {
@@ -1086,7 +1139,10 @@ fn materialize_component(
         }
         Component::Module(spec) => materialize_module_component(spec, parts, window, cx),
         Component::TextView(spec) => materialize_text_view(runtime, spec, parts, cx),
-        Component::Text(value) => materialize_text_run(value, parts),
+        Component::Text(value) => {
+            let label = if let Some(translate) = TRANSLATOR.get() { translate(&value) } else { value };
+            materialize_text_run(label, parts)
+        },
         Component::Button(id) => materialize_button(runtime, id, parts, window),
         Component::Link(id) => materialize_link(runtime, id, parts),
         Component::Checkbox(id) => materialize_checkbox(runtime, id, parts),
@@ -2633,6 +2689,10 @@ fn flex_element(
     let stateful = with_input_handlers(stateful, &behavior, runtime);
     let stateful = components::dock::with_commands(stateful, &behavior, runtime, cx);
     let stateful = with_aria(stateful, &behavior);
+    let stateful = match behavior.accessibility_label.clone() {
+        Some(label) => stateful.aria_label(label),
+        None => stateful,
+    };
     let mut stateful = with_active_and_focus(stateful, &states);
     if !behavior.disabled
         && let Some(callback) = behavior.on_click

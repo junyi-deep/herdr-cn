@@ -373,9 +373,9 @@
                   "type": "column",
                   "hidden": true,
                   "size": {
-                    "px": 368
+                    "px": 416
                   },
-                  "min": 280,
+                  "min": 310,
                   "max": 900,
                   "children": [
                     {
@@ -400,6 +400,16 @@
                             "mod": "changes",
                             "props": {
                               "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "herdr-cn",
+                          "type": "block",
+                          "content": {
+                            "mod": "herdr-cn",
+                            "props": {
+                              "docked": true
                             }
                           }
                         }

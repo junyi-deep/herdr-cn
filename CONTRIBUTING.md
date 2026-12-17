@@ -1,25 +1,7 @@
-# Contributing
+# 参与开发
 
-Herdr is built to be changed by your agent. If what you want can be done with a mod or a layout, build it, there is no need to wait for us.
+请在原生 macOS arm64 或 Windows amd64 上按 [构建文档](docs/cn-release.md#锁定构建) 初始化子模块和工具链。开发包使用与正式包相同的固定 Core。运行前把对应的 Core、hc、回报程序和 Windows ConPTY 组件放在应用可执行文件同目录，设置独立的 `HERDR_CN_HOME`。不要用真实重要项目测试强杀、重试或恢复。
 
-Issues that ask for a custom mod, or for a feature a mod can already do, get closed.
+提交时写明复现步骤、期望、实际结果、受影响平台与验证命令。数据迁移需提供已有数据库上的测试和恢复说明。UI 改动同时检查简体中文与英文、窄窗、键盘、鼠标与触屏。新增依赖必须锁定，保留许可证。上游同步请查阅 [维护流程](docs/cn-release.md#同步上游)。
 
-The same goes for pull requests: the layouts and mods Herdr ships take fixes only. Build the features you want as your own mod.
-
-Please open an issue for:
-- bugs in Herdr itself or in the layouts and mods it ships with;
-- things a mod cannot do yet (a missing API, an event, a setting).
-
-Show what you built in [Discord](https://discord.gg/PsgRfzmUDg) or share it as a layout ([GitHub topic `herdr-layout`](https://github.com/topics/herdr-layout), see [herdr.dev/layouts](https://herdr.dev/layouts)).
-
-## Code contributions
-
-Discuss bigger changes in an issue first. Keep PRs small and focused.
-
-See [build from source](README.md#build-from-source) for setup. Run `just build` and `just check` (or `cargo test --locked`). On Linux, test UI changes with `scripts/sandbox up`, `scripts/sandbox shot` and `scripts/sandbox down`; it uses its own app home, core and display. Don't test against someone else's running app or core.
-
-Keep OS-specific code only where the OS really differs. Keep small quirks near their use; put larger differences behind one small module per concern. Test Windows and macOS changes on those systems.
-
-The mod API (`gpui-kit.d.ts` and `defaults/herdr.d.ts`) is locked in `api/` and `api/released/`. After adding to it, run `just api-update` so the additions appear in your PR diff; breaking changes fail CI and need Can's OK (`just api-bless`).
-
-When dependencies or bundled assets change, update their licenses and run `just notices`. See [licenses](licenses/README.md).
+安全问题请参阅 [安全报告](SECURITY.md)。
