@@ -1,31 +1,11 @@
 //! herdr-cn uses only the Core installed alongside the app.
 //! There is no global Core fallback or independent Core updater.
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-pub const PIN: &str = "0.1.23";
-
-pub fn bundled() -> PathBuf {
-    std::env::current_exe()
-        .expect("application path")
-        .with_file_name(format!("herdr-core{}", std::env::consts::EXE_SUFFIX))
-}
-
-pub fn endpoint(dir: &Path) -> (String, PathBuf) {
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-    let hash = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-    let session = format!("cn-{}", &hash[..20]);
-    #[cfg(windows)]
-    let socket = PathBuf::from(format!(r"\\.\pipe\herdr-{session}.sock"));
-    #[cfg(not(windows))]
-    let socket = crate::mods::home()
-        .join(".herdr-cn-run")
-        .join(format!("{session}.sock"));
-    (session, socket)
-}
+pub use crate::cn_paths::{PIN, bundled, endpoint};
 
 /// HC_SOCKET must override a global socket in Core's config.toml.
 /// Neither HOME nor any XDG variable is changed.

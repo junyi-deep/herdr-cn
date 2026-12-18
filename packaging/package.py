@@ -62,7 +62,7 @@ def metadata():
         raise ValueError("Cargo.toml must have a stable version")
     if os.getenv("GITHUB_REF_TYPE") == "tag" and os.getenv("GITHUB_REF_NAME") != f"v{VERSION}":
         raise ValueError("Tag must match Cargo.toml")
-    if f'PIN: &str = "{CORE}"' not in Path("src/core_bin.rs").read_text(encoding="utf-8"):
+    if f'PIN: &str = "{CORE}"' not in Path("src/cn_paths.rs").read_text(encoding="utf-8"):
         raise ValueError("Core pin disagrees with upstream.json")
     schema = Path("crates/herdr-cn-runtime/src/schema.sql").read_text(encoding="utf-8")
     schema_version = int(re.search(r"PRAGMA\s+user_version\s*=\s*(\d+)", schema, re.I).group(1))
@@ -150,8 +150,28 @@ def win_installer(installer: Path):
     run(compiler, f"/DVersion={VERSION}", "packaging/windows.iss")
     win_sign(installer)
     if os.getenv("GITHUB_ACTIONS") == "true":
-        run(installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
-        smoke(Path(os.environ["LOCALAPPDATA"]) / "Programs/herdr-cn", WIN)
+        import winreg
+        installed = Path(os.environ["LOCALAPPDATA"]) / "Programs/herdr-cn"
+        silent = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+
+        def user_path():
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                    return winreg.QueryValueEx(key, "Path")[0]
+            except FileNotFoundError:
+                return ""
+
+        original = user_path()
+        run(installer, *silent)
+        if str(installed).lower() not in user_path().lower().split(";"):
+            raise ValueError("Missing installed hc on user PATH")
+        smoke(installed, WIN)
+        run(installer, *silent, "/MERGETASKS=!hcpath")
+        if user_path() != original:
+            raise ValueError("Deselecting hc must restore the previous PATH")
+        run(installer, *silent, "/TASKS=hcpath")
+        if str(installed).lower() not in user_path().lower().split(";"):
+            raise ValueError("Enabling hc failed after upgrade")
 
 
 def smoke(app: Path, target: str):
@@ -174,7 +194,8 @@ def smoke(app: Path, target: str):
         raise ValueError("Missing report helper")
     host = bin_dir / ("Herdr" if mac else "herdr-app.exe")
     hc = bin_dir / ("herdr-core" + exe)
-    if sha(hc) != sha(bin_dir / ("hc" + exe)):
+    alias = bin_dir / ("hc" + exe)
+    if mac and sha(hc) != sha(alias):
         raise ValueError("Core alias mismatch")
     with tempfile.TemporaryDirectory() as path:
         env = {**os.environ, "HERDR_CN_HOME": path, "HERDR_APP_NO_UPDATE": "1",
@@ -189,6 +210,8 @@ def smoke(app: Path, target: str):
             raise ValueError("Cannot execute reporting helper")
         if run(hc, "--version", env=env, capture=True) != f"hc {CORE}":
             raise ValueError("Core version mismatch")
+        if run(alias, "--version", env=env, capture=True) != f"hc {CORE}":
+            raise ValueError("hc launcher mismatch")
 
 
 def package(target: str, binary_dir: Path | None = None):
@@ -216,9 +239,9 @@ def package(target: str, binary_dir: Path | None = None):
     (shutil.copy2 if mac else shutil.copytree)(source / "THIRD-PARTY-NOTICES", resources / "Core-NOTICES")
     (resources / "components.json").write_text(json.dumps(version_info, indent=2), encoding="utf-8")
     exe = "" if mac else ".exe"
-    for name in ("herdr-core", "hc"):
-        shutil.copy2(source / ("herdr-core" + exe), bin_dir / (name + exe))
     builds = binary_dir or Path("target") / info["rust"] / "release"
+    shutil.copy2(source / ("herdr-core" + exe), bin_dir)
+    shutil.copy2(source / "herdr-core" if mac else builds / "hc.exe", bin_dir / ("hc" + exe))
     helper = "herdr-cn-report" + exe
     shutil.copy2(builds / helper, bin_dir)
     host = "Herdr" if mac else "herdr-app.exe"
@@ -237,7 +260,7 @@ def package(target: str, binary_dir: Path | None = None):
         vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
         dumpbin = run(vswhere, "-latest", "-products", "*", "-find",
                       r"VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe", capture=True).splitlines()[-1]
-        for file in [host, helper]:
+        for file in [host, helper, "hc.exe"]:
             imports = subprocess.check_output([dumpbin, "/DEPENDENTS", bin_dir / file]).lower()
             if any(x in imports for x in (b"vcruntime140", b"msvcp140")):
                 raise ValueError(f"{file} needs a dynamic Visual C++ runtime. Rebuild with +crt-static.")

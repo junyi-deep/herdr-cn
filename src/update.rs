@@ -468,7 +468,7 @@ fn unpack(release: &AppRelease, work: &Path) -> Result<PathBuf, String> {
     if !output.status.success()
         || text.split_whitespace().last() != Some(release.core.as_str())
         || !directory.join(format!("herdr-cn-report{}", std::env::consts::EXE_SUFFIX)).is_file()
-        || (cfg!(windows) && (!directory.join("conpty/conpty.dll").is_file() || !directory.join("conpty/x64/OpenConsole.exe").is_file()))
+        || (cfg!(windows) && (!directory.join("hc.exe").is_file() || !directory.join("conpty/conpty.dll").is_file() || !directory.join("conpty/x64/OpenConsole.exe").is_file()))
     {
         return Err("升级包组件缺失或 Core 版本不匹配 / Incomplete package or wrong Core".into());
     }

@@ -42,7 +42,9 @@ fn verify(source: &Path) -> Result<()> {
     );
     for dep in spec.requires {
         ensure!(
-            mods::valid_name(&dep) && super::discover(&dep).is_some(),
+            mods::valid_name(&dep)
+                && super::discover(&dep)
+                    .is_some_and(|path| super::launcher(&dep, Path::new(&path)).is_ok()),
             "缺少外部依赖 / Missing dependency · {dep}"
         );
     }

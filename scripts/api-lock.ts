@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import ts from "typescript";
 
 export interface CompatFailure {
@@ -39,7 +39,7 @@ const libCache = new Map<string, ts.SourceFile>();
 function getLibSourceFile(fileName: string): ts.SourceFile | undefined {
   const cached = libCache.get(fileName);
   if (cached) return cached;
-  const fullPath = fileName.startsWith("/") ? fileName : join(TS_LIB_DIR, fileName);
+  const fullPath = isAbsolute(fileName) ? fileName : join(TS_LIB_DIR, fileName);
   try {
     const content = readFileSync(fullPath, "utf8");
     const sf = ts.createSourceFile(fileName, content, ts.ScriptTarget.ES2022, true);

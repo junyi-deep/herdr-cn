@@ -13,9 +13,11 @@
 | macOS，Apple Silicon | `herdr-cn-版本-macos-arm64.dmg` | 将 Herdr CN.app 拖入有写权限的应用程序目录，推出映像后启动 |
 | Windows，x64 | `herdr-cn-版本-windows-amd64.exe` | 运行当前用户安装程序，从开始菜单启动 |
 
-安装前请核对 [签名和 SHA-256](docs/cn-release.md#首次安装前核验)。0.1.2 的 Mac 包采用 ad hoc 签名，未经 Apple 公证。Windows 未配置 Authenticode。系统可能阻止运行，请遵循本机安全策略。两个 `.tar.gz` 是整包更新归档。
+安装前请核对 [签名和 SHA-256](docs/cn-release.md#首次安装前核验)。请查看发布页的系统签名和公证状态。系统可能阻止运行，请遵循本机安全策略。两个 `.tar.gz` 是整包更新归档。
 
-安装文件内含匹配的 Core 和回报程序，第一次打开无需联网安装 Core。可直接用普通终端。使用 Agent 前需单独安装并登录对应 CLI，在设置里确认 Claude Code 和 Codex 的绝对路径。Windows 选择原生 `.exe`。Git worktree 需要可运行的 Git 和已有提交的仓库。模型调用由各自账户授权，可能计费。
+安装文件内含匹配的 Core 和回报程序，第一次打开无需联网安装 Core。可直接用普通终端。使用 Agent 前需单独安装并登录对应 CLI，在设置里确认 Claude Code 和 Codex 的绝对路径。Git worktree 需要可运行的 Git 和已有提交的仓库。模型调用由各自账户授权，可能计费。
+
+Windows 支持原生 `.exe` 和官方 npm 全局入口（`.cmd`、`.ps1`、无扩展名）。清空路径并保存即可重新检测。安装时可以将 `hc` 加入当前用户 PATH，在新开的 PowerShell 运行 `hc ls` 查看同一数据目录的终端。使用应用内更新或已有其他 `hc` 时，参见 [Windows 命令行说明](docs/cn-release.md#windows-命令行)。
 
 ## 从一个项目开始
 

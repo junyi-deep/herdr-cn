@@ -1,6 +1,6 @@
 //! A process address is never an identity. Even when the app crashes between
 //! terminal.run and recording its result we can look up our durable route label.
-use super::{CORE, agent_path, executable};
+use super::{CORE, agent_path, launcher};
 use crate::hc::{self, Core};
 use herdr_cn_runtime::{
     DeliveryError::{self, *},
@@ -24,7 +24,11 @@ fn connection() -> Result<Arc<Core>, String> {
 }
 
 fn folder(m: &Member) -> &str {
-    if m.worktree.is_empty() { &m.cwd } else { &m.worktree }
+    if m.worktree.is_empty() {
+        &m.cwd
+    } else {
+        &m.worktree
+    }
 }
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = crate::spawn::command("git")
@@ -55,10 +59,16 @@ fn directory(m: &Member, create: bool) -> Result<(), String> {
         return Err("工作树需使用绝对路径 / Use an absolute worktree path".into());
     }
     if create && !tree.try_exists().map_err(|e| e.to_string())? {
-        git(root, &["worktree", "add", "--detach", "--", &m.worktree, "HEAD"])?;
+        git(
+            root,
+            &["worktree", "add", "--detach", "--", &m.worktree, "HEAD"],
+        )?;
     }
     let same_repo = |path: &Path| -> Result<PathBuf, String> {
-        let common = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let common = git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
         Path::new(&common).canonicalize().map_err(|e| e.to_string())
     };
     let actual = tree
@@ -72,26 +82,27 @@ fn directory(m: &Member, create: bool) -> Result<(), String> {
             .filter_map(|field| field.strip_prefix("worktree "))
             .any(|p| Path::new(p).canonicalize().ok().as_ref() == Some(&actual))
     {
-        return Err(format!("工作树与项目不匹配 / Unrelated Git worktree · {}", m.worktree));
+        return Err(format!(
+            "工作树与项目不匹配 / Unrelated Git worktree · {}",
+            m.worktree
+        ));
     }
     Ok(())
 }
 
-/// A custom interactive program takes prompt as its last argument. Additional
-/// CLI adapters implement initial arguments and a session-only resume command.
-fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), String> {
-    let m = &t.member;
+fn program(m: &Member) -> Result<Vec<String>, String> {
     let bin = if m.cli.is_empty() {
         agent_path(&m.agent).unwrap_or_default()
     } else {
         m.cli.clone()
     };
-    if !executable(Path::new(&bin)) {
-        return Err(format!(
-            "找不到 {} CLI，请安装并在设置中指定可执行文件 / Select installed {} executable · {bin}",
-            m.agent, m.agent
-        ));
-    }
+    launcher(&m.agent, Path::new(&bin))
+}
+
+/// The prompt stays a single argument, including newlines and shell metacharacters.
+fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), String> {
+    let m = &t.member;
+    let mut args = program(m)?;
     if matches!(m.agent.as_str(), "claude" | "codex")
         && m.args.iter().any(|arg| {
             matches!(
@@ -109,7 +120,6 @@ fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), St
     {
         return Err("请移除影响交互或会话恢复的额外参数 / Conflicting session arguments".into());
     }
-    let mut args = vec![bin];
     args.extend(m.args.clone());
     let mut session = t.session.clone();
     if prompt.is_none() && Uuid::parse_str(&session).is_err() {
@@ -156,7 +166,10 @@ fn belongs(record: &Value, t: &Target, core: &Core) -> bool {
         .iter()
         .all(|(k, v)| k == "herdr-cn.session" || record["labels"][k] == *v)
         && local(record["address"].as_str().unwrap_or_default())
-        && same_dir(record["cwd"].as_str().unwrap_or_default(), folder(&t.member))
+        && same_dir(
+            record["cwd"].as_str().unwrap_or_default(),
+            folder(&t.member),
+        )
 }
 fn same_dir(a: &str, b: &str) -> bool {
     a == b
@@ -178,11 +191,38 @@ fn state(record: &Value) -> String {
 fn agent_matches(record: &Value, t: &Target) -> bool {
     // Never type into a shell that replaced a kept terminal after a loss.
     let name = &t.member.agent;
+    #[cfg(windows)]
+    if matches!(name.as_str(), "claude" | "codex") {
+        let selected = if t.member.cli.is_empty() {
+            agent_path(name)
+        } else {
+            Some(t.member.cli.clone())
+        };
+        if let Some(path) = selected
+            && !super::executable(Path::new(&path))
+        {
+            // A Node process alone never establishes identity. Verify its entry script
+            // too, and fail closed if the selected npm installation changed or vanished.
+            let Ok(prefix) = launcher(name, Path::new(&path)) else {
+                return false;
+            };
+            let matches = |argv: &Value| {
+                prefix.iter().enumerate().all(|(i, expected)| {
+                    argv[i]
+                        .as_str()
+                        .is_some_and(|s| Path::new(s).is_absolute() && same_dir(s, expected))
+                })
+            };
+            return matches(&record["argv"]) || (t.bound && matches(&record["foreground"]["argv"]));
+        }
+    }
     let binary = |s: &str| {
         Path::new(s)
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(name) || (name == "claude" && s == "claude-code"))
+            .is_some_and(|s| {
+                s.eq_ignore_ascii_case(name) || (name == "claude" && s == "claude-code")
+            })
             || (!t.member.cli.is_empty() && s == t.member.cli)
             || agent_path(name).is_some_and(|configured| configured == s)
     };
@@ -242,11 +282,17 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
             .map_err(|e| e.to_string())?;
         &binding
     } else {
-        if matches!(t.member.agent.as_str(), "claude" | "codex") && Uuid::parse_str(&t.session).is_ok() {
+        if matches!(t.member.agent.as_str(), "claude" | "codex")
+            && Uuid::parse_str(&t.session).is_ok()
+        {
             if local(&t.terminal) {
                 // A lost label is not proof the old process died.
-                let live = core.call("terminal.list", json!({})).map_err(|e| e.to_string())?;
-                let live = live["terminals"].as_array().ok_or("Invalid terminal.list")?;
+                let live = core
+                    .call("terminal.list", json!({}))
+                    .map_err(|e| e.to_string())?;
+                let live = live["terminals"]
+                    .as_array()
+                    .ok_or("Invalid terminal.list")?;
                 if live.iter().any(|r| r["address"] == t.terminal) {
                     return Ok(Probe::Missing(
                         "原终端仍存在但归属已变更，请人工核对 / Terminal still live with different ownership".into(),
@@ -289,13 +335,14 @@ fn launch(core: &Core, t: &Target, prompt: Option<&str>) -> Result<Receipt, Deli
     let (argv, session) = command(t, prompt).map_err(Failed)?;
     directory(&t.member, prompt.is_some()).map_err(Failed)?;
     let request = json!({"argv":argv,"cwd":folder(&t.member),"labels":labels(core,t,&session),
-        "keep":false,"no_parent":true,"env":{"TERM":"xterm-256color","COLORTERM":"truecolor","TERM_PROGRAM":"herdr"}});
+        "keep":false,"no_parent":true,"env":hc::terminal_env(None)});
     let result = core
         .call("terminal.run", request)
         .map_err(|e| match hc::error_kind(&e) {
-            Some("spawn_failed" | "invalid_params" | "denied") => {
-                Failed(format!("无法启动 {} / Agent launch failed · {e:#}", t.member.agent))
-            }
+            Some("spawn_failed" | "invalid_params" | "denied") => Failed(format!(
+                "无法启动 {} / Agent launch failed · {e:#}",
+                t.member.agent
+            )),
             _ => Uncertain(format!("启动结果不确定 / Launch unconfirmed · {e:#}")),
         })?;
     let terminal = result["address"]
@@ -322,7 +369,10 @@ impl Transport for Local {
                     json!({"labels":{"herdr-cn.route":t.ownership},"all":true}),
                 )
                 .map_err(|e| Retry(e.to_string()))?;
-            if !existing["terminals"].as_array().is_some_and(|r| r.is_empty()) {
+            if !existing["terminals"]
+                .as_array()
+                .is_some_and(|r| r.is_empty())
+            {
                 return Err(Uncertain(
                     "已发现同一任务的终端，请核对投递记录 / Route already exists".into(),
                 ));
@@ -332,7 +382,11 @@ impl Transport for Local {
         let mut receipt = match inspect(&core, t).map_err(Retry)? {
             Probe::Live(r) => r,
             Probe::Missing(e) => return Err(Failed(e)),
-            Probe::Resumable(_) => return Err(Failed("请先恢复原会话 / Reconnect the session first".into())),
+            Probe::Resumable(_) => {
+                return Err(Failed(
+                    "请先恢复原会话 / Reconnect the session first".into(),
+                ));
+            }
         };
         if matches!(
             receipt.status.as_str(),
@@ -349,7 +403,9 @@ impl Transport for Local {
                 Duration::from_secs(68),
             )
             .map_err(|e| match hc::error_kind(&e) {
-                Some("blocked" | "status_mismatch") => Retry(format!("等待终端输入 / Waiting for input · {e:#}")),
+                Some("blocked" | "status_mismatch") => {
+                    Retry(format!("等待终端输入 / Waiting for input · {e:#}"))
+                }
                 Some("not_found" | "finished" | "invalid_params" | "denied") => {
                     Failed(format!("无法投递 / Delivery refused · {e:#}"))
                 }
@@ -367,7 +423,9 @@ impl Transport for Local {
         match inspect(&core, t)? {
             Probe::Live(r) => Ok(r),
             Probe::Missing(e) => Err(e),
-            Probe::Resumable(_) => launch(&core, t, None).map_err(|e| format!("恢复失败 / Resume failed · {e:?}")),
+            Probe::Resumable(_) => {
+                launch(&core, t, None).map_err(|e| format!("恢复失败 / Resume failed · {e:?}"))
+            }
         }
     }
 }
@@ -417,8 +475,7 @@ mod tests {
         ] {
             let t = target();
             let labels = labels(&hc::offline(), &t, &t.session);
-            let mut rec =
-                json!({"address":"t1","cwd":t.member.cwd,"labels":labels,"argv":[t.member.cli],"state":"live"});
+            let mut rec = json!({"address":"t1","cwd":t.member.cwd,"labels":labels,"argv":[t.member.cli],"state":"live"});
             rec[key] = value;
             let core = hc::with_test_rpc(move |req| {
                 assert_eq!(req["method"], "terminal.list");
@@ -466,5 +523,58 @@ mod tests {
         let mut t = target();
         t.member.cli = "/missing/herdr-cn-invalid".into();
         assert!(command(&t, Some("task")).unwrap_err().contains("CLI"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_arguments_and_identity_survive_resume_without_replaying_the_prompt() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("编队 test {}", Uuid::new_v4()));
+        let package = root.join("node_modules/@openai/codex");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@openai/codex","bin":{"codex":"bin/codex.js"}}"#,
+        )
+        .unwrap();
+        let entry = package.join("bin/codex.js");
+        fs::write(&entry, "").unwrap();
+        let node = root.join("node.exe");
+        fs::write(&node, "").unwrap();
+        let mut t = target();
+        let prompt = "中文\n& echo %PATH% | \"hello\"";
+        for file in ["codex.cmd", "codex.ps1", "codex"] {
+            let shim = root.join(file);
+            fs::write(&shim, "never evaluate this").unwrap();
+            t.member.cli = shim.to_str().unwrap().into();
+            let (argv, _) = command(&t, Some(prompt)).unwrap();
+            assert_eq!(
+                argv,
+                [
+                    node.to_str().unwrap(),
+                    entry.to_str().unwrap(),
+                    "--no-daemon",
+                    prompt
+                ]
+            );
+            assert!(agent_matches(&json!({"argv":argv}), &t));
+            assert!(!agent_matches(&json!({"argv":[node]}), &t));
+            assert!(!agent_matches(&json!({"argv":[node, "other.js"]}), &t));
+            let resumed = command(&t, None).unwrap().0;
+            assert_eq!(&resumed[..3], &argv[..3]);
+            assert_eq!(resumed[3], "resume");
+            assert_eq!(resumed[4], t.session);
+            assert_eq!(resumed.len(), 5);
+        }
+        let native = package.join(
+            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        );
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, "").unwrap();
+        let argv = command(&t, Some(prompt)).unwrap().0;
+        assert_eq!(argv[0], native.to_str().unwrap());
+        assert!(agent_matches(&json!({"argv":argv}), &t));
+        assert!(!agent_matches(&json!({"argv":[node,entry]}), &t));
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -5,6 +5,9 @@ mod alert;
 mod badge;
 mod bench;
 mod cn;
+mod cn_paths;
+#[cfg(windows)]
+mod windows_path;
 mod commands;
 mod control;
 mod core_bin;

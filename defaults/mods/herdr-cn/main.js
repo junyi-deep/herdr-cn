@@ -155,13 +155,14 @@ export default class Workbench extends View {
       .child(column().gap(0).border_1().border_color(t.border).rounded(8).bg(t.background)
         .children(agents.map(([id,name],i) => {
           const path = this.preferences[id];
+          const error = this.preferences.cli_errors?.[id];
           return h_flex().items_center().gap(9).min_w(0).p(11)
             .when(i > 0,el => el.border_t(1).border_color(t.border))
             .child(image("icons/"+id+".svg").size(21).flex_none())
             .child(v_flex().min_w(0).flex_1().gap(2)
               .child(text(name,t.foreground,13).font_medium())
-              .child(text(path || l("No executable selected"),path ? t.muted : t.blocked,11.5)
-                .truncate().when(!!path, el => el.tooltip(path))));
+              .child(text(error || path || l("No executable selected"),path && !error ? t.muted : t.blocked,11.5)
+                .truncate().when(!!path, el => el.tooltip(error || path))));
         })))
       .child(row()
         .child(button(t,"begin",l("Create crew"),() => this.editCrew(),"primary","plus"))

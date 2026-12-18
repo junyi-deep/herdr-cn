@@ -87,7 +87,7 @@
   "Terminal output stays unchanged.": "保留终端原始输出。",
   "Agent executables": "智能体可执行文件",
   "Absolute paths": "绝对路径",
-  "Leave blank to detect again. Install and sign in to each CLI separately.": "留空重新检测。各 CLI 需单独安装并登录。",
+  "Clear a path and save to detect again. Windows also accepts npm launchers.": "清空路径并保存可重新检测。Windows 也可选择 npm 启动文件。",
   "Save paths": "保存路径",
   "Mission members can override these paths.": "可在编队中为每位成员单独指定路径。",
   "Claude Code could not be found. Install it or choose its executable.": "未找到 Claude Code，请安装或选择其可执行文件。",

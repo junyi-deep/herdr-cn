@@ -217,8 +217,8 @@ export default class Welcome extends View {
     const path = (name, file) => this.feature(t,"bot",name,file || "Not found. Install the CLI and choose its executable in Settings.");
     return v_flex().gap(15)
       .child(this.title(t,"Agent setup","Install and sign in to each CLI separately. An executable path alone cannot confirm your login."))
-      .child(path("Claude Code",this.prefs.claude))
-      .child(path("Codex CLI",this.prefs.codex))
+      .child(path("Claude Code",this.prefs.cli_errors?.claude || this.prefs.claude))
+      .child(path("Codex CLI",this.prefs.cli_errors?.codex || this.prefs.codex))
       .child(this.para(t,"Configure absolute paths in Settings. Individual members can override the executable and working directory."))
       .child(this.title(t,"Updating herdr-cn","Updates include the app, Core and built-in mods. Set an HTTP proxy in Settings → Updates if required."));
   }

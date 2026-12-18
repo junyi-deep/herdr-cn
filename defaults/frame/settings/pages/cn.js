@@ -128,11 +128,12 @@ export const cnPage = {
       .child(this.group(t,"Agent executables",[
         this.cnField(t,"claude","Claude Code",this.paths.claude,true),
         this.cnField(t,"codex","Codex CLI",this.paths.codex,true),
-        this.row(t,"Absolute paths","Leave blank to detect again. Install and sign in to each CLI separately.",
+        this.row(t,"Absolute paths","Clear a path and save to detect again. Windows also accepts npm launchers.",
           this.primaryButton(t,"st-paths-save","Save paths",(_e,cx) => this.savePreferences(cx))),
       ],"Mission members can override these paths."))
       .when(!pref.claude, el => el.child(this.notice(t,"Claude Code could not be found. Install it or choose its executable.")))
       .when(!pref.codex, el => el.child(this.notice(t,"Codex CLI could not be found. Install it or choose its executable.")))
+      .children(Object.values(pref.cli_errors ?? {}).map(message => this.notice(t,message)))
       .when(!!this.preferencesError, el => el.child(this.notice(t,this.preferencesError)))
       .when(this.preferencesSaved, el => el.child(this.caption(t,"Settings saved.")));
   },

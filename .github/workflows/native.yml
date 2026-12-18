@@ -107,7 +107,7 @@ jobs:
           cargo build --release --target "$TRIPLE" --locked -p herdr-app
       - name: Host integration and compatibility tests
         run: |
-          cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- update::tests:: update_notes::tests:: core_bin::tests:: cn::
+          cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- update::tests:: update_notes::tests:: core_bin::tests:: cn:: windows_path::
           cargo test --release --target "$TRIPLE" --locked -p herdr-app --test notices --test api_lock
       - name: Package and verify installed artifacts
         env:

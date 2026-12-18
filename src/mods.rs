@@ -64,10 +64,7 @@ pub fn note_fonts(cx: &gpui::App) {
 /// The app's home: `$HERDR_CN_HOME`, else
 /// `$XDG_CONFIG_HOME/herdr-cn`, else `~/.config/herdr-cn`, on every OS.
 pub fn app_dir() -> PathBuf {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("HERDR_CN_HOME")
-        .or_else(|| if cfg!(debug_assertions) { env("HERDR_APP_HOME") } else { None })
-        .unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| os_home().join(".config")).join("herdr-cn"))
+    crate::cn_paths::app_dir()
 }
 
 pub fn mods_dir() -> PathBuf {

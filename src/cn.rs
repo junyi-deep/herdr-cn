@@ -7,6 +7,8 @@ mod real_tests;
 
 mod language;
 mod tips;
+#[cfg(windows)]
+mod windows_cli;
 pub use tips::control;
 use crate::{hc::Core, mods};
 use herdr_cn_runtime::Runtime;
@@ -34,6 +36,10 @@ struct Preferences {
     locale: String,
     claude: String,
     codex: String,
+    #[serde(skip)]
+    errors: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    automatic: std::collections::BTreeSet<String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -41,6 +47,8 @@ impl Default for Preferences {
             locale: "zh-CN".into(),
             claude: String::new(),
             codex: String::new(),
+            errors: Default::default(),
+            automatic: Default::default(),
         }
     }
 }
@@ -55,12 +63,43 @@ fn preferences() -> &'static RwLock<Preferences> {
             .unwrap_or_default();
         for (name, path) in [("claude", &mut p.claude), ("codex", &mut p.codex)] {
             if path.is_empty() {
+                p.automatic.insert(name.into());
                 *path = discover(name).unwrap_or_default();
             }
         }
+        p.check_paths();
         RwLock::new(p)
     })
 }
+impl Preferences {
+    fn check_paths(&mut self) {
+        self.errors.clear();
+        for (name, path) in [("claude", &self.claude), ("codex", &self.codex)] {
+            if !path.is_empty() && let Err(e) = launcher(name, Path::new(path)) {
+                self.errors.insert(name.into(), e);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let mut data = json!(self);
+        data["cli_errors"] = json!(self.errors);
+        data
+    }
+}
+
+#[cfg(windows)]
+use windows_cli::{discover, launcher};
+
+#[cfg(not(windows))]
+fn launcher(agent: &str, path: &Path) -> Result<Vec<String>, String> {
+    if !executable(path) {
+        return Err(format!("找不到 {agent} CLI，请在设置中指定可执行文件 / Select installed {agent} executable · {}", path.display()));
+    }
+    Ok(vec![path.to_string_lossy().into_owned()])
+}
+
+#[cfg(not(windows))]
 fn discover(name: &str) -> Option<String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = [
@@ -110,31 +149,35 @@ fn save_preferences(mut req: Value) -> Result<Value, String> {
     if !matches!(next.locale.as_str(), "zh-CN" | "en") {
         return Err("语言无效 / Invalid language".into());
     }
+    next.automatic.clone_from(&guard.automatic);
     for (name, path, previous) in [
         ("claude", &mut next.claude, &guard.claude),
         ("codex", &mut next.codex, &guard.codex),
     ] {
-        if path == previous {
+        if req.get(name).is_none() || (path == previous && !path.is_empty()) {
             continue;
         }
         if path.is_empty() {
+            next.automatic.insert(name.into());
             *path = discover(name).unwrap_or_default();
-            p[name] = json!(path);
+        } else {
+            launcher(name, Path::new(path))?;
+            next.automatic.remove(name);
         }
-        if !path.is_empty() && !executable(Path::new(path)) {
-            return Err(format!(
-                "请选择可执行文件的绝对路径 / Select an executable by absolute path · {path}"
-            ));
-        }
+    }
+    for name in &next.automatic {
+        p[name] = json!("");
     }
     crate::persist::write_atomic(&settings_path(), serde_json::to_vec_pretty(&p).unwrap())
         .map_err(|e| e.to_string())?;
+    next.check_paths();
+    let snapshot = next.snapshot();
     *guard = next;
     drop(guard);
     language::activate();
     changed();
     mods::request(mods::Request::Refresh);
-    Ok(p)
+    Ok(snapshot)
 }
 
 pub fn replace_core(core: Arc<Core>) {
@@ -172,7 +215,7 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
     match req["op"].as_str().unwrap_or_default() {
         "revision" => Ok(json!(revision())),
         "translate" => Ok(json!(tr(req["text"].as_str().unwrap_or_default()))),
-        "preferences" => Ok(json!(&*preferences().read().unwrap())),
+        "preferences" => Ok(preferences().read().unwrap().snapshot()),
         "proxy.get" => crate::update::proxy(req),
         "attention" if checking || RUNTIME.get().is_none() => Ok(json!({"count":0})),
         "snapshot" if checking || RUNTIME.get().is_none() => {

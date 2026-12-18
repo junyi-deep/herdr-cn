@@ -15,6 +15,14 @@
 
 发布页中 `ad-hoc` 表示本地临时签名，未取得 Apple Developer ID 或公证。`unsigned` 表示没有 Windows Authenticode 签名。系统或企业策略可能阻止运行。遇到阻止，请先校验来源，并遵循本机安全策略。清单的 Ed25519 签名与系统的发行证书用途不同。
 
+## Windows 命令行
+
+安装器默认勾选将应用目录追加到当前用户的 PATH。可取消勾选，卸载时只移除安装器记录的条目。打开新终端后运行 `Get-Command hc -All` 确认优先级，已有同名命令时用 `& "$env:LOCALAPPDATA\Programs\herdr-cn\hc.exe" ls`。应用内更新不更改用户 PATH，可重新运行同版安装器启用此选项。内置终端始终优先使用随包目录。外部命令行和桌面端应使用相同的 `HERDR_CN_HOME` 或 `XDG_CONFIG_HOME`，否则看到的会话会不同。不要单独替换 Core。
+
+编队会搜索用户主目录的 `.local/bin`、进程及系统和用户 PATH、`NPM_CONFIG_PREFIX` 和 `%APPDATA%\npm`。如果用 npm 配置文件更改了全局目录，运行 `npm.cmd prefix -g` 定位目录并在设置或成员配置中选择其中的 `claude.cmd` 或 `codex.cmd`。同名 PowerShell 和无扩展名入口也可用。仅支持对应官方包的 npm 目录布局。清空设置中的路径并保存可重新检测，成员自定义路径优先，已创建任务保留原成员快照。
+
+应用从本地包声明解析原生程序或 Node 入口，不执行启动脚本。看到缺少 Node 的提示时先检查 `Get-Command node.exe`。正确识别路径不保证登录或供应商可用，请在相应 CLI 中检查授权与连接。不要把密钥填入编队参数。
+
 ## 首次安装前核验
 
 从可信的源码副本取出 [update-ed25519.pub](../packaging/update-ed25519.pub)。单独信任与下载文件同站提供的公钥无法防范整个发布站被替换。使用 OpenSSL 3 或更新版本验证同一 Release 的 `SHA256SUMS` 与 `SHA256SUMS.sig`，再对比目标文件的哈希。当前信任根的 DER SHA-256 指纹为 `431444d83a6bf5ff43aa2d530ceca8ceaae66feb82fb536fac1009c90a6c2d77`。
