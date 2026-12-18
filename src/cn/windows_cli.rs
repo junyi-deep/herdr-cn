@@ -171,10 +171,9 @@ mod tests {
         let exe = pkg.join("bin/claude.exe");
         fs::write(&exe, "").unwrap();
         assert_eq!(find("claude", dirs).as_ref(), Some(&shim));
-        assert_eq!(
-            npm_argv("claude", &shim, dirs).unwrap(),
-            [exe.to_str().unwrap()]
-        );
+        let argv = npm_argv("claude", &shim, dirs).unwrap();
+        assert_eq!(argv.len(), 1);
+        assert_eq!(Path::new(&argv[0]), exe);
         assert!(launcher("codex", &shim).is_err());
         assert!(launcher("custom", &shim).is_err());
         assert!(launcher("claude", Path::new("claude.cmd")).is_err());

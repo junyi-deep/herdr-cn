@@ -548,15 +548,9 @@ mod tests {
             fs::write(&shim, "never evaluate this").unwrap();
             t.member.cli = shim.to_str().unwrap().into();
             let (argv, _) = command(&t, Some(prompt)).unwrap();
-            assert_eq!(
-                argv,
-                [
-                    node.to_str().unwrap(),
-                    entry.to_str().unwrap(),
-                    "--no-daemon",
-                    prompt
-                ]
-            );
+            assert_eq!(Path::new(&argv[0]), node);
+            assert_eq!(Path::new(&argv[1]), entry);
+            assert_eq!(&argv[2..], ["--no-daemon", prompt]);
             assert!(agent_matches(&json!({"argv":argv}), &t));
             assert!(!agent_matches(&json!({"argv":[node]}), &t));
             assert!(!agent_matches(&json!({"argv":[node, "other.js"]}), &t));
@@ -572,7 +566,7 @@ mod tests {
         fs::create_dir_all(native.parent().unwrap()).unwrap();
         fs::write(&native, "").unwrap();
         let argv = command(&t, Some(prompt)).unwrap().0;
-        assert_eq!(argv[0], native.to_str().unwrap());
+        assert_eq!(Path::new(&argv[0]), native);
         assert!(agent_matches(&json!({"argv":argv}), &t));
         assert!(!agent_matches(&json!({"argv":[node,entry]}), &t));
         fs::remove_dir_all(root).unwrap();

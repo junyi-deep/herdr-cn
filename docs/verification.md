@@ -4,6 +4,8 @@
 
 2026-12-18，在独立应用目录、Core 会话和构建副本中验证。使用 Rust 1.99.0、Bun 1.4.5 和固定 Core 0.1.23。运行 `just notices` 核对输入摘要和依赖声明，使用临时密钥执行双平台清单、摘要和签名测试通过。首次 `just test` 的脚本测试通过 267 项，两项多次启动 PowerShell 的目录用例超过默认 5 秒。保留断言并将该测试文件的 Windows 超时设为 30 秒。
 
+复测通过脚本 269 项、中文界面 9 项、运行时 17 项、更新模块 6 项。新增两项 npm 用例第一次以字符串比较路径，因斜杠方向不同失败。改为按 Windows 路径比较，仍逐字检查任务参数，重跑宿主专项通过 52 项。包括仅有 `.cmd` 的 Claude 模拟安装、Node 入口、Codex 平台原生程序、错误脚本拒绝、会话恢复和内置终端 PATH。
+
 ## 0.1.2 公开发行
 
 [首个公开 Release](https://github.com/junyi-deep/herdr-cn/releases/tag/v0.1.2) 于北京时间 2026 年 12 月 18 日 01:49 发布。两个安装包均来自 [a7e9408](https://github.com/junyi-deep/herdr-cn/commit/a7e940870727124ff760345dee1c924e4c7f3727)，内置 Core 0.1.23，数据库版本为 1。
