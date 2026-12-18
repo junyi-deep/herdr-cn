@@ -25,7 +25,14 @@ fn registry_path(key: HKEY, subkey: &str) -> OsString {
     if code != 0 {
         return OsString::new();
     }
-    OsString::from_wide(&buf[..(bytes as usize / 2).saturating_sub(1)])
+    decode_path(&buf[..bytes as usize / 2])
+}
+
+fn decode_path(buf: &[u16]) -> OsString {
+    // Expanded registry strings can contain padding after the first terminator.
+    // An embedded NUL would make CreateProcessW reject the entire environment.
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..end])
 }
 
 pub fn dirs() -> Vec<PathBuf> {
@@ -63,9 +70,17 @@ pub fn terminal_env(env: &mut serde_json::Value) {
 }
 
 #[test]
+fn registry_paths_end_at_the_first_nul() {
+    let value: Vec<_> = "C:\\工具;D:\\bin\0\0".encode_utf16().collect();
+    assert_eq!(decode_path(&value), r"C:\工具;D:\bin");
+    assert_eq!(decode_path(&value[..value.len() - 2]), r"C:\工具;D:\bin");
+}
+
+#[test]
 fn terminals_find_our_hc_first() {
     let mut env = serde_json::json!({});
     terminal_env(&mut env);
+    assert!(!env["PATH"].as_str().unwrap().contains('\0'));
     assert_eq!(
         std::env::split_paths(env["PATH"].as_str().unwrap())
             .next()
