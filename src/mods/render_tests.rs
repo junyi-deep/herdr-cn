@@ -1541,7 +1541,7 @@ fn settings_only_updates_the_app_and_core_together(cx: &mut TestAppContext) {
     update["mode"] = json!("off");
     let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), update, None).unwrap();
     assert!(!tree.contains("Update herdr-core"), "{tree}");
-    for label in ["Download", "The app and Core update together.", "Check now", "Update network"] {
+    for label in ["Download", "The app and Core update together.", "Check now", "App network"] {
         assert!(tree.contains(label), "{label}: {tree}");
     }
     assert_eq!(tree.matches("st-check-updates").count(), 1, "{tree}");
@@ -1966,7 +1966,11 @@ fn update_proxy_initially_hides_http_credentials(cx: &mut TestAppContext) {
         (Some("this.proxyMode = 'system';"), false, true),
     ] {
         let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), updates("current", "current"), setup).unwrap();
-        for label in ["Save and test", "No proxy", "Use system proxy", "Manual HTTP", "TLS certificate verification is always enabled"] {
+        for label in [
+            "Save and test", "No proxy", "Use system proxy", "Manual HTTP", "App network",
+            "New local terminals and team CLIs", "standard proxy environment variables",
+            "signed update manifest", "full update archive", "TLS certificate verification and revocation checks",
+        ] {
             assert!(tree.contains(label), "{label} missing in {tree}");
         }
         assert!(!tree.contains("Trusted enterprise CA"), "{tree}");
@@ -1974,6 +1978,13 @@ fn update_proxy_initially_hides_http_credentials(cx: &mut TestAppContext) {
         assert_eq!(tree.contains("HTTP proxy URL"), http, "{tree}");
         assert_eq!(tree.contains("Proxy password"), http, "{tree}");
         assert_eq!(tree.contains("Proxy username"), http, "{tree}");
+    }
+    for (value, label) in [("ok", "Update manifest and archive verified."), ("0x80092012", "0x80092012")] {
+        let setup = format!("this.proxySaved = true; this.proxy.test = '{value}';");
+        let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), updates("current","current"), Some(&setup)).unwrap();
+        assert!(tree.contains(label), "missing test result {label}");
+        assert!(!tree.contains("Settings saved."), "save acknowledgement obscured the connection result");
+        assert_eq!(tree.contains("Update manifest and archive verified."), value == "ok");
     }
 }
 

@@ -3,10 +3,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
 };
 use url::Url;
 
@@ -36,7 +37,7 @@ pub struct Settings {
 }
 
 fn io(err: impl std::fmt::Display) -> String {
-    format!("读写升级设置失败 / Update settings I/O error ({err})")
+    format!("读写网络设置失败 / Network settings I/O error ({err})")
 }
 fn settings_file(dir: &Path) -> std::path::PathBuf {
     dir.join("update-network.json")
@@ -48,8 +49,80 @@ pub fn read(dir: &Path) -> Result<Settings, String> {
             ..Default::default()
         }),
         Err(e) => Err(io(e)),
-        Ok(data) => serde_json::from_slice(&data).map_err(io),
+        Ok(data) => serde_json::from_slice(&data)
+            .map_err(|_| "网络配置无效 / Invalid network settings".to_owned()),
     }
+}
+
+// A resolved per-operation snapshot. Only addresses and representable bypass
+// rules can leave the host. Credentials are fetched separately for system curl.
+#[derive(Default)]
+struct Policy {
+    http: String,
+    https: String,
+    bypass: String,
+}
+
+const LOCAL: &str = "localhost,127.0.0.1,127.0.0.0/8,::1,[::1]";
+
+impl Policy {
+    fn for_scheme(&self, scheme: &str) -> &str {
+        if scheme == "https" {
+            &self.https
+        } else {
+            &self.http
+        }
+    }
+
+    fn exclusions(&self) -> String {
+        if self.bypass == "*" || (self.http.is_empty() && self.https.is_empty()) {
+            "*".into()
+        } else if self.bypass.is_empty() {
+            LOCAL.into()
+        } else {
+            format!("{LOCAL},{}", self.bypass)
+        }
+    }
+
+    fn child_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        let exclusions = self.exclusions();
+        // Explicit empties replace ambient proxy values even in an older Core.
+        // Do not apply an HTTP proxy to unrelated protocols.
+        for (name, value) in [
+            ("HTTP_PROXY", self.http.as_str()),
+            ("HTTPS_PROXY", self.https.as_str()),
+            ("ALL_PROXY", ""),
+            ("NO_PROXY", exclusions.as_str()),
+        ] {
+            env.insert(name.to_string(), value.to_owned());
+            env.insert(name.to_ascii_lowercase(), value.to_owned());
+        }
+        env
+    }
+}
+
+impl Settings {
+    fn resolve(&self) -> Result<Policy, String> {
+        match self.mode {
+            Mode::Direct => Ok(Policy::default()),
+            Mode::System => system::current(),
+            Mode::Http => {
+                self.validate()?;
+                Ok(Policy {
+                    http: self.address.clone(),
+                    https: self.address.clone(),
+                    bypass: String::new(),
+                })
+            }
+        }
+    }
+}
+
+/// Re-read on every local launch, without opening the credential store or
+/// mutating the environment of Herdr or any long-lived Core.
+pub fn child_proxy_env(home: &Path) -> Result<BTreeMap<String, String>, String> {
+    Ok(read(home)?.resolve()?.child_env())
 }
 
 fn ensure_secret(s: &str) -> Result<(), String> {
@@ -67,6 +140,11 @@ impl Settings {
         if self.mode == Mode::Http || !self.address.is_empty() {
             let u = Url::parse(&self.address).map_err(|_| INVALID)?;
             if u.scheme() != "http"
+                || !self
+                    .address
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || self.address[7..].trim_end_matches('/').contains('/')
                 || u.host().is_none()
                 || !u.username().is_empty()
                 || u.password().is_some()
@@ -174,25 +252,83 @@ fn auth(username: &str, password: &str) -> Result<String, String> {
 
 fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
     let e = err.to_ascii_lowercase();
-    if e.contains("407") {
-        return "代理认证失败 (407) / Proxy authentication failed";
+    let any = |markers: &[&str]| markers.iter().any(|m| e.contains(m));
+    // Do not collapse Schannel/CryptoAPI's different trust outcomes into
+    // CRYPT_E_NO_REVOCATION_CHECK. No failure here permits another TLS mode.
+    if any(&[
+        "0x80092010",
+        "0x800b010c",
+        "crypt_e_revoked",
+        "cert_e_revoked",
+        "cert_trust_is_revoked",
+        "certificate revoked",
+        "certificate was revoked",
+    ]) {
+        return "证书已被吊销，请停止连接并联系管理员更换证书 / Certificate revoked. Stop and contact your administrator";
     }
-    if [
-        "0x80092012",
-        "crypt_e_no_revocation_check",
-        "revocation",
+    if any(&[
         "0x80092013",
-    ]
-    .iter()
-    .any(|v| e.contains(v))
-    {
-        return "证书吊销检查失败 (CRYPT_E_NO_REVOCATION_CHECK / 0x80092012)，请检查企业 CA、CRL 和 OCSP 连通性 / Check certificate revocation services";
+        "crypt_e_revocation_offline",
+        "cert_trust_is_offline_revocation",
+    ]) {
+        return "吊销服务不可用 (0x80092013)，请管理员检查 Windows 访问 CRL/OCSP 的网络、代理和防火墙 / Revocation service offline. Check Windows CRL/OCSP access";
     }
-    if ["issuer", "chain", "0x800b010a"]
-        .iter()
-        .any(|v| e.contains(v))
-    {
-        return "证书链不完整，请检查中间证书 / Incomplete certificate chain";
+    if any(&["0x80092012", "crypt_e_no_revocation_check"]) {
+        return "Windows 无法确认吊销状态 (0x80092012)。请管理员核对证书链各级的吊销信息及 CRL/OCSP 可达性 / Revocation status unknown. Check chain revocation information and CRL/OCSP access";
+    }
+    if any(&[
+        "0x800b010e",
+        "cert_e_revocation_failure",
+        "revocation",
+        "certificate status unknown",
+    ]) {
+        return "无法确认吊销状态，请管理员检查证书吊销信息和 CRL/OCSP / Cannot verify certificate revocation";
+    }
+    if any(&[
+        "0x800b0109",
+        "0x80090325",
+        "cert_e_untrustedroot",
+        "sec_e_untrusted_root",
+        "cert_trust_is_untrusted_root",
+        "self signed",
+        "self-signed",
+    ]) {
+        return "证书根不受信任，请管理员核验并部署已批准的根 CA / Untrusted root. Ask your administrator to verify and deploy the approved root CA";
+    }
+    if any(&[
+        "0x800b010a",
+        "cert_e_chaining",
+        "cert_trust_is_partial_chain",
+        "issuer",
+        "partial chain",
+    ]) {
+        return "证书链不完整，请管理员核对中间 CA 和服务端证书链 / Incomplete certificate chain. Check intermediate CAs";
+    }
+    if any(&[
+        "0x800b010f",
+        "0x80090322",
+        "cert_e_cn_no_match",
+        "sec_e_wrong_principal",
+        "hostname mismatch",
+        "does not match",
+        "no alternative certificate",
+    ]) {
+        return "证书与目标主机名不匹配 / TLS hostname mismatch";
+    }
+    if any(&[
+        "0x800b0101",
+        "0x80090328",
+        "cert_e_expired",
+        "cert_trust_is_not_time_valid",
+        "certificate has expired",
+    ]) {
+        return "证书已过期或尚未生效，请核对系统时间和证书有效期 / Check system time and certificate validity";
+    }
+    if any(&[
+        "proxy authentication required",
+        "connect tunnel failed, response 407",
+    ]) {
+        return "代理认证失败 (407) / Proxy authentication failed";
     }
     match code {
         5 => "无法解析代理主机 / Proxy DNS failed",
@@ -225,58 +361,25 @@ fn curl() -> Command {
     Command::new("/usr/bin/curl")
 }
 
-/// Explicit proxy policy applies to the initial URL and every HTTPS redirect.
-/// -q must be first to suppress ~/.curlrc. Never disable Schannel revocation.
-fn transfer(
-    s: &Settings,
-    url: &str,
-    out: &Path,
-    max_size: u64,
-    seconds: u32,
-) -> Result<(), String> {
-    s.validate()?;
-    let system = if s.mode == Mode::System {
-        system::current()?
-    } else {
-        None
-    };
-    transfer_with_policy(s, url, out, max_size, seconds, system)
-}
-
-fn transfer_with_policy(
-    s: &Settings,
-    url: &str,
-    out: &Path,
-    max_size: u64,
-    seconds: u32,
-    system: Option<system::Proxy>,
-) -> Result<(), String> {
-    let proxy = s.mode == Mode::Http || system.is_some();
+// -q must be the first argument. The system Schannel build already uses
+// Windows' managed trust stores. Never substitute a bundle or relax revocation.
+fn request(s: &Settings, policy: &Policy, url: &str) -> Result<(Command, String), String> {
+    let target = Url::parse(url).map_err(|_| "无效的网络地址 / Invalid network URL")?;
+    if !matches!(target.scheme(), "http" | "https")
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err("不支持的网络地址 / Unsupported network URL".into());
+    }
     let mut c = curl();
     c.args([
         "-q",
-        "--fail",
         "--silent",
         "--show-error",
-        "--location",
-        "--max-redirs",
-        "8",
         "--globoff",
-        "--proto",
-        if cfg!(test) { "=https,http" } else { "=https" },
         "--proto-redir",
         "=https",
-        "--connect-timeout",
-        "12",
-        "--max-time",
-        &seconds.to_string(),
-        "--max-filesize",
-        &max_size.to_string(),
-        "--write-out",
-        "%{num_redirects} %{http_code} %{http_connect}",
-        "--output",
-    ])
-    .arg(out);
+    ]);
     for key in [
         "ALL_PROXY",
         "HTTP_PROXY",
@@ -290,50 +393,194 @@ fn transfer_with_policy(
     ] {
         c.env_remove(key).env_remove(key.to_ascii_lowercase());
     }
-    let config = if let Some(proxy) = system {
-        c.args(["--proxy", &proxy.address, "--noproxy", &proxy.bypass]);
-        String::new()
-    } else if s.mode == Mode::Http {
-        c.args(["--proxy", &s.address, "--noproxy", ""]);
-        if let Some(password) = s.password()? {
-            auth(&s.username, &password)?
-        } else {
-            String::new()
-        }
-    } else {
-        c.args(["--proxy", "", "--noproxy", "*"]);
-        String::new()
-    };
-    let mut p = c
-        .args(["--config", "-", "--url", url])
+    let proxy = policy.for_scheme(target.scheme());
+    c.args(["--proxy", proxy, "--noproxy", &policy.exclusions()]);
+    let mut config = String::new();
+    if s.mode == Mode::Http
+        && !proxy.is_empty()
+        && let Some(password) = s.password()?
+    {
+        config = auth(&s.username, &password)?;
+    }
+    // Redirect destinations and POST endpoints can include sensitive query values.
+    config.push_str(&format!("url = {}\n", quoted(url)?));
+    c.args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok((c, config))
+}
+
+fn quoted(value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err("请求参数无效 / Invalid request parameter".into());
+    }
+    Ok(format!(
+        "\"{}\"",
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+fn start(mut cmd: Command, config: &str) -> Result<Child, String> {
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("系统 curl 无法运行 / Cannot start system curl ({e})"))?;
-    let sent = p.stdin.take().unwrap().write_all(config.as_bytes());
-    let response = p.wait_with_output().map_err(io)?;
-    let stats = String::from_utf8_lossy(&response.stdout);
+    if child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(config.as_bytes())
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("无法写入网络请求 / Cannot send request to curl".into());
+    }
+    Ok(child)
+}
+
+/// Feedback (including reviewed screenshots) and optional host reports.
+/// JSON and proxy authentication share curl's private config pipe. Only the
+/// response status reaches the caller. POSTs do not follow redirects.
+pub fn start_json_post(
+    home: &Path,
+    url: &str,
+    body: &str,
+    images: &[PathBuf],
+    seconds: u32,
+) -> Result<Child, String> {
+    let s = read(home)?;
+    let (mut cmd, mut config) = request(&s, &s.resolve()?, url)?;
+    if !body.starts_with('{') {
+        return Err("无效的 JSON 请求 / Invalid JSON object".into());
+    }
+    cmd.args([
+        "--proto",
+        "=http,https",
+        "--max-time",
+        &seconds.to_string(),
+        "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+        "--write-out",
+        "%{http_code}",
+    ])
+    .stderr(Stdio::null());
+    if images.is_empty() {
+        cmd.args(["--header", "content-type: application/json"]);
+        config.push_str(&format!("data-binary = {}\n", quoted(body)?));
+    } else {
+        let field = format!("feedback={};type=application/json", quoted(body)?);
+        config.push_str(&format!("form = {}\n", quoted(&field)?));
+        for path in images {
+            let kind = if path.extension().is_some_and(|e| e == "png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            let path = path.to_str().ok_or("无效的图片路径 / Invalid image path")?;
+            let field = format!("image=@{};type={kind}", quoted(path)?);
+            config.push_str(&format!("form = {}\n", quoted(&field)?));
+        }
+    }
+    start(cmd, &config)
+}
+
+fn transfer(
+    s: &Settings,
+    url: &str,
+    out: &Path,
+    max_size: u64,
+    seconds: u32,
+) -> Result<(), String> {
+    transfer_with_policy(s, url, out, max_size, seconds, s.resolve()?)
+}
+
+fn transfer_with_policy(
+    s: &Settings,
+    url: &str,
+    out: &Path,
+    max_size: u64,
+    seconds: u32,
+    policy: Policy,
+) -> Result<(), String> {
+    let (mut c, config) = request(s, &policy, url)?;
+    let proxy = !policy
+        .for_scheme(if url.starts_with("http:") {
+            "http"
+        } else {
+            "https"
+        })
+        .is_empty();
+    c.args([
+        "--fail",
+        "--location",
+        "--max-redirs",
+        "8",
+        "--proto",
+        if cfg!(test) { "=https,http" } else { "=https" },
+        "--connect-timeout",
+        "12",
+        "--max-time",
+        &seconds.to_string(),
+        "--max-filesize",
+        &max_size.to_string(),
+        "--write-out",
+        "%{num_redirects} %{http_code} %{http_connect}",
+        "--output",
+    ])
+    .arg(out);
+    let response = start(c, &config)?.wait_with_output().map_err(io)?;
+    verify_response(
+        url,
+        proxy,
+        response.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&response.stdout),
+        &String::from_utf8_lossy(&response.stderr),
+    )?;
+    if out.metadata().map_err(io)?.len() > max_size {
+        return Err(diagnose(63, "", proxy).into());
+    }
+    Ok(())
+}
+
+// A successful proxy CONNECT or an earlier HTTP 200 cannot override an
+// unsuccessful TLS handshake. Never copy raw curl diagnostics into the UI.
+fn verify_response(
+    url: &str,
+    proxy: bool,
+    code: i32,
+    stats: &str,
+    err: &str,
+) -> Result<(), String> {
     let mut fields = stats.split_whitespace();
     let hops = fields
         .next()
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(0);
     let status = fields.next().unwrap_or("000");
-    if !response.status.success() || status != "200" || sent.is_err() {
-        let code = response.status.code().unwrap_or(-1);
-        let err = String::from_utf8_lossy(&response.stderr);
-        let reason = diagnose(code, &format!("{stats} {err}"), proxy);
-        let phase = if hops > 0 || code == 47 {
-            "GitHub 重定向后下载失败 / Redirected asset failed · "
+    let tunnel = fields.next().unwrap_or("000");
+    if code != 0 || status != "200" {
+        let reason = if status == "407" || tunnel == "407" {
+            "代理认证失败 (407) / Proxy authentication failed"
         } else {
-            ""
+            diagnose(code, err, proxy)
+        };
+        let resource = if url == crate::MANIFEST {
+            "更新清单 / Manifest"
+        } else if url.starts_with(crate::REPO) && url.ends_with(".tar.gz") {
+            "更新归档 / Update archive"
+        } else {
+            "下载 / Download"
+        };
+        let phase = if hops > 0 || code == 47 {
+            format!("重定向后 / Redirect {hops}")
+        } else {
+            "初始连接 / Initial request".to_owned()
         };
         // Never propagate curl stderr: it may contain a signed redirect URL.
-        return Err(format!("{phase}{reason} (curl {code}, HTTP {status})"));
-    }
-    if out.metadata().map_err(io)?.len() > max_size {
-        return Err(diagnose(63, "", proxy).into());
+        return Err(format!(
+            "{resource} · {phase} · {reason} (curl {code}, HTTP {status})"
+        ));
     }
     Ok(())
 }
@@ -372,6 +619,20 @@ mod tests {
                 stream.read_exact(&mut byte).unwrap();
                 data.push(byte[0]);
             }
+            let size = String::from_utf8_lossy(&data)
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            assert!(size < 64 * 1024);
+            let offset = data.len();
+            data.resize(offset + size, 0);
+            stream.read_exact(&mut data[offset..]).unwrap();
             thread::sleep(Duration::from_millis(delay));
             let _ = stream.write_all(reply.as_bytes());
             String::from_utf8(data).unwrap()
@@ -445,6 +706,8 @@ mod tests {
             "http://user:p@localhost",
             "https://proxy",
             "http://localhost/path",
+            "http:localhost",
+            "http://proxy/secret/..",
             "file:///secret",
             "http://proxy:0",
             "http://unsafe\n",
@@ -484,21 +747,22 @@ mod tests {
                     .contains(key)
             );
         }
-        assert!(system::parse("", "").unwrap().is_none());
+        assert!(system::parse("", "").unwrap().https.is_empty());
         assert!(
             system::parse("http=example.invalid:80", "")
                 .unwrap()
-                .is_none()
+                .https
+                .is_empty()
         );
         assert!(system::parse("https=user:secret@host:80", "").is_err());
         let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         let (address, server) = serve(ok, 0);
         let proxy = system::parse(
-            &format!("http=unused;https={address}"),
+            &format!("http={address};https=unused"),
             "*.internal.test;<local>;127.0.0.1",
         )
         .unwrap();
-        assert_eq!(proxy.as_ref().unwrap().bypass, "internal.test,127.0.0.1");
+        assert_eq!(proxy.bypass, "internal.test,127.0.0.1");
         transfer_with_policy(&s, "http://example.invalid/probe", &out, 128, 3, proxy).unwrap();
         assert!(
             server
@@ -506,7 +770,10 @@ mod tests {
                 .unwrap()
                 .starts_with("GET http://example.invalid/probe ")
         );
-        for policy in [None, system::parse("127.0.0.1:1", "127.0.0.1").unwrap()] {
+        for policy in [
+            Policy::default(),
+            system::parse("127.0.0.1:1", "127.0.0.1").unwrap(),
+        ] {
             let (url, server) = serve(ok, 0);
             transfer_with_policy(&s, &url, &out, 128, 3, policy).unwrap();
             assert!(server.join().unwrap().starts_with("GET / "));
@@ -522,7 +789,171 @@ mod tests {
     }
 
     #[test]
+    fn system_rules_and_child_environment_are_per_destination() {
+        let policy = system::parse(
+            "http=one:80;https=two:8080;socks=unused",
+            "*.internal.example;intranet;<local>;service:81;*.bad*",
+        )
+        .unwrap();
+        let env = policy.child_env();
+        assert_eq!(env["HTTP_PROXY"], "http://one:80");
+        assert_eq!(env["https_proxy"], "http://two:8080");
+        assert_eq!(env["all_proxy"], "");
+        assert_eq!(
+            env["NO_PROXY"],
+            format!("{LOCAL},internal.example,intranet")
+        );
+        assert_eq!(system::parse("https=secure:80", "").unwrap().http, "");
+        assert_eq!(
+            system::parse("proxy:80", "test;*").unwrap().exclusions(),
+            "*"
+        );
+        assert_eq!(
+            system::parse("", "").unwrap().child_env(),
+            Policy::default().child_env()
+        );
+        assert!(system::parse("http=wrong:pass@elsewhere", "").is_err());
+    }
+
+    #[test]
+    fn private_settings_do_not_leak_to_subprocesses_or_errors() {
+        let temp = crate::scratch(&std::env::temp_dir()).unwrap();
+        let private = "private-fixture";
+        let settings = json!({"mode":"http","address":"http://proxy.invalid:80","username":private,"account":private});
+        fs::write(settings_file(&temp.0), settings.to_string()).unwrap();
+        let environment = child_proxy_env(&temp.0).unwrap();
+        assert!(!environment.values().any(|v| v.contains(private)));
+        let s = Settings::default();
+        let (c, config) = request(
+            &s,
+            &s.resolve().unwrap(),
+            "https://example.invalid/?private-fixture",
+        )
+        .unwrap();
+        assert!(config.contains(private));
+        assert!(!format!("{c:?}").contains(private));
+        assert_eq!(c.get_args().next().unwrap(), "-q");
+        assert!(c.get_args().all(|arg| !matches!(
+            arg.to_str(),
+            Some(
+                "--insecure"
+                    | "-k"
+                    | "--ssl-no-revoke"
+                    | "--ssl-revoke-best-effort"
+                    | "--cacert"
+                    | "--capath"
+            )
+        )));
+        fs::write(settings_file(&temp.0), r#"{"mode":"private-fixture"}"#).unwrap();
+        assert!(!child_proxy_env(&temp.0).unwrap_err().contains(private));
+    }
+
+    #[test]
+    fn feedback_posts_use_the_policy_and_keep_json_and_form_data_intact() {
+        let tmp = crate::scratch(&std::env::temp_dir()).unwrap();
+        let body = json!({"message":"测试 \"quotes\" ; =, @- \\ path\nnew line"}).to_string();
+        let file = tmp.0.join("image, test.png");
+        fs::write(&file, "binary-image").unwrap();
+        for multipart in [false, true] {
+            let (address, proxy) = serve("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", 0);
+            save(&tmp.0, json!({"mode":"http", "address":address})).unwrap();
+            let images = if multipart {
+                std::slice::from_ref(&file)
+            } else {
+                &[]
+            };
+            let result = start_json_post(&tmp.0, "http://example.invalid/send", &body, images, 5)
+                .unwrap()
+                .wait_with_output()
+                .unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"204");
+            let post = proxy.join().unwrap();
+            assert!(post.starts_with("POST http://example.invalid/send "));
+            let (_, data) = post.split_once("\r\n\r\n").unwrap();
+            if multipart {
+                assert!(data.contains(&body), "{data}");
+                assert!(data.contains("name=\"feedback\"") && data.contains("binary-image"));
+            } else {
+                assert_eq!(data, body);
+            }
+        }
+        // The previous proxy listener is gone. A loopback target still works.
+        let (url, local) = serve("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", 0);
+        assert!(
+            start_json_post(&tmp.0, &url, &body, &[], 5)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .success()
+        );
+        assert!(local.join().unwrap().starts_with("POST / "));
+    }
+
+    #[test]
+    fn redirected_manifest_error_has_stage_but_no_location_or_token() {
+        let home = crate::scratch(&std::env::temp_dir()).unwrap();
+        let (proxy, requests) = serve(
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            0,
+        );
+        let (url, origin) = serve(
+            "HTTP/1.1 302 Found\r\nLocation: https://archive.invalid/?redacted-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            0,
+        );
+        save(&home.0, json!({"mode":"http","address":proxy})).unwrap();
+        let output = home.0.join("asset");
+        let error = download(&home.0, &url, &output, 1024).unwrap_err();
+        assert!(error.contains("重定向") && error.contains("407"), "{error}");
+        assert!(!error.contains("redacted-token") && !error.contains("archive.invalid"));
+        assert!(origin.join().unwrap().starts_with("GET / "));
+        assert!(
+            requests
+                .join()
+                .unwrap()
+                .starts_with("CONNECT archive.invalid:443 ")
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn failed_schannel_check_never_accepts_http_or_tunnel_success() {
+        let archive = format!("{}/v0.2.0/example.tar.gz", crate::REPO);
+        for (url, label, stats) in [
+            (crate::MANIFEST, "更新清单", "0 000 200"),
+            (archive.as_str(), "更新归档", "2 200 200"),
+        ] {
+            for code in ["0x80092012", "0x80092013", "0x80092010", "0x800b0109"] {
+                let diagnostic =
+                    format!("schannel: {code} https://private.invalid/path?signed=secret");
+                let error = verify_response(url, true, 35, stats, &diagnostic).unwrap_err();
+                assert!(error.contains(label) && error.contains("curl 35"));
+                assert_eq!(error.contains("重定向"), stats.starts_with('2'));
+                assert!(!error.contains("private.invalid") && !error.contains("secret"));
+            }
+        }
+        assert!(verify_response(crate::MANIFEST, true, 0, "1 000 200", "").is_err());
+        assert!(verify_response(crate::MANIFEST, true, 0, "1 200 200", "").is_ok());
+    }
+
+    #[test]
     fn distinguishes_certificate_failures() {
+        for (err, indicator) in [
+            ("CRYPT_E_NO_REVOCATION_CHECK (0x80092012)", "无法确认"),
+            ("CRYPT_E_REVOCATION_OFFLINE (0x80092013)", "吊销服务不可用"),
+            ("CERT_TRUST_IS_REVOKED", "已被吊销"),
+            ("0x80092010", "已被吊销"),
+            ("0x800B010C", "已被吊销"),
+            ("0x800B010E", "无法确认"),
+            ("SEC_E_UNTRUSTED_ROOT (0x80090325)", "根不受信任"),
+            ("CERT_E_CHAINING (0x800b010a)", "中间 CA"),
+            ("SEC_E_WRONG_PRINCIPAL", "主机名"),
+            ("0x800B0101", "有效期"),
+        ] {
+            let reason = diagnose(35, err, true);
+            assert!(reason.contains(indicator), "{err}: {reason}");
+            assert_eq!(reason.contains("0x80092012"), err.contains("0x80092012"));
+        }
         assert!(
             diagnose(
                 35,

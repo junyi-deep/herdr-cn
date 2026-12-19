@@ -1,58 +1,62 @@
 //! Windows current-user static settings. Never run a PAC script or borrow
 //! credentials saved for the independent manual profile.
-pub(super) struct Proxy {
-    pub address: String,
-    pub bypass: String,
-}
+use super::Policy;
 
 #[cfg(any(windows, test))]
-pub(super) fn parse(server: &str, exceptions: &str) -> Result<Option<Proxy>, String> {
-    let mut common = None;
-    let mut https = None;
-    for part in server.split([';', ' ', '\t']).filter(|s| !s.is_empty()) {
-        match part.split_once('=') {
-            Some((key, value)) if key.eq_ignore_ascii_case("https") => https = Some(value),
-            Some(_) => (),
-            None => common = Some(part),
-        }
-    }
-    let Some(host) = https.or(common) else {
-        return Ok(None);
-    };
-    let address = if host.contains("://") {
-        host.to_owned()
-    } else {
-        format!("http://{host}")
+fn endpoint(value: Option<&str>) -> Result<String, String> {
+    let Some(host) = value else {
+        return Ok(String::new());
     };
     let settings = super::Settings {
         mode: super::Mode::Http,
-        address,
+        address: if host.contains("://") {
+            host.to_owned()
+        } else {
+            format!("http://{host}")
+        },
         ..Default::default()
     };
     settings
         .validate()
         .map_err(|_| "不支持此系统代理，请使用手动 HTTP 代理 / Unsupported system proxy")?;
-    // curl rechecks this list on redirects. Only express representable host rules.
-    let bypass = exceptions
-        .split([';', ',', ' ', '\t'])
-        .map(|rule| rule.strip_prefix("*.").unwrap_or(rule))
-        .filter(|rule| {
-            !rule.is_empty()
-                && (*rule == "*"
-                    || rule
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(Some(Proxy {
-        address: settings.address,
-        bypass,
-    }))
+    Ok(settings.address)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse(server: &str, exceptions: &str) -> Result<Policy, String> {
+    let (mut common, mut http, mut https) = (None, None, None);
+    for part in server.split([';', ' ', '\t']).filter(|s| !s.is_empty()) {
+        match part.split_once('=') {
+            Some((key, value)) if key.eq_ignore_ascii_case("http") => http = Some(value),
+            Some((key, value)) if key.eq_ignore_ascii_case("https") => https = Some(value),
+            Some(_) => (),
+            None => common = Some(part),
+        }
+    }
+    let mut rules = Vec::new();
+    for rule in exceptions.split([';', ',', ' ', '\t']) {
+        if rule == "*" {
+            rules = vec!["*"];
+            break;
+        }
+        let host = rule.strip_prefix("*.").unwrap_or(rule);
+        if !host.trim_matches('.').is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            rules.push(host);
+        }
+    }
+    Ok(Policy {
+        http: endpoint(http.or(common))?,
+        https: endpoint(https.or(common))?,
+        bypass: rules.join(","),
+    })
 }
 
 #[cfg(windows)]
-pub(super) fn current() -> Result<Option<Proxy>, String> {
+pub(super) fn current() -> Result<Policy, String> {
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, GetLastError, GlobalFree},
         Networking::WinHttp::{
@@ -65,7 +69,7 @@ pub(super) fn current() -> Result<Option<Proxy>, String> {
     unsafe {
         if WinHttpGetIEProxyConfigForCurrentUser(&mut config) == 0 {
             if GetLastError() == ERROR_FILE_NOT_FOUND {
-                return Ok(None);
+                return Ok(Policy::default());
             }
             return Err("无法读取当前用户的系统代理 / Cannot read Windows proxy settings".into());
         }
@@ -95,6 +99,6 @@ pub(super) fn current() -> Result<Option<Proxy>, String> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn current() -> Result<Option<Proxy>, String> {
+pub(super) fn current() -> Result<Policy, String> {
     Err("系统代理选项仅适用于 Windows / System proxy requires Windows".into())
 }

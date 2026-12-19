@@ -670,17 +670,7 @@ fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// POSTs one report; the HTTP status, or None if it never got an answer.
 /// Turning telemetry off stops a request still in flight.
 fn post(url: &str, body: &str) -> Option<u16> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut child = crate::spawn::command(crate::update::system("curl"))
-        .args(["-sS", "--max-time", "20", "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@-", "-o", null, "-w", "%{http_code}", url])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(body.as_bytes()).ok()?;
+    let mut child = herdr_cn_update::start_json_post(&crate::mods::app_dir(), url, body, &[], 20).ok()?;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -693,6 +683,7 @@ fn post(url: &str, body: &str) -> Option<u16> {
         }
     }
     let out = child.wait_with_output().ok()?;
+    if !out.status.success() { return None; }
     String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|c| *c > 0)
 }
 

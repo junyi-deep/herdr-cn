@@ -135,6 +135,28 @@ use std::path::PathBuf;
 
 use gpui::App;
 
+type ProxyEnvironment = std::collections::BTreeMap<String, String>;
+static PROXY_ENV: std::sync::OnceLock<fn() -> Result<ProxyEnvironment, String>> =
+    std::sync::OnceLock::new();
+
+/// Install the embedding application's proxy policy before loading any mods.
+/// The provider returns both cases of the HTTP(S), ALL and NO proxy variables,
+/// without credentials. Each new fetch and Git HTTP operation takes a snapshot.
+/// Without a provider the shell keeps the native client defaults.
+pub fn set_proxy_env(provider: fn() -> Result<std::collections::BTreeMap<String, String>, String>) {
+    PROXY_ENV
+        .set(provider)
+        .expect("proxy provider already installed");
+}
+
+fn proxy_env() -> Result<Option<ProxyEnvironment>, String> {
+    PROXY_ENV
+        .get()
+        .map(|read| read())
+        .transpose()
+        .map_err(|_| "Could not load application proxy settings".to_owned())
+}
+
 /// Returns declarations for one frozen component registry without installing
 /// process-global component state.
 pub fn type_declarations(components: &FrozenComponentRegistry) -> String {

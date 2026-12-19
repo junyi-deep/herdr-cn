@@ -73,7 +73,7 @@ impl GitDependencyStore {
         let mirror = mirrors.join(format!("{remote_key}.git"));
         if !mirror.is_dir() {
             let temporary = temporary_path(&mirrors, &remote_key);
-            let mut command = git_command();
+            let mut command = remote_git_command(dependency.git(), crate::proxy_env)?;
             command
                 .args(["clone", "--mirror", "--"])
                 .arg(dependency.git())
@@ -114,7 +114,7 @@ impl GitDependencyStore {
             (false, None, None, Some(tag)) => format!("refs/tags/{tag}"),
             _ => unreachable!("manifest validation requires one supported Git selector"),
         };
-        let mut fetch = git_command();
+        let mut fetch = remote_git_command(dependency.git(), crate::proxy_env)?;
         fetch.args(["fetch", "--force", "--depth", "1", "origin", &reference]);
         fetch.current_dir(&mirror);
         run_command(name, "fetch", fetch)?;
@@ -482,6 +482,22 @@ fn git_command() -> Command {
     command
 }
 
+// Only the mirror clone and fetch contact the dependency origin. Keep the
+// user's SSH configuration, local checkouts and the parent process untouched.
+fn remote_git_command(
+    remote: &str,
+    read: impl FnOnce() -> Result<Option<crate::ProxyEnvironment>, String>,
+) -> Result<Command> {
+    let mut command = git_command();
+    if remote.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    }) && let Some(env) = read().map_err(anyhow::Error::msg)?
+    {
+        command.envs(env);
+    }
+    Ok(command)
+}
+
 fn run_command(name: &str, operation: &str, mut command: Command) -> Result<Output> {
     let mut child = command
         .spawn()
@@ -613,6 +629,45 @@ mod tests {
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn git_http_dependencies_read_fresh_proxy_settings_only_for_remote_commands() {
+        let environment = |address: &str| {
+            Ok(Some(crate::ProxyEnvironment::from([
+                ("HTTPS_PROXY".to_owned(), address.to_owned()),
+                ("NO_PROXY".to_owned(), "localhost".to_owned()),
+                ("ALL_PROXY".to_owned(), String::new()),
+            ])))
+        };
+        for address in ["http://127.0.0.1:8181", ""] {
+            let cmd =
+                super::remote_git_command("https://example.invalid/repo", || environment(address))
+                    .unwrap();
+            let env: std::collections::BTreeMap<_, _> = cmd
+                .get_envs()
+                .map(|(key, value)| {
+                    (
+                        key.to_str().unwrap().to_ascii_uppercase(),
+                        value.unwrap().to_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(env["HTTPS_PROXY"], address);
+            assert_eq!(env["ALL_PROXY"], "");
+            assert_eq!(env["NO_PROXY"], "localhost");
+        }
+        assert!(
+            super::remote_git_command("http://example.invalid/repo", || Err("unavailable".into()))
+                .is_err()
+        );
+        for origin in [
+            "ssh://example.invalid/repo",
+            "git@example.invalid:repo",
+            "./local",
+        ] {
+            super::remote_git_command(origin, || panic!("non-HTTP origin")).unwrap();
+        }
+    }
 
     fn absolute_test_path(parts: &[&str]) -> PathBuf {
         let mut path = if cfg!(windows) {

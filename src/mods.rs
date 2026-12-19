@@ -1412,6 +1412,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let module = HostModule::new("herdr")
         .function("cn", move |a| {
             let req = from_host(a.value(0)?);
+            // The application-wide proxy profile (including its username) is
+            // private to the settings frame. Extensions only use its routing.
+            if !settings_frame && req["op"].as_str().is_some_and(|op| op.starts_with("proxy.")) {
+                return Err(HostError::new("network settings are settings-frame only"));
+            }
             if req["op"] == "team_views" {
                 record(&cn_reads, "team_views");
                 return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.team_views)));

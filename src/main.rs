@@ -101,6 +101,7 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
 
 fn main() {
     core_bin::isolate();
+    herdr_shell::set_proxy_env(|| herdr_cn_update::child_proxy_env(&crate::mods::app_dir()));
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);

@@ -231,7 +231,7 @@ fn request(
 ) -> std::result::Result<FetchResponse, String> {
     let client = match injected_client {
         Some(client) => client,
-        None => client_builder()
+        None => application_client(crate::proxy_env()?.as_ref())?
             .build()
             .map_err(|error| format!("creating HTTP client failed: {error}"))?,
     };
@@ -318,6 +318,37 @@ fn client_builder() -> reqwest::blocking::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+fn application_client(
+    env: Option<&crate::ProxyEnvironment>,
+) -> std::result::Result<reqwest::blocking::ClientBuilder, String> {
+    let Some(env) = env else {
+        return Ok(client_builder());
+    };
+    // Never merge the host's explicit policy with ambient or OS defaults.
+    // A proxy is a transport choice, not a new URL or a grant for a redirect.
+    let mut client = client_builder().no_proxy();
+    let exclusions = env
+        .get("NO_PROXY")
+        .map(|rules| rules.to_ascii_lowercase())
+        .unwrap_or_default();
+    if exclusions.split(',').any(|item| item.trim() == "*") {
+        return Ok(client);
+    }
+    for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
+        let Some(address) = env.get(key).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let proxy = if key == "HTTP_PROXY" {
+            reqwest::Proxy::http(address.as_str())
+        } else {
+            reqwest::Proxy::https(address.as_str())
+        }
+        .map_err(|_| "Invalid application HTTP proxy".to_owned())?;
+        client = client.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&exclusions)));
+    }
+    Ok(client)
+}
+
 #[cfg(test)]
 pub(super) fn direct_test_client() -> std::result::Result<reqwest::blocking::Client, reqwest::Error>
 {
@@ -372,6 +403,69 @@ fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_respects_host_http_https_and_bypass_without_changing_permissions() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        // A single loopback listener can distinguish an HTTP proxy request
+        // (absolute URI), a tunnel (CONNECT) and a direct request (path).
+        for (key, bypass, scheme) in [
+            ("HTTP_PROXY", "", "http"),
+            ("HTTPS_PROXY", "", "https"),
+            ("HTTPS_PROXY", "", "http"),
+            ("HTTP_PROXY", "127.0.0.1", "http"),
+            ("HTTP_PROXY", "*", "http"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let env = crate::ProxyEnvironment::from([
+                (key.to_owned(), format!("http://{addr}")),
+                ("NO_PROXY".to_owned(), bypass.to_owned()),
+            ]);
+            let client = application_client(Some(&env)).unwrap().build().unwrap();
+            let url = format!("{scheme}://{addr}/probe");
+            let proxied_http = key == "HTTP_PROXY" && bypass.is_empty();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let first = lines.next().unwrap().unwrap();
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let response = if scheme == "https" {
+                    "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"
+                } else if proxied_http {
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:1/denied\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                first
+            });
+            let grant = crate::Capabilities::new().network_hosts(["127.0.0.1".to_owned()]);
+            let initial = reqwest::Url::parse(&url).unwrap();
+            authorize_request(&grant, &reqwest::Method::GET, &initial).unwrap();
+            let result = request(grant, initial, FetchOptions::default(), Some(client));
+            let first = server.join().unwrap();
+            if scheme == "https" {
+                assert!(result.is_err());
+                assert!(first.starts_with(&format!("CONNECT {addr} ")), "{first}");
+            } else if proxied_http {
+                assert!(result.err().unwrap().contains("redirect target refused"));
+                assert!(first.starts_with(&format!("GET {url} ")), "{first}");
+            } else {
+                assert_eq!(result.unwrap().status, 200);
+                assert!(first.starts_with("GET /probe "), "{first}");
+            }
+        }
+    }
 
     #[test]
     fn only_location_redirect_statuses_are_followed() {

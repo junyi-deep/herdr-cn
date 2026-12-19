@@ -415,8 +415,8 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
             ));
         }
     }
+    let mut env = hc::terminal_env(None).map_err(Failed)?;
     directory(&t.member, new).map_err(Failed)?;
-    let mut env = hc::terminal_env(None);
     if let Launch::Standby { key, spool } = mode {
         let report = std::env::current_exe()
             .map_err(|e| Failed(e.to_string()))?
@@ -597,6 +597,8 @@ mod tests {
             assert_eq!(params["env"]["HERDR_CN_ROUTE"], t.ownership);
             assert_eq!(params["env"]["HERDR_CN_MESSAGE"], "initial");
             assert_eq!(params["env"]["HERDR_CN_SPOOL"], json!(spool));
+            assert!(params["env"]["HTTP_PROXY"].is_string());
+            assert!(params["env"]["https_proxy"].is_string());
             t.member.args.push("unintended prompt".into());
             assert!(check_standby_args(&t.member).is_err());
         }
@@ -636,6 +638,22 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn resumed_cli_uses_the_same_proxy_environment_as_new_terminals() {
+        let t = target();
+        let core = hc::with_test_rpc(|req| {
+            assert_eq!(req["method"], "terminal.run");
+            let env = &req["params"]["env"];
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+                assert!(env[key].is_string());
+                assert_eq!(env[key], env[key.to_ascii_lowercase()]);
+            }
+            Some(Ok(json!({"address":"t8","status":"idle"})))
+        });
+        let resumed = launch(&core, &t, Launch::Resume).unwrap();
+        assert_eq!(resumed.terminal, "t8");
+        assert_eq!(resumed.session, t.session);
     }
     #[test]
     fn resume_does_not_reissue_a_prompt() {

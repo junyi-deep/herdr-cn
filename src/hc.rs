@@ -364,14 +364,22 @@ fn read_hello(stdin: &mut impl Write, stdout: &mut impl BufRead) -> Result<Value
     serde_json::from_str(&line).context("bad hello reply from core")
 }
 
-pub fn terminal_env(_on: Option<&str>) -> Value {
-    #[allow(unused_mut)]
+pub fn terminal_env(on: Option<&str>) -> Result<Value, String> {
+    terminal_env_for(on, &crate::mods::app_dir())
+}
+
+fn terminal_env_for(on: Option<&str>, home: &std::path::Path) -> Result<Value, String> {
     let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
-    #[cfg(windows)]
-    if _on.is_none() {
-        crate::windows_path::terminal_env(&mut env);
+    if on.is_none() {
+        // Core can outlive the app. Override its inherited proxy variables on
+        // each local terminal.run, including explicit empty values for direct.
+        for (name, value) in herdr_cn_update::child_proxy_env(home)? {
+            env[name] = Value::String(value);
+        }
+        #[cfg(windows)]
+        crate::windows_path::terminal_env(&mut env, home);
     }
-    env
+    Ok(env)
 }
 
 impl Core {
@@ -538,7 +546,7 @@ impl Core {
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
-        let env = terminal_env(on);
+        let env = terminal_env(on).map_err(anyhow::Error::msg)?;
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
@@ -867,6 +875,41 @@ mod tests {
     }
 
     #[test]
+    fn local_terminals_reload_proxy_settings_without_forwarding_them_to_remote_hosts() {
+        let home = std::env::temp_dir().join(format!("herdr-proxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&home).unwrap();
+        let config = home.join("update-network.json");
+        let address = "http://127.0.0.1:18883";
+        std::fs::write(&config, json!({"mode":"http","address":address,"username":"test-only","account":"fake"}).to_string()).unwrap();
+        let env = terminal_env_for(None, &home).unwrap();
+        assert_eq!(env["TERM_PROGRAM"], "herdr");
+        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            assert_eq!(env[key], address);
+        }
+        assert_eq!(env["NO_PROXY"], env["no_proxy"]);
+        assert!(env["NO_PROXY"].as_str().unwrap().split(',').any(|host| host == "localhost"));
+        assert!(!env.to_string().contains("test-only"));
+        #[cfg(windows)]
+        {
+            assert_eq!(env["HERDR_CN_HOME"], json!(home));
+            assert!(env["PATH"].is_string());
+        }
+        std::fs::write(&config, r#"{"mode":"direct"}"#).unwrap();
+        let direct = terminal_env_for(None, &home).unwrap();
+        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            assert_eq!(direct[key], "");
+        }
+        assert_eq!(direct["NO_PROXY"], "*");
+        assert_eq!(direct["no_proxy"], "*");
+        std::fs::write(&config, "{").unwrap();
+        assert!(terminal_env_for(None, &home).is_err());
+        let remote = terminal_env_for(Some("remote"), &home).unwrap();
+        assert_eq!(remote, json!({"TERM":"xterm-256color","COLORTERM":"truecolor","TERM_PROGRAM":"herdr"}));
+        std::fs::remove_file(config).unwrap();
+        std::fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
     fn run_sends_initial_size_and_display_together() {
         let (writer, frames) = mpsc::channel();
         let (_lost_tx, lost) = async_channel::bounded(1);
@@ -882,6 +925,8 @@ mod tests {
             let frame = frames.recv().unwrap();
             let request: Value = serde_json::from_slice(&frame[HEADER..]).unwrap();
             assert_eq!(request["method"], "terminal.run");
+            assert!(request["params"]["env"]["HTTP_PROXY"].is_string());
+            assert!(request["params"]["env"]["https_proxy"].is_string());
             assert_eq!(request["params"]["size"], json!({"cols": 80, "rows": 24}));
             assert_eq!(request["params"]["display"], expected);
             routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()

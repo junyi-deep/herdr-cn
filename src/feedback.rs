@@ -127,29 +127,8 @@ pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
 /// Text alone goes as JSON (what every version sends); with screenshots, as a
 /// form: the same JSON in `feedback`, each image in `image`.
 fn post(url: &str, body: &str, files: &[PathBuf]) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let network = || "Couldn't reach the feedback server. Check your connection and try again.".to_owned();
-    let mut args: Vec<String> = ["-sS", "--max-time", "60", "-X", "POST"].map(String::from).to_vec();
-    if files.is_empty() {
-        args.extend(["-H", "content-type: application/json", "--data-binary", "@-"].map(String::from));
-    } else {
-        args.extend(["-F".into(), "feedback=<-;type=application/json".into()]);
-        for f in files {
-            let kind = if f.extension().is_some_and(|e| e == "png") { "image/png" } else { "image/jpeg" };
-            args.extend(["-F".into(), format!("image=@{};type={kind}", f.display())]);
-        }
-    }
-    args.extend(["-o", null, "-w", "%{http_code}", url].map(String::from));
-    let mut child = crate::spawn::command(crate::update::system("curl"))
-        .args(&args)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| network())?;
-    if child.stdin.take().ok_or_else(network)?.write_all(body.as_bytes()).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(network());
-    }
+    let child = herdr_cn_update::start_json_post(&crate::mods::app_dir(), url, body, files, 60)?;
     let out = child.wait_with_output().map_err(|_| network())?;
     if !out.status.success() { return Err(network()); }
     match String::from_utf8_lossy(&out.stdout).trim() {

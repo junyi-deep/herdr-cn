@@ -18,6 +18,7 @@ export const cnPage = {
   loadProxy(cx) {
     if (!app.cn || app.checking?.()) return;
     this.proxyError = "";
+    this.proxyDirty = false;
     try {
       this.proxy = app.cn({op:"proxy.get"});
       const {mode,address,username,testing} = this.proxy;
@@ -37,6 +38,7 @@ export const cnPage = {
         ref.on("change", (_e,cx) => {
           if (this.proxyFocus !== ref) return;
           this.proxySaved = false;
+          this.proxyDirty = true;
           this.proxyError = "";
           cx.notify();
         });
@@ -74,15 +76,18 @@ export const cnPage = {
     this.proxySaved = false;
     const n = this.network;
     const secret = n.password.value();
+    n.password.set_value("");
     try {
-      const payload = {
-        op:"proxy.set", mode:this.proxyMode, address:n.address.value().trim(),
-        username:n.username.value().trim(),
-      };
-      if (action === "clear") payload.clear_password = true;
-      else if (this.proxyMode === "http" && secret) payload.password = secret;
+      const payload = {op:"proxy.set", mode:this.proxyMode};
+      if (this.proxyMode === "http") {
+        payload.address = n.address.value().trim();
+        payload.username = n.username.value().trim();
+        if (action === "clear") payload.clear_password = true;
+        else if (secret) payload.password = secret;
+      }
       this.proxy = app.cn(payload);
       this.proxySaved = true;
+      this.proxyDirty = false;
       if (action === "test") {
         app.cn({op:"proxy.test"});
         this.proxy = app.cn({op:"proxy.get"});
@@ -93,7 +98,6 @@ export const cnPage = {
       const error = String(e.message ?? e);
       this.proxyError = secret ? error.split(secret).join("•••") : error;
     } finally {
-      n.password.set_value("");
       cx.notify();
     }
   },
@@ -170,9 +174,12 @@ export const cnPage = {
           this.proxyMode = value;
           this.proxyError = "";
           this.proxySaved = false;
+          this.proxyDirty = true;
           n.password.set_value("");
           cx.notify();
-        })),
+        }))
+        .child(div().text_size(11.5).line_height("16px").text_color(t.muted)
+          .child("Applies to updates, feedback and extension HTTP requests. New local terminals and team CLIs inherit only the proxy address and bypass list, never credentials. Tools must support standard proxy environment variables.")),
     ];
     if (http) {
       fields.push(this.cnField(t,"address","HTTP proxy URL",n.address),
@@ -184,15 +191,16 @@ export const cnPage = {
     }
     if (this.proxyMode === "system")
       fields.push(div().px(14).py(10).text_size(12).line_height("17px").text_color(t.muted)
-        .child("Uses the Windows static proxy for HTTPS. Without one, connects directly. PAC and auto-detection are not used."));
-    fields.push(this.row(t,"Update requests","Tests the saved release manifest and the redirected package download.",
+        .child("Uses the Windows static proxy for each protocol (HTTP or HTTPS). Connects directly if no proxy applies or only PAC or WPAD is configured."));
+    // Keep the result beside the action even when the page is scrolled to the bottom.
+    const result = !testing && !this.proxyDirty && test;
+    const error = this.proxyError || (result && result !== "ok" ? String(result) : "");
+    const title = !error && result === "ok" ? "Update manifest and archive verified."
+      : !error && this.proxySaved && !testing ? "Settings saved." : "Update connection test";
+    fields.push(this.row(t,title,error ? this.notice(t,error) : "Downloads and verifies only the signed update manifest and the full update archive.",
       h_flex().gap(8).flex_wrap()
         .child(this.button(t,"st-proxy-save","Save",testing ? null : (_e,cx) => this.saveProxy(cx,"save")))
         .child(this.primaryButton(t,"st-proxy-test",testing ? "Testing…" : "Save and test",testing ? null : (_e,cx) => this.saveProxy(cx,"test")))));
-    return v_flex().gap(6)
-      .child(this.group(t,"Update network",fields,"Only affects application updates. TLS certificate verification is always enabled."))
-      .when(this.proxySaved, el => el.child(this.caption(t,"Settings saved.")))
-      .when(!!test && !testing, el => el.child(test === "ok" ? this.caption(t,"Connection test passed.") : this.notice(t,String(test))))
-      .when(!!this.proxyError, el => el.child(this.notice(t,this.proxyError)));
+    return this.group(t,"App network",fields,"Updates always use system TLS certificate verification and revocation checks.");
   },
 };

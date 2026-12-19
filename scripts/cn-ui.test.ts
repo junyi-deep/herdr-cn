@@ -69,6 +69,7 @@ mock.module("gpui-base",()=>({
 Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:(k:string)=>cache.get(k),setItem:(k:string,v:string)=>cache.set(k,v)}});
 const {default:Workbench} = await import("../defaults/mods/herdr-cn/main.js");
 const {cnPage} = await import("../defaults/frame/settings/pages/cn.js");
+const {ui} = await import("../defaults/frame/settings/ui.js");
 let view:any;
 const crew = {name:"Dev",id:"crew1",members:[
   {id:"dev",role:"Developer",agent:"codex",args:[]},{id:"qa",role:"Reviewer",agent:"claude",args:[]},
@@ -152,11 +153,16 @@ test("proxy edits keep one input state across redraws and policy switches",()=>{
   s.loadProxy(cx);
   const n=s.network;
   expect(n.ca_file).toBeUndefined();
+  n.address.listeners.get("focus")({},cx);
   n.address.set_value("http://测试:8080");
+  n.address.set_selected_range({start:7,end:9});
   s.proxySettings(colors);s.proxySettings(colors);
   expect(s.network.address).toBe(n.address);
+  expect(s.proxyFocus).toBe(n.address);
+  expect(n.address.selected_range()).toEqual({start:7,end:9});
+  n.address.listeners.get("blur")({},cx);
   n.password.set_value("temporary");select("system",cx);s.saveProxy(cx,"save");
-  expect(sent("proxy.set").at(-1).password).toBeUndefined();
+  expect(sent("proxy.set").at(-1)).toEqual({op:"proxy.set",mode:"system"});
   expect(n.password.value()).toBe("");
   select("http",cx);
   expect(n.address.value()).toBe("http://测试:8080");
@@ -165,6 +171,48 @@ test("proxy edits keep one input state across redraws and policy switches",()=>{
   expect(sent("proxy.set").at(-1)).toMatchObject({address:"http://localhost:1080",mode:"http"});
   expect(sent("proxy.set").at(-1).ca_file).toBeUndefined();
   s.leaveProxy();
+});
+
+test("app network modes show their scope and test only the update download",()=>{
+  const zh=JSON.parse(readFileSync(new URL("../defaults/zh-CN.json",import.meta.url),"utf8"));
+  view={...ui,...cnPage,render(){return this.proxySettings(colors)}};
+  proxy.test="ok";
+  view.loadProxy(cx);
+  const labels=()=>draw().labels.map(label=>zh[label]).join(" ");
+  const press=(id:string)=>draw().buttons.get("st-"+id)!({},cx);
+  const initial=labels();
+  for(const text of ["应用网络设置","新开的本地终端和小队 CLI","代理地址和绕过列表","不传递用户名或密码",
+    "标准代理环境变量","TLS 证书验证和吊销检查","更新清单和更新包验证通过"]) expect(initial).toContain(text);
+  press("policy-Use system proxy");
+  const system=labels();
+  expect(system).toContain("HTTP 和 HTTPS");
+  expect(system).toContain("PAC、WPAD");
+  expect(system).not.toContain("验证通过");
+  expect(system).not.toContain("代理密码");
+  press("policy-No proxy");
+  const direct=labels();
+  expect(direct).not.toContain("PAC");
+  expect(direct).not.toContain("代理密码");
+  press("proxy-save");
+  expect(sent("proxy.set").at(-1)).toEqual({op:"proxy.set",mode:"direct"});
+  expect(sent("proxy.test")).toHaveLength(0);
+  press("policy-Manual HTTP");
+  const manual=labels();
+  expect(manual).toContain("代理密码");
+  expect(manual).toContain("仅下载并验证带签名的更新清单和完整更新包");
+  press("proxy-test");
+  expect(sent("proxy.test")).toEqual([{op:"proxy.test"}]);
+  expect(labels()).toContain("正在测试");
+  expect(draw().buttons.has("st-proxy-test")).toBeFalse();
+  view.proxy = {...view.proxy,testing:false,test:"无法确认吊销状态 (0x80092012)"};
+  expect(draw().labels.join(" ")).toContain("0x80092012");
+  expect(labels()).not.toContain("验证通过");
+  expect(labels()).not.toContain("设置已保存");
+  view.leaveProxy();
+  proxy.system_supported=false;
+  view.loadProxy(cx);
+  expect(draw().buttons.has("st-policy-Use system proxy")).toBeFalse();
+  view.leaveProxy();
 });
 
 test("role menu, agent defaults, inherited paths and member-specific text",()=>{

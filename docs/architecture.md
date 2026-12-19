@@ -14,7 +14,9 @@ Herdr CN 的产品版本独立于内置的 App 源码基线和 Core 版本。来
 
 Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解压到临时目录，按可执行文件的完整路径识别被占用的安装。用户确认后先向匹配的桌面窗口发送关闭请求，再核对数据目录、服务 PID、所在安装和 Core 版本。无法证明归属时只等待，超时交由用户处理。安装器不会替换应用内更新的签名校验和恢复流程。
 
-[更新连接策略](../crates/herdr-cn-update/src/network.rs) 只作用于更新清单、归档下载和连接测试。[系统模式](../crates/herdr-cn-update/src/network/system.rs) 按请求读取当前 Windows 用户的静态代理。手动代理凭据仅在手动模式下获取。所有模式始终使用系统 curl 的正常 TLS 验证。
+[应用网络策略](../crates/herdr-cn-update/src/network.rs) 在每次请求或本机启动时解析已有的 `update-network.json`。[系统模式](../crates/herdr-cn-update/src/network/system.rs) 读取当前 Windows 用户分协议的静态代理。更新和可选反馈用系统 curl，只有这些受控请求会按需从凭据库读取手动代理密码，经标准输入发送。仅设置页面可调用代理配置接口。更新清单与归档分别执行 HTTPS 下载、签名与摘要验证，重定向继续使用同一请求的策略。
+
+[本地终端](../src/hc.rs) 与[角色启动](../src/cn/adapter.rs) 通过每次 `terminal.run` 的环境传递无凭据代理变量，包括覆盖旧代理的空值。宿主向 Shell 注册只读回调，扩展 `fetch` 和 Git HTTP(S) 依赖每次读取无凭据策略，保留每跳授权检查。Core 本地 IPC、原始 TCP、WebSocket、远程主机与已运行会话不由此设置改写。
 
 ## 工作区、小队和原生终端
 

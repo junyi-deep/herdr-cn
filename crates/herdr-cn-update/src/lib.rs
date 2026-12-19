@@ -3,7 +3,7 @@
 mod credential;
 mod network;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-pub use network::{download, read, save};
+pub use network::{child_proxy_env, download, read, save, start_json_post};
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature,

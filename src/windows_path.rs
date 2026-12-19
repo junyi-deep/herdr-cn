@@ -54,7 +54,7 @@ pub fn dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn terminal_env(env: &mut serde_json::Value) {
+pub fn terminal_env(env: &mut serde_json::Value, home: &std::path::Path) {
     let bin = crate::core_bin::bundled();
     let dir = bin.parent().expect("bundled core has a parent");
     let mut path = dirs();
@@ -64,7 +64,7 @@ pub fn terminal_env(env: &mut serde_json::Value) {
         env["PATH"] = serde_json::json!(path.to_string_lossy());
     }
     // Also propagate custom homes when Core was started outside the app.
-    if let Ok(home) = std::path::absolute(crate::mods::app_dir()) {
+    if let Ok(home) = std::path::absolute(home) {
         env["HERDR_CN_HOME"] = serde_json::json!(home.to_string_lossy());
     }
 }
@@ -79,7 +79,7 @@ fn registry_paths_end_at_the_first_nul() {
 #[test]
 fn terminals_find_our_hc_first() {
     let mut env = serde_json::json!({});
-    terminal_env(&mut env);
+    terminal_env(&mut env, &crate::mods::app_dir());
     assert!(!env["PATH"].as_str().unwrap().contains('\0'));
     assert_eq!(
         std::env::split_paths(env["PATH"].as_str().unwrap())
