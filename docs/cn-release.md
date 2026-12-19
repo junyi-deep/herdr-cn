@@ -141,6 +141,35 @@ version=$(git show HEAD:Cargo.toml | python3 -c 'import sys,tomllib; print(tomll
 
 ## 同步上游
 
-每周或手动运行 Upstream compatibility，在两个无发布凭据的临时 checkout 比较 `upstream.json` 与上游实际 HEAD。下载 `upstream-*` 工作流产物查看 diff、Core OpenRPC 变化和冲突。脚本检查所需 RPC 方法，尝试三方应用 App 代码差异，并在合并成功后运行原生构建与兼容性检查。Core 仅做契约检查，二进制保持锁定，待人工审核后同步。
+官方行为优先，CN 功能通过独立扩展保留。首个提交 `afdcb17` 是 App 源码快照。以 [upstream.json](../upstream.json) 为基线，按上次官方提交、官方最新提交、CN 当前提交三方合并。保留 CN 提交历史和用户数据，禁止整树覆盖、静默跳过路径或批量选择冲突的一侧。
 
-在一次性干净克隆运行 `python3 packaging/upstream.py` 可重现。脚本会修改该克隆的暂存区，不向远程写入。检查冲突、协议生成号、Core 组件归属和版本、默认布局、中文文案、按键及社区 API 后，更新锁定提交和 `packaging/targets.json`，在维护分支走常规 CI。不要直接将试合并产物发布。
+### 每次同步的目标
+
+- **Herdr App** 跟随 `herdrdev/herdr-app` 默认分支 HEAD。记录完整提交和该提交 `Cargo.toml` 中的 App 版本，CN 产品版本独立。新增、修改、删除、重命名、二进制、依赖、文档、工作流和子模块都要核对。变更涉及 CN 定制时，优先恢复官方实现，再以扩展承接定制，分别验证。
+- **Herdr Core** 跟踪 `herdrdev/herdr-core` 默认分支和 [官方最新发布清单](https://releases.herdr.dev/core/latest.json)。`core.commit` 是跟踪的源码 HEAD，`core.version` 和 `core.release_commit` 对应实际引用的官方成品版本和标签提交。未发布的源码只读检查 OpenRPC。禁止将 Core 源码引入仓库、修改、打补丁或自行编译。
+- 最新 Core 必须同时提供 macOS Apple Silicon 和 Windows x64 的官方原始归档。检查协议代际、所需 RPC、精确下载地址及 SHA-256。升级候选同时更新 [版本锁](../upstream.json)、[宿主 PIN](../src/cn_paths.rs) 和[归档哈希](../packaging/targets.json)。原生打包时再校验下载内容。缺少资产、标签移动、同版摘要变化、降级或契约不兼容时停止，查明原因后重新同步。运行时只使用同目录的固定 Core。
+- **Ghostty** 来源或指针变化单独核对 `.gitmodules`、版本锁、Zig 依赖与许可证。Runner 仅供参考。
+
+### 定制优先使用 Mods
+
+新增功能和已有功能调整先用自定义 Mods、布局、配置与公开 API。自有界面放在独立目录，例如 `defaults/mods/herdr-cn/`。持久派发、权限和恢复由独立 Rust runtime 管理。官方缺少必要扩展点时，才可增加最小宿主接入代码。在 PR 说明缺口、不能用 Mods 实现的原因、变更文件、测试和撤销条件。每次同步复查，官方能力足够后移除补丁。
+
+### 定时检查与候选补丁
+
+[Upstream compatibility](../.github/workflows/sync.yml) 每天北京时间 11:18（UTC 03:18）或手动运行。只读任务生成一份候选补丁，有变更即在两个原生平台使用同一 CN 提交和补丁试构建。试构建不继承签名凭据、不上传安装包、不写远端。无变化时跳过构建。
+
+下载保留 14 天的 `upstream` 产物。也可在全新的一次性克隆执行 `python3 packaging/upstream.py`。脚本修改该克隆的工作树和暂存区，报告在 `target/upstream/`。不要在日常工作区运行。
+
+| 报告 | 维护操作 |
+| --- | --- |
+| `cn-base.txt`、`app.txt`、`core.txt` | 核对 CN 起点、上游起止提交、版本标签和改动范围。浅历史无法证明祖先关系时，先核对完整历史，防止上游改写历史后误删定制。 |
+| `host.patch`、`review.txt` | 保留完整 App 增量。涉及仓库规则、工作流、发布、已发布 API 基线、子模块等敏感路径时，列出待审文件并暂停。逐项移植官方变化，保留本仓库的安全和发布边界。严禁引入 Core 源码。 |
+| `merge.log`、`conflicts.txt` | 核对三方合并结果。有冲突时在维护分支处理并补回归测试。未完成整段审查和适配前，不得推进基线。 |
+| `core-schema.diff`、`core-release-schema.diff`、`core-upgrade-schema.diff` | 前两份从已跟踪提交和当前随包版本标签分别对比 HEAD。升级时第三份比较新旧正式版。方法名校验之外，复核参数、返回值、原生终端和会话恢复。 |
+| `candidate.patch` | 只有检查通过并且有实际变化时生成。从 `cn-base.txt` 对应提交创建维护分支，执行 `git apply --check candidate.patch` 和 `git apply --index candidate.patch`，复核版本锁、代码与归档摘要。 |
+
+### 合入和发布
+
+1. PR 列出起止提交、全部变更的处理方式、定制迁移、保留补丁及测试证据。只有逐项处理完毕才合入基线。能自动验证的规则写进[脚本](../packaging/upstream.py)和[离线测试](../packaging/test_upstream.py)。
+2. 锁定依赖变化运行 `just notices`。声明变化先 `just api-update`，审查差异并通过兼容性验证后再 `just api-bless`。执行 `just test`、双平台 CI 和[验收清单](cn-acceptance.md)，将实际结果写入[验证记录](verification.md)。
+3. 发布前在新的干净克隆运行 `python3 packaging/upstream.py --check-current`。有待同步改动或上游无法核实时停止。按[发行凭据和标签](#发行凭据和标签)更新 CN 版本并推送标签。[发布工作流](../.github/workflows/release.yml)在原生构建和签名前重复检查。检查失败时先同步，再从已验收的提交发布新标签，不移动已推送的标签。

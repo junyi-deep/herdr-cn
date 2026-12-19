@@ -1,6 +1,6 @@
 {
   "app": {"repo":"herdrdev/herdr-app","version":"0.1.21","commit":"11ca88ff7f968cf7bb6503b9707893ebb7b53bef"},
-  "core": {"repo":"herdrdev/herdr-core","version":"0.1.23","commit":"0a7e36a674b8c9eca175cfac48331ae3c1078768"},
+  "core": {"repo":"herdrdev/herdr-core","version":"0.1.23","commit":"87897769d249586853732804463d7932d8b5fcde","release_commit":"d21484342a1431b018f41e753b328ad049983649"},
   "ghostty": {"repo":"ghostty-org/ghostty","commit":"291fd050b9e9c293c8adb6a140742649b7e42d3a"},
   "runner_reference_only": {"repo":"yicheng47/runner","commit":"a84d3b02d3654fe7b3350bbd725c7d140a40b3da"}
 }

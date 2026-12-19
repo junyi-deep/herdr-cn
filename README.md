@@ -40,5 +40,5 @@ Windows 支持原生 `.exe` 和官方 npm 全局入口（`.cmd`、`.ps1`、无�
 
 - [用户界面与交互](docs/cn-ui.md) · [架构和扩展契约](docs/architecture.md) · [需求验收清单](docs/cn-acceptance.md)
 - [构建工具与命令](docs/cn-release.md#锁定构建) · [贡献指南](CONTRIBUTING.md) · [实际 CLI 验证路径](crates/herdr-cn-runtime/README.md#真实-agent-验收路径)
-- 基于 [Herdr App](https://github.com/herdrdev/herdr-app) 和未修改的 [Herdr Core](https://github.com/herdrdev/herdr-core)。本项目独立维护，与上游使用不同的产品版本、配置目录和发布渠道。上游版本锁定见 [upstream.json](upstream.json)。
+- 基于 [Herdr App](https://github.com/herdrdev/herdr-app) 和未修改的 [Herdr Core](https://github.com/herdrdev/herdr-core)。本项目独立维护，与上游使用不同的产品版本、配置目录和发布渠道。详见[版本锁定](upstream.json)和[上游同步规则](docs/cn-release.md#同步上游)。
 - [Apache-2.0](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES) · [上游变更记录](docs/upstream-CHANGELOG.md)

@@ -8,6 +8,7 @@ build:
     cargo build --locked -p herdr-app
 
 test:
+    python3 packaging/test_upstream.py
     bun install --frozen-lockfile
     bun run test:scripts
     bun test scripts/cn-ui.test.ts

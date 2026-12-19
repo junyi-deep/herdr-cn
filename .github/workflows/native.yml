@@ -50,16 +50,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - name: Trial-merge upstream in a disposable checkout
+      - name: Download the shared trial merge
         if: inputs.sync
-        run: python packaging/upstream.py
-      - name: Save upstream diff and conflicts
-        if: always() && inputs.sync
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: upstream-${{ matrix.name }}
+          name: upstream
           path: target/upstream
-          if-no-files-found: error
+      - name: Apply the same patch on both platforms
+        if: inputs.sync
+        run: |
+          test "$(git rev-parse HEAD)" = "$(cat target/upstream/cn-base.txt)"
+          git apply --index target/upstream/candidate.patch
       - name: Validate target, Core pin and version
         run: |
           python -c 'import sys,os; sys.path.insert(0,"packaging"); import package as p; assert p.TARGETS[os.environ["PRODUCT"]]["rust"] == os.environ["TRIPLE"]; print(p.metadata())'
@@ -127,6 +128,7 @@ jobs:
           export HERDR_CN_TEST_CORE="$helpers/herdr-core" HERDR_CN_TEST_REPORT="$helpers/herdr-cn-report"
           cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- --ignored --exact cn::real_tests::isolated_core_pty --nocapture --test-threads=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !inputs.sync }}
         with:
           name: package-${{ matrix.name }}
           path: dist/
