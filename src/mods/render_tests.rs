@@ -200,9 +200,16 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             "revision" => json!(1),
             "preferences" => json!({"locale": "en", "claude": "/fixture/claude", "codex": "/fixture/codex"}),
             "translate" => request["text"].clone(),
-            "attention" => json!({"count": 2}),
+            "team_views" => json!([{"page":"team","id":"demo","active":true,"space":"s1","tab":"tab1","pane":"p1","project":"/tmp"}]),
+            "templates" | "teams" => json!({"crews":[],"teams":[]}),
+            "team_snapshot" => json!({
+                "team":{"name":"Demo","id":"demo","space":"s1","project":"/tmp",
+                    "crew":{"members":[{"id":"dev","role":"Developer","agent":"codex"}]}},
+                "conversations":[{"member":"dev","status":"failed","retryable":true}],
+                "crews":[],"feed":[]
+            }),
             "proxy.get" => json!({
-                "mode":"direct", "address":"", "username":"", "ca_file":"",
+                "mode":"direct", "address":"", "username":"", "system_supported":true,
                 "authenticated":false, "testing":false, "test":null,
             }),
             "snapshot" => json!({
@@ -664,7 +671,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         (json!({"part":"spaces"}), "Spaces"),
         (json!({"part":"agents"}), "Agents"),
         (json!({"part":"top"}), "Search"),
-        (json!({"part":"foot"}), "Missions and crews"),
+        (json!({"part":"foot"}), "Team templates"),
         (json!({"menu":"space","space":"s1"}), "Color"),
     ] {
         let mut values = fixture(true, props, updates("current", "current"));
@@ -967,6 +974,55 @@ export default class Demo extends View {
         ),
         "expected back/forward handlers, on_mouse_down_out buttons, and back-button popover: {tree}"
     );
+}
+
+#[gpui::test]
+fn proxy_address_click_retains_focus_through_input_paste_and_redraw(cx: &mut TestAppContext) {
+    use gpui::{ClipboardItem, Modifiers, MouseButton, VisualTestContext, point, px};
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let page = include_str!("../../defaults/frame/settings/pages/cn.js")
+        .replace("import * as app from \"herdr\";", "const app = {cn: () => ({mode:'http',address:'',username:''})};");
+    std::fs::write(staged.0.join("proxy.js"), page).unwrap();
+    std::fs::write(staged.0.join("main.js"), r##"
+import { View, div } from "gpui-kit";
+import { cnPage } from "./proxy.js";
+export default class Probe extends View {
+  init(_, cx) {
+    this.handle = cx.focus_handle();
+    this.loadProxy(cx);
+  }
+  render() {
+    const t = {foreground:"#111111", muted:"#333333", canvas:"#ffffff", border:"#dddddd", accent:"#3377ff"};
+    return div().id("st-page").track_focus(this.handle).w(360).h(120)
+      .on_mouse_down("left", (_e,cx) => { this.handle.focus(); cx.stop_propagation(); })
+      .child(this.cnField(t,"address","HTTP proxy URL",this.network.address));
+  }
+}
+Object.assign(Probe.prototype,cnPage);
+"##).unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let settle = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    };
+    settle(&mut context);
+    let pos = point(px(44.), px(49.));
+    context.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+    context.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+    settle(&mut context);
+    context.simulate_input("http://");
+    settle(&mut context);
+    context.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("测试:7890".into())));
+    context.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+    settle(&mut context);
+    context.simulate_keystrokes("backspace");
+    context.simulate_input("1");
+    context.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a cmd-c" } else { "ctrl-a ctrl-c" });
+    assert_eq!(context.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()), "http://测试:7891");
 }
 
 #[gpui::test]
@@ -1888,14 +1944,14 @@ fn stale_machine_links_open_local_settings_even_with_saved_wsl_data(cx: &mut Tes
 }
 
 #[gpui::test]
-fn local_missions_show_attention_and_paths(cx: &mut TestAppContext) {
+fn team_templates_and_scoped_role_panel(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let foot = describe(cx, &staged, "mods/sheet-side", true, json!({"part":"foot"}), updates("current", "current"), None).unwrap();
-    assert!(foot.contains("sheet-missions") && foot.contains("sheet-attention"), "{foot}");
+    assert!(foot.contains("sheet-templates") && !foot.contains("sheet-attention"), "{foot}");
     assert!(!foot.contains("This computer") && !foot.contains("Manage machines"), "{foot}");
     let panel = describe(cx, &staged, "mods/herdr-cn", true, json!({"docked":true}), updates("current", "current"), None).unwrap();
-    for label in ["Set up your team", "/fixture/claude", "/fixture/codex", "Create crew", "Database backup", "Hide panel"] {
+    for label in ["Role sessions", "@dev", "Reinitialize", "Add role", "Hide panel"] {
         assert!(panel.contains(label), "{label}: {panel}");
     }
 }
@@ -1904,10 +1960,18 @@ fn local_missions_show_attention_and_paths(cx: &mut TestAppContext) {
 fn update_proxy_initially_hides_http_credentials(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    for http in [true, false] {
-        let setup = http.then_some("this.proxyMode = 'http';");
+    for (setup, http, system) in [
+        (None, false, false),
+        (Some("this.proxyMode = 'http';"), true, false),
+        (Some("this.proxyMode = 'system';"), false, true),
+    ] {
         let tree = describe(cx, &staged, "frame/settings", true, json!({"section":"updates"}), updates("current", "current"), setup).unwrap();
-        assert!(tree.contains("Save and test") && tree.contains("Trusted enterprise CA"), "{tree}");
+        for label in ["Save and test", "No proxy", "Use system proxy", "Manual HTTP", "TLS certificate verification is always enabled"] {
+            assert!(tree.contains(label), "{label} missing in {tree}");
+        }
+        assert!(!tree.contains("Trusted enterprise CA"), "{tree}");
+        assert_eq!(tree.contains("Windows static proxy"), system, "{tree}");
+        assert_eq!(tree.contains("HTTP proxy URL"), http, "{tree}");
         assert_eq!(tree.contains("Proxy password"), http, "{tree}");
         assert_eq!(tree.contains("Proxy username"), http, "{tree}");
     }

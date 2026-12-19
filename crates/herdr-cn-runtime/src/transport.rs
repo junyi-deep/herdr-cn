@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub id: String,
     #[serde(default)]
@@ -60,6 +60,18 @@ pub enum DeliveryError {
 }
 
 pub trait Transport: Send + 'static {
+    /// Open a role's interactive CLI without submitting a prompt. The durable
+    /// message ID identifies reports emitted directly from this terminal.
+    fn initialize(
+        &mut self,
+        _target: &Target,
+        _key: &str,
+        _spool: &std::path::Path,
+    ) -> Result<Receipt, DeliveryError> {
+        Err(DeliveryError::Failed(
+            "Role initialization unavailable".into(),
+        ))
+    }
     fn probe(&mut self, target: &Target) -> Result<Probe, String>;
     fn deliver(&mut self, target: &Target, prompt: &str) -> Result<Receipt, DeliveryError>;
     /// Restore the session without injecting any user input.

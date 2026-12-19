@@ -99,8 +99,65 @@ fn program(m: &Member) -> Result<Vec<String>, String> {
     launcher(&m.agent, Path::new(&bin))
 }
 
+#[derive(Clone, Copy)]
+enum Launch<'a> {
+    /// Only a user-requested delivery can include an initial message.
+    Message(&'a str),
+    Standby {
+        key: &'a str,
+        spool: &'a Path,
+    },
+    Resume,
+}
+
+// Bare arguments to both interactive CLIs can submit a prompt. In standby mode
+// only accept positional values for options known to consume exactly one value.
+// Other options with values can use --option=value without ambiguity.
+fn check_standby_args(member: &Member) -> Result<(), String> {
+    let mut args = member.args.iter();
+    while let Some(arg) = args.next() {
+        if !arg.starts_with('-') || arg == "-" {
+            return Err("启动参数不能包含消息，请用 --选项=值 指定参数 / Unexpected prompt in role arguments. Use --option=value".into());
+        }
+        let takes_value = match member.agent.as_str() {
+            "codex" => matches!(
+                arg.as_str(),
+                "--model"
+                    | "-m"
+                    | "--profile"
+                    | "-p"
+                    | "--config"
+                    | "-c"
+                    | "--sandbox"
+                    | "-s"
+                    | "--ask-for-approval"
+                    | "-a"
+                    | "--add-dir"
+                    | "--enable"
+                    | "--disable"
+            ),
+            "claude" => matches!(
+                arg.as_str(),
+                "--model"
+                    | "--permission-mode"
+                    | "--settings"
+                    | "--agent"
+                    | "--agents"
+                    | "--append-system-prompt"
+                    | "--system-prompt"
+                    | "--effort"
+            ),
+            _ => false,
+        };
+        if takes_value && args.next().is_none_or(|value| value.starts_with('-')) {
+            return Err(format!("启动参数缺少值 / Missing value for {arg}"));
+        }
+    }
+    Ok(())
+}
+
 /// The prompt stays a single argument, including newlines and shell metacharacters.
-fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), String> {
+fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), String> {
     let m = &t.member;
     let mut args = program(m)?;
     if matches!(m.agent.as_str(), "claude" | "codex")
@@ -120,12 +177,16 @@ fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), St
     {
         return Err("请移除影响交互或会话恢复的额外参数 / Conflicting session arguments".into());
     }
+    if matches!(launch, Launch::Standby { .. }) {
+        check_standby_args(m)?;
+    }
     args.extend(m.args.clone());
     let mut session = t.session.clone();
-    if prompt.is_none() && Uuid::parse_str(&session).is_err() {
+    let resume = matches!(launch, Launch::Resume);
+    if resume && Uuid::parse_str(&session).is_err() {
         return Err("缺少可信会话 ID / Missing session ID".into());
     }
-    match (m.agent.as_str(), prompt.is_some()) {
+    match (m.agent.as_str(), !resume) {
         ("claude", true) => {
             session = Uuid::new_v4().to_string();
             args.extend(["--session-id".to_owned(), session.clone()]);
@@ -142,7 +203,7 @@ fn command(t: &Target, prompt: Option<&str>) -> Result<(Vec<String>, String), St
         (_, false) => return Err("该 CLI 不支持恢复 / This adapter cannot resume".into()),
         _ => {}
     }
-    if let Some(text) = prompt {
+    if let Launch::Message(text) = launch {
         args.push(text.to_owned());
     }
     Ok((args, session))
@@ -282,8 +343,11 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
             .map_err(|e| e.to_string())?;
         &binding
     } else {
+        // A team role may exit before it can report a Codex session ID.
+        // Even then, require the old local address to have disappeared before
+        // allowing the user to request a fresh initialization.
         if matches!(t.member.agent.as_str(), "claude" | "codex")
-            && Uuid::parse_str(&t.session).is_ok()
+            && (Uuid::parse_str(&t.session).is_ok() || (t.task == "@team" && local(&t.terminal)))
         {
             if local(&t.terminal) {
                 // A lost label is not proof the old process died.
@@ -331,11 +395,47 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     }))
 }
 
-fn launch(core: &Core, t: &Target, prompt: Option<&str>) -> Result<Receipt, DeliveryError> {
-    let (argv, session) = command(t, prompt).map_err(Failed)?;
-    directory(&t.member, prompt.is_some()).map_err(Failed)?;
+fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, DeliveryError> {
+    let (argv, session) = command(t, mode).map_err(Failed)?;
+    let new = !matches!(mode, Launch::Resume);
+    if new {
+        // Never recreate a route if the write succeeded but its receipt was lost.
+        let existing = core
+            .call(
+                "terminal.list",
+                json!({"labels":{"herdr-cn.route":t.ownership},"all":true}),
+            )
+            .map_err(|e| Retry(e.to_string()))?;
+        if !existing["terminals"]
+            .as_array()
+            .is_some_and(|r| r.is_empty())
+        {
+            return Err(Uncertain(
+                "已发现同一路由的终端，请核对会话 / Route already exists".into(),
+            ));
+        }
+    }
+    directory(&t.member, new).map_err(Failed)?;
+    let mut env = hc::terminal_env(None);
+    if let Launch::Standby { key, spool } = mode {
+        let report = std::env::current_exe()
+            .map_err(|e| Failed(e.to_string()))?
+            .with_file_name(if cfg!(windows) {
+                "herdr-cn-report.exe"
+            } else {
+                "herdr-cn-report"
+            });
+        // Direct terminal conversations can reply without an earlier message.
+        // Never put a prompt on argv or write to the PTY at initialization.
+        env["HERDR_CN_REPORT"] = json!(report);
+        env["HERDR_CN_SPOOL"] = json!(spool);
+        env["HERDR_CN_MESSAGE"] = json!(key);
+        env["HERDR_CN_ROUTE"] = json!(t.ownership);
+        env["HERDR_CN_MEMBER"] = json!(t.member.id);
+        env["HERDR_CN_ROLE"] = json!(t.member.role);
+    }
     let request = json!({"argv":argv,"cwd":folder(&t.member),"labels":labels(core,t,&session),
-        "keep":false,"no_parent":true,"env":hc::terminal_env(None)});
+        "keep":false,"no_parent":true,"env":env});
     let result = core
         .call("terminal.run", request)
         .map_err(|e| match hc::error_kind(&e) {
@@ -356,28 +456,27 @@ fn launch(core: &Core, t: &Target, prompt: Option<&str>) -> Result<Receipt, Deli
     })
 }
 impl Transport for Local {
+    fn initialize(
+        &mut self,
+        t: &Target,
+        key: &str,
+        spool: &Path,
+    ) -> Result<Receipt, DeliveryError> {
+        if t.task != "@team" || !t.terminal.is_empty() || !t.session.is_empty() || t.bound {
+            return Err(Failed(
+                "需要新的角色路由 / Expected a fresh role route".into(),
+            ));
+        }
+        let core = connection().map_err(Retry)?;
+        launch(&core, t, Launch::Standby { key, spool })
+    }
     fn probe(&mut self, t: &Target) -> Result<Probe, String> {
         inspect(connection()?.as_ref(), t)
     }
     fn deliver(&mut self, t: &Target, prompt: &str) -> Result<Receipt, DeliveryError> {
         let core = connection().map_err(Retry)?;
         if t.terminal.is_empty() {
-            // Never recreate a route if the write succeeded but its receipt was lost.
-            let existing = core
-                .call(
-                    "terminal.list",
-                    json!({"labels":{"herdr-cn.route":t.ownership},"all":true}),
-                )
-                .map_err(|e| Retry(e.to_string()))?;
-            if !existing["terminals"]
-                .as_array()
-                .is_some_and(|r| r.is_empty())
-            {
-                return Err(Uncertain(
-                    "已发现同一任务的终端，请核对投递记录 / Route already exists".into(),
-                ));
-            }
-            return launch(&core, t, Some(prompt));
+            return launch(&core, t, Launch::Message(prompt));
         }
         let mut receipt = match inspect(&core, t).map_err(Retry)? {
             Probe::Live(r) => r,
@@ -423,9 +522,8 @@ impl Transport for Local {
         match inspect(&core, t)? {
             Probe::Live(r) => Ok(r),
             Probe::Missing(e) => Err(e),
-            Probe::Resumable(_) => {
-                launch(&core, t, None).map_err(|e| format!("恢复失败 / Resume failed · {e:?}"))
-            }
+            Probe::Resumable(_) => launch(&core, t, Launch::Resume)
+                .map_err(|e| format!("恢复失败 / Resume failed · {e:?}")),
         }
     }
 }
@@ -448,14 +546,106 @@ mod tests {
         }
     }
     #[test]
+    fn team_initialization_starts_an_interactive_terminal_with_no_message() {
+        for agent in ["codex", "claude"] {
+            let mut t = target();
+            t.task = "@team".into();
+            t.terminal.clear();
+            t.session.clear();
+            t.member.agent = agent.into();
+            t.member.args = vec!["--model".into(), "fixture".into()];
+            t.member.prompt = "Never submit this on startup".into();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let core = hc::with_test_rpc(move |req| {
+                tx.send(req.clone()).unwrap();
+                Some(Ok(match req["method"].as_str() {
+                    Some("terminal.list") => json!({"terminals":[]}),
+                    _ => json!({"address":"t7","status":"idle"}),
+                }))
+            });
+            let spool = Path::new(&t.member.cwd);
+            let r = launch(
+                &core,
+                &t,
+                Launch::Standby {
+                    key: "initial",
+                    spool,
+                },
+            )
+            .unwrap();
+            assert_eq!(r.status, "idle");
+            assert_eq!(r.terminal, "t7");
+            let requests: Vec<_> = rx.try_iter().collect();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["method"], "terminal.list");
+            assert_eq!(requests[1]["method"], "terminal.run");
+            let params = &requests[1]["params"];
+            let expected = if agent == "codex" {
+                json!([t.member.cli, "--model", "fixture", "--no-daemon"])
+            } else {
+                assert!(Uuid::parse_str(&r.session).is_ok());
+                json!([
+                    t.member.cli,
+                    "--model",
+                    "fixture",
+                    "--session-id",
+                    r.session
+                ])
+            };
+            assert_eq!(params["argv"], expected);
+            assert_eq!(params["env"]["HERDR_CN_MEMBER"], t.member.id);
+            assert_eq!(params["env"]["HERDR_CN_ROUTE"], t.ownership);
+            assert_eq!(params["env"]["HERDR_CN_MESSAGE"], "initial");
+            assert_eq!(params["env"]["HERDR_CN_SPOOL"], json!(spool));
+            t.member.args.push("unintended prompt".into());
+            assert!(check_standby_args(&t.member).is_err());
+        }
+    }
+    #[test]
+    fn initialization_never_replays_an_unconfirmed_launch() {
+        let t = target();
+        let core = hc::with_test_rpc(|req| {
+            assert_eq!(req["method"], "terminal.list");
+            Some(Ok(json!({"terminals":[{"address":"t7"}]})))
+        });
+        let mode = Launch::Standby {
+            key: "initial",
+            spool: Path::new(&t.member.cwd),
+        };
+        assert!(matches!(launch(&core, &t, mode), Err(Uncertain(_))));
+    }
+    #[test]
+    fn team_role_without_session_id_can_restart_only_after_the_terminal_disappears() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.session.clear();
+        for present in [true, false] {
+            let core = hc::with_test_rpc(move |req| {
+                if !req["params"]["labels"].is_object() && present {
+                    Some(Ok(json!({"terminals":[{"address":"t1","state":"live"}]})))
+                } else {
+                    Some(Ok(json!({"terminals":[]})))
+                }
+            });
+            let probe = inspect(&core, &t).unwrap();
+            if present {
+                assert!(matches!(probe, Probe::Missing(_)));
+            } else {
+                assert!(
+                    matches!(probe, Probe::Resumable(r) if r.status == "exited" && r.session.is_empty())
+                );
+            }
+        }
+    }
+    #[test]
     fn resume_does_not_reissue_a_prompt() {
         for agent in ["claude", "codex"] {
             let mut t = target();
             t.member.agent = agent.into();
-            let original = command(&t, Some("original assignment")).unwrap();
+            let original = command(&t, Launch::Message("original assignment")).unwrap();
             assert_eq!(original.0.last().unwrap(), "original assignment");
             t.session = original.1;
-            let resumed = command(&t, None).unwrap().0;
+            let resumed = command(&t, Launch::Resume).unwrap().0;
             assert_eq!(resumed.last(), Some(&t.session));
             assert!(resumed.contains(&if agent == "codex" {
                 "resume".into()
@@ -513,16 +703,20 @@ mod tests {
     fn user_args_cannot_override_session_identity() {
         let mut t = target();
         t.member.args = vec!["resume".into(), "wrong".into()];
-        assert!(command(&t, None).is_err());
+        assert!(command(&t, Launch::Resume).is_err());
         t.member.agent = "claude".into();
         t.member.args = vec!["--session-id=another".into()];
-        assert!(command(&t, Some("task")).is_err());
+        assert!(command(&t, Launch::Message("task")).is_err());
     }
     #[test]
     fn missing_cli_is_a_configuration_failure() {
         let mut t = target();
         t.member.cli = "/missing/herdr-cn-invalid".into();
-        assert!(command(&t, Some("task")).unwrap_err().contains("CLI"));
+        assert!(
+            command(&t, Launch::Message("task"))
+                .unwrap_err()
+                .contains("CLI")
+        );
     }
 
     #[cfg(windows)]
@@ -547,14 +741,14 @@ mod tests {
             let shim = root.join(file);
             fs::write(&shim, "never evaluate this").unwrap();
             t.member.cli = shim.to_str().unwrap().into();
-            let (argv, _) = command(&t, Some(prompt)).unwrap();
+            let (argv, _) = command(&t, Launch::Message(prompt)).unwrap();
             assert_eq!(Path::new(&argv[0]), node);
             assert_eq!(Path::new(&argv[1]), entry);
             assert_eq!(&argv[2..], ["--no-daemon", prompt]);
             assert!(agent_matches(&json!({"argv":argv}), &t));
             assert!(!agent_matches(&json!({"argv":[node]}), &t));
             assert!(!agent_matches(&json!({"argv":[node, "other.js"]}), &t));
-            let resumed = command(&t, None).unwrap().0;
+            let resumed = command(&t, Launch::Resume).unwrap().0;
             assert_eq!(&resumed[..3], &argv[..3]);
             assert_eq!(resumed[3], "resume");
             assert_eq!(resumed[4], t.session);
@@ -565,7 +759,7 @@ mod tests {
         );
         fs::create_dir_all(native.parent().unwrap()).unwrap();
         fs::write(&native, "").unwrap();
-        let argv = command(&t, Some(prompt)).unwrap().0;
+        let argv = command(&t, Launch::Message(prompt)).unwrap().0;
         assert_eq!(Path::new(&argv[0]), native);
         assert!(agent_matches(&json!({"argv":argv}), &t));
         assert!(!agent_matches(&json!({"argv":[node,entry]}), &t));

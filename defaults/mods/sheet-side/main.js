@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, cn, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -22,7 +22,7 @@ export default class SheetSide extends View {
 
   button(t, id, glyph, label, action) {
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
-      .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().role("button").tab_index(0).accessibility_label(label).tooltip(label)
+      .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected).text_color(t.accent)).cursor_pointer().role("button").tab_index(0).accessibility_label(label).tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, 15));
   }
 
@@ -68,40 +68,23 @@ export default class SheetSide extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title);
   }
 
-  attention() {
-    if (checking() || typeof cn !== "function") return 0;
-    try {
-      const revision = cn({op:"revision"});
-      if (this.attentionRevision !== revision) {
-        this.pendingCount = cn({op:"attention"}).count;
-        this.attentionRevision = revision;
-      }
-      return this.pendingCount;
-    } catch {
-      // The workbench itself shows a detailed diagnostic if the database is unavailable.
-      return 0;
-    }
-  }
-
   footer(t, narrow) {
-    const pending = this.attention();
-    const label = "Missions and crews";
-    const openMissions = () => run("mod.open",{name:"herdr-cn"});
+    const label = "Team templates";
+    const openTemplates = () => run("mod.open",{name:"herdr-cn"});
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-missions", "layers", label, openMissions).w(22).relative()
-        .when(pending > 0, el => el.child(div().id("sheet-attention").absolute().top(2).right(0).size(6).rounded_full().bg(t.blocked))))
+      .child(this.button(t, "sheet-templates", "layers", label, openTemplates).w(22))
       .child(settings.w(22));
 
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
-      .child(h_flex().id("sheet-missions").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
+      .child(h_flex().id("sheet-templates").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
         .role("button").tab_index(0).accessibility_label(label).tooltip(label)
-        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMissions)
+        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .focus(s => s.bg(t.selected).text_color(t.accent)).on_click(openTemplates)
         .child(icon("layers", 15))
-        .child(div().min_w(0).truncate().child(label))
-        .when(pending > 0, el => el.child(div().id("sheet-attention").flex_none().text_color(t.blocked).font_semibold().child(String(pending)))))
+        .child(div().min_w(0).truncate().child(label)))
       .child(settings);
   }
 
@@ -118,7 +101,7 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const spaceRows = this.spaces.rows(t, narrow, allSpaces);
+    const spaceRows = this.spaces.rows(t, narrow, allSpaces, width);
     const active = allSpaces.find(s => s.active)?.id;
     if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
       this.revealed = active;

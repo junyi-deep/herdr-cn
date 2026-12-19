@@ -34,8 +34,8 @@ export const privacyPage = {
     const s = telemetry();
     if (s?.off_because) return this.group(t,"Local data",[
       this.row(t,"Usage data","herdr-cn does not send anonymous usage reports."),
-      this.row(t,"Missions and crews","Mission goals, messages and reports are kept on this computer. Use Backup in Missions to save a database copy."),
-      this.row(t,"Agent accounts","Sign in through each CLI. Keep credentials out of prompts, tasks and launch arguments."),
+      this.row(t,"Role sessions","Teams, roles and message history are stored on this computer. Each CLI may send messages to its configured provider."),
+      this.row(t,"Agent accounts","Sign in through each CLI. Keep credentials out of prompts, messages and launch arguments."),
     ],"Installed mods can access files and run commands. Only install reviewed code.");
     const on = s ? s.setting : this.person.telemetry !== false;
     const at = (secs) => new Date(secs * 1000).toLocaleString();

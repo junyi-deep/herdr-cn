@@ -15,6 +15,8 @@ pub struct Store {
     pub updating: bool,
     pub busy: bool,
     pub diagnostic: String,
+    pub teams_only: bool,
+    pub role_poll: crate::teams::RolePoll,
 }
 
 impl Store {
@@ -61,6 +63,8 @@ impl Store {
             updating: false,
             busy: false,
             diagnostic: String::new(),
+            teams_only: false,
+            role_poll: Default::default(),
         };
         if version < SCHEMA_VERSION {
             if existed {
@@ -87,17 +91,19 @@ impl Store {
             !self.busy,
             "正在核对会话或投递，请稍后重试 / Session operation in progress. Retry soon"
         );
-        let pending:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE state IN ('delivering','written','received','uncertain'))",[],|r| r.get(0))?;
+        let pending:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages q JOIN missions m ON m.id=q.mission WHERE q.state IN ('delivering','written','received','uncertain') AND (?=0 OR json_extract(m.doc,'$.space') IS NOT NULL))",[self.teams_only],|r|r.get(0))?;
         ensure!(
             !pending,
             "请先核对未确认的消息 / Resolve outstanding deliveries before updating"
         );
-        for m in active(&self.db)? {
-            ensure!(
-                !m.tasks.iter().any(|t| t.state.running()),
-                "请等待任务完成或手动处置 / Finish or resolve active tasks ({})",
-                m.goal
-            );
+        if !self.teams_only {
+            for m in active(&self.db)? {
+                ensure!(
+                    !m.tasks.iter().any(|t| t.state.running()),
+                    "请等待任务完成或手动处置 / Finish or resolve active tasks ({})",
+                    m.goal
+                );
+            }
         }
         self.backup()?;
         self.updating = true;
@@ -105,7 +111,31 @@ impl Store {
     }
 
     pub fn request(&mut self, req: &Value) -> Result<Value> {
-        match required(req, "op")? {
+        let op = required(req, "op")?;
+        if self.teams_only {
+            ensure!(
+                matches!(
+                    op,
+                    "teams"
+                        | "templates"
+                        | "team_snapshot"
+                        | "team_create"
+                        | "team_add"
+                        | "team_retry"
+                        | "team_chat"
+                        | "team_ack"
+                        | "backup"
+                        | "save_crew"
+                        | "delete_crew"
+                        | "copy_crew"
+                ) && req.get("mission").is_none(),
+                "请使用工作区小队 / Use workspace teams"
+            );
+        }
+        match op {
+            "teams" | "templates" | "team_snapshot" => {
+                return crate::teams::read(&self.db, req, &self.diagnostic);
+            }
             "snapshot" => return snapshot(&self.db, req, &self.diagnostic),
             "attention" => {
                 let count: i64 =
@@ -168,7 +198,8 @@ pub fn list<T>(
 pub fn active(db: &Connection) -> Result<Vec<Mission>> {
     list(
         db,
-        "SELECT doc FROM missions WHERE state NOT IN ('cancelled','completed') ORDER BY rowid",
+        "SELECT doc FROM missions WHERE state NOT IN ('cancelled','completed')
+            AND json_array_length(doc,'$.tasks') > 0 ORDER BY rowid",
         [],
         |r| r.get::<_, String>(0),
     )?
@@ -197,6 +228,17 @@ pub fn target(db: &Connection, owner: &str) -> Result<Target> {
     )?)?)
 }
 
+// '@' is excluded by valid_id, so team messages cannot alias a user task.
+pub const TEAM_NOTE: &str = "@team";
+
+pub fn has_chat(db: &Connection, mission: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE mission=? AND task=?)",
+        params![mission, TEAM_NOTE],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn new_route(
     db: &Connection,
     m: &Mission,
@@ -205,10 +247,14 @@ pub fn new_route(
     terminal: &str,
     session: &str,
 ) -> Result<String> {
+    let mut person = m.crew.member(member)?.clone();
+    if task == TEAM_NOTE && person.cwd.is_empty() {
+        person.cwd = m.project.clone();
+    }
     let t = Target {
         mission: m.id.clone(),
         task: task.into(),
-        member: m.crew.member(member)?.clone(),
+        member: person,
         ownership: id(),
         terminal: terminal.into(),
         session: session.into(),
@@ -274,7 +320,7 @@ pub fn message(db: &Connection, id: &str) -> Result<Value> {
         .context("消息不存在 / Message not found")
 }
 
-fn message_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn message_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id":r.get::<_,String>("id")?,"mission":r.get::<_,String>("mission")?,"task":r.get::<_,String>("task")?,
         "owner":r.get::<_,Option<String>>("owner")?,"kind":r.get::<_,String>("kind")?,
@@ -294,19 +340,27 @@ const ATTENTION: &str =
     WHERE m.state IN ('interrupted','failed','paused','waiting_user')
         AND json_extract(t.value,'$.state') IN ('interrupted','failed')";
 
+pub fn templates(db: &Connection) -> Result<Vec<Value>> {
+    Ok(
+        list(db, "SELECT doc FROM crews ORDER BY rowid DESC", [], |r| {
+            r.get::<_, String>(0)
+        })?
+        .into_iter()
+        .map(|s| serde_json::from_str::<Value>(&s))
+        .collect::<Result<Vec<_>, _>>()?,
+    )
+}
+
 fn snapshot(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
-    let crews = list(db, "SELECT doc FROM crews ORDER BY rowid DESC", [], |r| {
-        r.get::<_, String>(0)
-    })?
-    .into_iter()
-    .map(|s| serde_json::from_str::<Value>(&s))
-    .collect::<Result<Vec<_>, _>>()?;
+    let crews = templates(db)?;
     let missions = list(
         db,
         &format!(
             "WITH attention AS ({ATTENTION}), tally AS
         (SELECT mission,count(*) AS total FROM attention GROUP BY mission)
-        SELECT id,json_extract(doc,'$.goal'),state,created,coalesce(tally.total,0)
+        SELECT id,json_extract(doc,'$.goal'),
+            CASE WHEN state='paused' AND json_array_length(doc,'$.tasks')=0 THEN 'draft' ELSE state END,
+            created,coalesce(tally.total,0)
         FROM missions LEFT JOIN tally ON tally.mission=missions.id ORDER BY missions.rowid DESC"
         ),
         [],
@@ -341,11 +395,21 @@ fn snapshot(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
         info["status"] = json!(status);
         tasks.push(info);
     }
-    let state = m.state();
+    let state = if !m.cancelled && m.tasks.is_empty() {
+        "draft"
+    } else {
+        m.state()
+    };
     m.tasks.clear();
     out["mission"] = serde_json::to_value(&m)?;
     out["mission"].as_object_mut().unwrap().remove("tasks");
     out["mission"]["state"] = json!(state);
+    out["conversations"] = json!(list(db,
+        "SELECT member,status,json_extract(target,'$.terminal'),json_extract(target,'$.session'),
+         (SELECT state FROM messages WHERE owner=s.owner AND kind='message' ORDER BY seq DESC LIMIT 1)
+         FROM sessions s WHERE mission=? AND task=?",params![key,TEAM_NOTE],
+        |r|Ok(json!({"member":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
+            "terminal":r.get::<_,String>(2)?,"session":r.get::<_,String>(3)?,"delivery":r.get::<_,Option<String>>(4)?})))?);
     out["tasks"] = json!(tasks);
     let limit = req["size"].as_i64().unwrap_or(50).clamp(1, 200);
     let offset = req["page"]
@@ -356,13 +420,15 @@ fn snapshot(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
     let mut feed = list(
         db,
         "SELECT messages.*,(SELECT json_extract(target,'$.terminal') FROM sessions WHERE owner=messages.owner) AS terminal
-        FROM messages WHERE mission=?1 AND (?2='' OR task=?2) AND (?3='' OR kind=?3) ORDER BY seq DESC LIMIT ?4 OFFSET ?5",
+        FROM messages WHERE mission=?1 AND (?2='' OR task=?2) AND (?3='' OR kind=?3)
+        AND (?6='' OR sender=?6 OR recipient=?6) ORDER BY seq DESC LIMIT ?4 OFFSET ?5",
         params![
             key,
             field(req, "task"),
             field(req, "kind"),
             limit + 1,
-            offset
+            offset,
+            field(req,"member")
         ],
         message_row,
     )?;

@@ -20,15 +20,27 @@ export const cnPage = {
     this.proxyError = "";
     try {
       this.proxy = app.cn({op:"proxy.get"});
-      const {mode,address,username,ca_file,testing} = this.proxy;
+      const {mode,address,username,testing} = this.proxy;
       this.proxyMode = mode;
       this.network = {
         address:input(address,"http://127.0.0.1:7890"),
         username:input(username),
         password:input(),
-        ca_file:input(ca_file),
       };
       this.network.password.set_masked(true);
+      for (const ref of Object.values(this.network)) {
+        ref.on("focus", (_e,cx) => { this.proxyFocus = ref; cx.notify(); });
+        ref.on("blur", (_e,cx) => {
+          if (this.proxyFocus === ref) this.proxyFocus = null;
+          cx.notify();
+        });
+        ref.on("change", (_e,cx) => {
+          if (this.proxyFocus !== ref) return;
+          this.proxySaved = false;
+          this.proxyError = "";
+          cx.notify();
+        });
+      }
       if (testing) this.followTest(cx);
     } catch (e) { this.proxyError = String(e.message ?? e); }
   },
@@ -40,6 +52,7 @@ export const cnPage = {
     this.network.password.set_value("");
     for (const ref of Object.values(this.network)) ref.release();
     this.network = null;
+    this.proxyFocus = null;
     this.proxySaved = false;
   },
 
@@ -64,7 +77,7 @@ export const cnPage = {
     try {
       const payload = {
         op:"proxy.set", mode:this.proxyMode, address:n.address.value().trim(),
-        username:n.username.value().trim(), ca_file:n.ca_file.value().trim(),
+        username:n.username.value().trim(),
       };
       if (action === "clear") payload.clear_password = true;
       else if (this.proxyMode === "http" && secret) payload.password = secret;
@@ -105,14 +118,17 @@ export const cnPage = {
   cnField(t, id, name, ref, picker = false) {
     return v_flex().w_full().min_w(0).px(14).py(10).gap(6)
       .child(div().text_size(12).text_color(t.muted).child(name))
-      .child(h_flex().w_full().items_center().gap(6)
-        .child(Input.new(ref).flex_1().min_w(0).h(31).px(8).rounded(6).border_1().border_color(t.border)
+      .child(h_flex().id("st-input-"+id).w_full().items_center().gap(6)
+        // The settings page otherwise restores its own focus after the editor handles the click.
+        .on_mouse_down("left", (_e,cx) => cx.stop_propagation())
+        .child(Input.new(ref).flex_1().min_w(0).h(31).px(8).rounded(6).border_1()
+          .border_color(this.proxyFocus === ref ? t.accent : t.border)
           .text_color(t.foreground).text_size(12.5).bg(t.canvas).accessibility_label(name))
         .when(picker, el => el.child(this.button(t,"st-file-"+id,"Browse…",(_e,cx) => cx.spawn(async cx => {
           try {
             const value = (await app.pickFiles({prompt:name}))?.[0];
             if (value) ref.set_value(value);
-          } catch(e) { this[id === "ca" ? "proxyError" : "preferencesError"] = String(e.message ?? e); }
+          } catch(e) { this.preferencesError = String(e.message ?? e); }
           cx.notify();
         })))));
   },
@@ -130,7 +146,7 @@ export const cnPage = {
         this.cnField(t,"codex","Codex CLI",this.paths.codex,true),
         this.row(t,"Absolute paths","Clear a path and save to detect again. Windows also accepts npm launchers.",
           this.primaryButton(t,"st-paths-save","Save paths",(_e,cx) => this.savePreferences(cx))),
-      ],"Mission members can override these paths."))
+      ],"Team members can override these paths."))
       .when(!pref.claude, el => el.child(this.notice(t,"Claude Code could not be found. Install it or choose its executable.")))
       .when(!pref.codex, el => el.child(this.notice(t,"Codex CLI could not be found. Install it or choose its executable.")))
       .children(Object.values(pref.cli_errors ?? {}).map(message => this.notice(t,message)))
@@ -143,10 +159,16 @@ export const cnPage = {
     if (!n) return this.proxyError ? this.notice(t,this.proxyError) : div();
     const http = this.proxyMode === "http";
     const {testing,test,authenticated} = this.proxy;
+    const modes = [["direct","No proxy"]];
+    if (this.proxy.system_supported) modes.push(["system","Use system proxy"]);
+    modes.push(["http","Manual HTTP"]);
     const fields = [
-      this.row(t,"Connection","Overrides shell proxy settings for update requests.",
-        this.segmented(t,"st-policy",[["direct","Direct"],["http","HTTP proxy"]],this.proxyMode,(value,cx) => {
+      v_flex().w_full().min_w(0).px(14).py(10).gap(6)
+        .child(div().text_size(12).text_color(t.muted).child("Connection"))
+        .child(this.segmented(t,"st-policy",modes,this.proxyMode,(value,cx) => {
+          if (this.proxyMode === value) return;
           this.proxyMode = value;
+          this.proxyError = "";
           this.proxySaved = false;
           n.password.set_value("");
           cx.notify();
@@ -160,13 +182,15 @@ export const cnPage = {
           "A blank password keeps the saved credential for the same username and proxy.",
           authenticated ? this.button(t,"st-forget","Forget password",(_e,cx) => this.saveProxy(cx,"clear"),"danger") : null));
     }
-    fields.push(this.cnField(t,"ca","Trusted enterprise CA file (PEM, optional)",n.ca_file,true));
+    if (this.proxyMode === "system")
+      fields.push(div().px(14).py(10).text_size(12).line_height("17px").text_color(t.muted)
+        .child("Uses the Windows static proxy for HTTPS. Without one, connects directly. PAC and auto-detection are not used."));
     fields.push(this.row(t,"Update requests","Tests the saved release manifest and the redirected package download.",
       h_flex().gap(8).flex_wrap()
         .child(this.button(t,"st-proxy-save","Save",testing ? null : (_e,cx) => this.saveProxy(cx,"save")))
         .child(this.primaryButton(t,"st-proxy-test",testing ? "Testing…" : "Save and test",testing ? null : (_e,cx) => this.saveProxy(cx,"test")))));
     return v_flex().gap(6)
-      .child(this.group(t,"Update network",fields,"Only add a CA certificate supplied by a trusted administrator. TLS verification remains enabled."))
+      .child(this.group(t,"Update network",fields,"Only affects application updates. TLS certificate verification is always enabled."))
       .when(this.proxySaved, el => el.child(this.caption(t,"Settings saved.")))
       .when(!!test && !testing, el => el.child(test === "ok" ? this.caption(t,"Connection test passed.") : this.notice(t,String(test))))
       .when(!!this.proxyError, el => el.child(this.notice(t,this.proxyError)));

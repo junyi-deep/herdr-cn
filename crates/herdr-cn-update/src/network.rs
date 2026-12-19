@@ -10,6 +10,8 @@ use std::{
 };
 use url::Url;
 
+mod system;
+
 const KEYCHAIN: &str = "无法使用系统凭据库，请重新保存代理密码 / Cannot access system credential store; save the proxy password again";
 const INVALID: &str = "代理地址应为 http://主机:端口，认证信息请另填 / Enter an HTTP proxy host and port without credentials";
 
@@ -19,16 +21,16 @@ enum Mode {
     #[default]
     Direct,
     Http,
+    System,
 }
 
 #[derive(Deserialize, Serialize, Default)]
 pub struct Settings {
     mode: Mode,
+    #[serde(default)]
     address: String,
     #[serde(default)]
     username: String,
-    #[serde(default)]
-    ca_file: String,
     #[serde(default)]
     account: Option<String>,
 }
@@ -59,7 +61,7 @@ fn ensure_secret(s: &str) -> Result<(), String> {
 
 impl Settings {
     pub fn public(&self) -> Value {
-        serde_json::json!({"mode":self.mode,"address":self.address,"username":self.username,"ca_file":self.ca_file,"authenticated":self.account.is_some()})
+        serde_json::json!({"mode":self.mode,"address":self.address,"username":self.username,"authenticated":self.account.is_some(),"system_supported":cfg!(windows)})
     }
     fn validate(&self) -> Result<(), String> {
         if self.mode == Mode::Http || !self.address.is_empty() {
@@ -85,18 +87,6 @@ impl Settings {
             return Err("用户名不能包含冒号 / Invalid proxy username".into());
         }
         ensure_secret(&self.username)?;
-        if !self.ca_file.is_empty() {
-            let path = Path::new(&self.ca_file);
-            if !path.is_absolute()
-                || !path.is_file()
-                || path.metadata().map_err(io)?.len() > 16_777_216
-                || !fs::read_to_string(path)
-                    .map_err(io)?
-                    .contains("-----BEGIN CERTIFICATE-----")
-            {
-                return Err("请指定可信企业颁发的 PEM 根证书绝对路径 / Provide an absolute path to a trusted corporate PEM CA".into());
-            }
-        }
         Ok(())
     }
     fn key(&self, account: &str) -> String {
@@ -120,10 +110,18 @@ pub fn save(dir: &Path, mut request: Value) -> Result<Settings, String> {
     let password = request["password"].take();
     let mut next: Settings = serde_json::from_value(request).map_err(|_| INVALID)?;
     next.account = None; // never trust a credential id supplied by a mod
+    if next.mode != Mode::Http {
+        // Switching policy must not overwrite the last manual profile.
+        next.address.clone_from(&old.address);
+        next.username.clone_from(&old.username);
+    }
     next.validate()?;
     fs::create_dir_all(dir).map_err(io)?;
     let mut created = None;
-    if let Some(s) = password.as_str().filter(|s| !s.is_empty() && !clear) {
+    if let Some(s) = password
+        .as_str()
+        .filter(|s| next.mode == Mode::Http && !s.is_empty() && !clear)
+    {
         ensure_secret(s)?;
         if next.username.is_empty() {
             return Err("需要代理用户名 / Enter proxy username".into());
@@ -237,7 +235,23 @@ fn transfer(
     seconds: u32,
 ) -> Result<(), String> {
     s.validate()?;
-    let proxy = s.mode == Mode::Http;
+    let system = if s.mode == Mode::System {
+        system::current()?
+    } else {
+        None
+    };
+    transfer_with_policy(s, url, out, max_size, seconds, system)
+}
+
+fn transfer_with_policy(
+    s: &Settings,
+    url: &str,
+    out: &Path,
+    max_size: u64,
+    seconds: u32,
+    system: Option<system::Proxy>,
+) -> Result<(), String> {
+    let proxy = s.mode == Mode::Http || system.is_some();
     let mut c = curl();
     c.args([
         "-q",
@@ -276,7 +290,10 @@ fn transfer(
     ] {
         c.env_remove(key).env_remove(key.to_ascii_lowercase());
     }
-    let config = if proxy {
+    let config = if let Some(proxy) = system {
+        c.args(["--proxy", &proxy.address, "--noproxy", &proxy.bypass]);
+        String::new()
+    } else if s.mode == Mode::Http {
         c.args(["--proxy", &s.address, "--noproxy", ""]);
         if let Some(password) = s.password()? {
             auth(&s.username, &password)?
@@ -287,9 +304,6 @@ fn transfer(
         c.args(["--proxy", "", "--noproxy", "*"]);
         String::new()
     };
-    if !s.ca_file.is_empty() {
-        c.arg("--cacert").arg(&s.ca_file);
-    }
     let mut p = c
         .args(["--config", "-", "--url", url])
         .stdin(Stdio::piped())
@@ -450,6 +464,63 @@ mod tests {
         assert_eq!(config.public()["authenticated"], false);
         assert!(config.public().get("password").is_none());
     }
+    #[test]
+    fn system_manual_direct_and_legacy_tls_settings() {
+        let tmp = crate::scratch(&std::env::temp_dir()).unwrap();
+        let dir = &tmp.0;
+        let out = dir.join("out");
+        let old = json!({"mode":"http","address":"http://localhost:9999","username":"fixture",
+            "ca_file":"missing.pem","verify_ca":false,"verify_tls":false});
+        fs::write(settings_file(dir), old.to_string()).unwrap();
+        read(dir).unwrap().validate().unwrap();
+        let s = save(dir, json!({"mode":"system","address":"","username":""})).unwrap();
+        assert_eq!(s.address, "http://localhost:9999");
+        assert_eq!(s.username, "fixture");
+        for key in ["verify_ca", "ca_file", "verify_tls"] {
+            assert!(s.public().get(key).is_none());
+            assert!(
+                !fs::read_to_string(settings_file(dir))
+                    .unwrap()
+                    .contains(key)
+            );
+        }
+        assert!(system::parse("", "").unwrap().is_none());
+        assert!(
+            system::parse("http=example.invalid:80", "")
+                .unwrap()
+                .is_none()
+        );
+        assert!(system::parse("https=user:secret@host:80", "").is_err());
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (address, server) = serve(ok, 0);
+        let proxy = system::parse(
+            &format!("http=unused;https={address}"),
+            "*.internal.test;<local>;127.0.0.1",
+        )
+        .unwrap();
+        assert_eq!(proxy.as_ref().unwrap().bypass, "internal.test,127.0.0.1");
+        transfer_with_policy(&s, "http://example.invalid/probe", &out, 128, 3, proxy).unwrap();
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("GET http://example.invalid/probe ")
+        );
+        for policy in [None, system::parse("127.0.0.1:1", "127.0.0.1").unwrap()] {
+            let (url, server) = serve(ok, 0);
+            transfer_with_policy(&s, &url, &out, 128, 3, policy).unwrap();
+            assert!(server.join().unwrap().starts_with("GET / "));
+        }
+        save(dir, json!({"mode":"direct"})).unwrap();
+        assert_eq!(read(dir).unwrap().address, "http://localhost:9999");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_policy_can_be_read_without_modifying_it() {
+        assert!(system::current().is_ok());
+    }
+
     #[test]
     fn distinguishes_certificate_failures() {
         assert!(

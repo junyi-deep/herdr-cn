@@ -11,6 +11,7 @@ mod movable;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
+mod teams;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -515,6 +516,7 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
+    team_routes: HashMap<String, teams::TeamRoute>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -665,6 +667,7 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
+            team_routes: HashMap::new(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -977,7 +980,7 @@ impl AppWindow {
                 };
                 if this.update_in(cx, |this, window, cx| {
                     if let Some(id) = &notice { this.close_overlay(id, window, cx); }
-                    this.reconnected(fresh, cx);
+                    this.reconnected(fresh, window, cx);
                 }).is_err() {
                     break;
                 }
@@ -1061,7 +1064,7 @@ impl AppWindow {
         });
     }
 
-    fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
+    fn reconnected(&mut self, core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
         crate::cn::replace_core(core.clone());
         self.core_generation += 1;
@@ -1075,7 +1078,14 @@ impl AppWindow {
         }
         Self::note_core(&core);
         self.core = core.clone();
-        self.publish(cx);
+        // The previous Core's tN is not authority to attach on a new connection.
+        // Return to activity until both the new listing and runtime agree again.
+        self.live.retain(|_, record| !teams::role_terminal(record));
+        if self.team_routes.is_empty() {
+            self.publish(cx);
+        } else {
+            self.sync(window, cx);
+        }
         for t in self.terms.values() {
             t.view.update(cx, |v, cx| v.reattach(core.clone(), cx));
         }
@@ -1821,8 +1831,7 @@ impl AppWindow {
         }
         self.refresh_link_handlers();
         self.model.order_spaces();
-        let (model, live) = (&self.model, &self.live);
-        self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
+        self.retain_terminal_views();
         let (mut terms, mods_visible) = self.visible();
         let covered: HashSet<&str> = terms.iter().filter_map(|(slot, _)| slot.strip_suffix(SWAP)).collect();
         let mut displayed: HashSet<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(slot, _)| slot.clone()).collect();
@@ -1877,7 +1886,11 @@ impl AppWindow {
                     this.refresh_snapshot_mods(cx);
                 }
                 TerminalEvent::SelectionChanged => this.publish_selection(&addr, window, cx),
-                TerminalEvent::Ended => this.terminal_ended(&block, window, cx),
+                TerminalEvent::Ended => {
+                    if this.terms.get(&block).is_some_and(|t| t.address == addr) {
+                        this.terminal_ended(&block, window, cx);
+                    }
+                }
                 TerminalEvent::ContextMenu(at) => {
                     this.open_menu("pane", json!({ "pane": block.trim_end_matches(SWAP), "terminal": addr }), Some(*at), window, cx)
                 }
@@ -1885,6 +1898,9 @@ impl AppWindow {
             });
             let focus = view.read(cx).focus_handle().clone();
             if let Some(previous) = self.terms.insert(id, Term { view, address, focus, _sub: sub }) {
+                // Two role tabs share one slot. Release the old display channel
+                // just as we do when a slot leaves the screen entirely.
+                previous.view.read(cx).detach();
                 self.publish_selection(&previous.address, window, cx);
             }
         }
@@ -2293,6 +2309,7 @@ impl AppWindow {
         })).collect();
         let mut changed = mods::publish_machines(Value::Array(machines));
         changed |= mods::publish_spaces(Value::Array(spaces));
+        changed |= mods::publish_team_views(self.team_views());
         changed |= mods::publish_agents(Value::Array(agents));
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
@@ -2629,6 +2646,11 @@ impl AppWindow {
     /// finished agent you're looking at is no longer news), their folders, their
     /// streams. `listed`: the list itself changed.
     fn tend_terminals(&mut self, listed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Labels and availability can change without an agent status transition.
+        // Remove invalid views before reattach_if_needed can reuse a short address.
+        if listed && !self.swapped.is_empty() && self.retain_terminal_views() {
+            self.sync(window, cx);
+        }
         // Place newly labeled terminals first: one that is blocked on its first
         // listing is ours, and must ring.
         let mut changed = self.reconcile(window, cx);
@@ -2872,8 +2894,17 @@ impl AppWindow {
 
     fn terminal_ended(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane) = block.strip_suffix(SWAP) {
+            if self.team_routes.contains_key(pane)
+                && let Some(t) = self.terms.get(block)
+                && !matches!(t.view.read(cx).ended.as_deref(), Some("exited" | "killed" | "finished"))
+            {
+                // A broken stream alone does not prove the role exited.
+                return;
+            }
             self.swapped.remove(pane);
-            self.focused_pane = None;
+            if self.focused_pane.as_deref() == Some(pane) {
+                self.focused_pane = None;
+            }
             return self.sync(window, cx);
         }
         if let Some(address) = self.model.address_of(block) {
@@ -3183,6 +3214,9 @@ impl AppWindow {
         }
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
+        if m == "herdr-cn" && focus && let Some(result) = self.reuse_team_tab(&space, name, &props) {
+            return Ok(result);
+        }
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
         self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus);
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
@@ -3841,7 +3875,9 @@ impl AppWindow {
                 self.model.focus_pane(&p);
                 self.focused_pane = None;
                 self.agent = self.model.address_of(&p);
-                self.swapped.remove(&p);
+                if !self.team_routes.contains_key(&p) {
+                    self.swapped.remove(&p);
+                }
             }
             "pane.go" => {
                 let dir = Self::arg(a, "direction").unwrap_or_default();
@@ -3938,9 +3974,22 @@ impl AppWindow {
             }
             "terminal.show" => {
                 let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane());
-                let target = Self::arg(a, "terminal").filter(|t| self.live.contains_key(*t)).map(str::to_owned);
+                let target = Self::owned(a, "terminal");
                 if let Some(p) = pane {
                     match target {
+                        Some(t) if self.model.tab_of(&p).and_then(|tab| tab.root.find(&p))
+                            .is_some_and(|n| matches!(n.content(), Some(Content::Mod{name,..}) if name=="herdr-cn")) => {
+                            match self.team_terminal(&p,&t) {
+                                Ok(route) => { self.team_routes.insert(p.clone(),route); }
+                                Err(e) => return self.fail(e),
+                            }
+                            self.swapped.insert(p.clone(),t);
+                            self.model.focus_pane(&p);
+                        }
+                        Some(t) if !self.live.contains_key(&t) => return self.fail(format!("no running terminal {t:?}")),
+                        Some(t) if teams::role_terminal(&self.live[&t]) => {
+                            return self.fail("请在所属小队打开角色终端 / Open the role in its own team");
+                        }
                         // One with a pane of its own is shown there.
                         Some(t) if let Some(own) = self.model.pane_of(&t) => {
                             self.swapped.remove(&p);
@@ -4174,6 +4223,13 @@ impl AppWindow {
                 if !self.chrome_mut().select(s, ch) {
                     return self.fail(format!("no stack {s:?} with a child {ch:?}"));
                 }
+            }
+            "mod.open" if Self::arg(a, "name") == Some("herdr-cn") && self.model.active_space().is_some_and(|s| s.machine.is_none()) => {
+                let s = self.model.active_space().unwrap();
+                let props = json!({"page":"templates","space":s.id,"project":s.folder});
+                let name = if crate::cn::chinese() { "小队模板" } else { "Team templates" };
+                let result = self.new_mod_tab(None, name, "herdr-cn".into(), props, true);
+                self.answer(result);
             }
             "mod.open" => {
                 let name = Self::arg(a, "name").unwrap_or_default();
@@ -5337,6 +5393,8 @@ impl AppWindow {
             Kind::Block { content } => {
                 let inner = self.render_block(n, content, focused, scope, rendered_dividers, cx);
                 if n.is_pane() {
+                    // Team pages already own a tab strip and their own navigation.
+                    let frame = frame.filter(|_| !matches!(content, Content::Mod { name, .. } if name == "herdr-cn"));
                     match frame {
                         Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, scope, cx)),
                         None => el.child(match scope.pane_cover() {
@@ -5400,31 +5458,38 @@ impl AppWindow {
         }
     }
 
+    fn render_pane_terminal(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(t) = self.pane_term(id) else { return div().into_any_element() };
+        let id = id.to_owned();
+        div()
+            .size_full()
+            .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                // Overlay terminals keep their own focus; role terminals focus the owning pane.
+                if this.focused_pane.as_deref() != Some(id.as_str())
+                    && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
+                {
+                    this.model.focus_pane(&id);
+                    this.focused_pane = Some(id.clone());
+                    this.synced_model_pane = this.model.focused_pane();
+                    this.publish(cx);
+                    this.save();
+                    cx.notify();
+                }
+            }))
+            .child(shown_terminal(&t.view, cx))
+            .into_any_element()
+    }
+
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
-            Content::Terminal { .. } => match self.pane_term(&n.id) {
-                Some(t) => {
-                    let id = n.id.clone();
-                    div()
-                        .size_full()
-                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                            // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
-                            if this.focused_pane.as_deref() != Some(id.as_str())
-                                && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
-                            {
-                                this.model.focus_pane(&id);
-                                this.focused_pane = Some(id.clone());
-                                this.synced_model_pane = this.model.focused_pane();
-                                this.publish(cx);
-                                this.save();
-                                cx.notify();
-                            }
-                        }))
-                        .child(shown_terminal(&t.view, cx))
-                        .into_any_element()
-                }
-                None => div().into_any_element(),
-            },
+            Content::Terminal { .. } => self.render_pane_terminal(&n.id, cx),
+            Content::Mod { name, .. } if name == "herdr-cn" && self.team_routes.contains_key(&n.id) => {
+                let strip = self.render_slot(&n.id, cx);
+                div().size_full().flex().flex_col().overflow_hidden()
+                    .child(div().w_full().h(settings::z(44.)).flex_none().child(strip))
+                    .child(div().flex_1().min_h_0().child(self.render_pane_terminal(&n.id, cx)))
+                    .into_any_element()
+            }
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
@@ -6479,12 +6544,12 @@ impl Render for AppWindow {
             self.window_terminal = in_window;
             self.publish(cx);
         }
-        if let Some(id) = clicked
-            && self.focused_pane.as_deref() != Some(id.as_str())
-            && (self.model.tab_of(&id).is_some() || terminal_block(self.shown_chrome(), Some(&id)).is_some())
+        if let Some(id) = clicked.as_deref().map(|slot| slot.strip_suffix(SWAP).unwrap_or(slot))
+            && self.focused_pane.as_deref() != Some(id)
+            && (self.model.tab_of(id).is_some() || terminal_block(self.shown_chrome(), Some(id)).is_some())
         {
-            self.model.focus_pane(&id);
-            self.focused_pane = Some(id);
+            self.model.focus_pane(id);
+            self.focused_pane = Some(id.to_owned());
             self.synced_model_pane = self.model.focused_pane();
             self.publish(cx);
         }
@@ -8302,6 +8367,70 @@ export default class TestSettings extends Settings {
         assert!(fresh.upgrade().is_none(), "its own source edit allows another recovery: {state}");
         view.update(cx, |this, _| {
             assert_eq!(this.copies.values().filter(|c| c.error.is_some()).count(), 1);
+        });
+    }
+
+    #[test]
+    fn role_views_follow_their_pane_and_drop_on_route_loss() {
+        in_own_process("team_terminal_switch");
+    }
+
+    #[gpui::test]
+    fn team_terminal_switch(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Axis, Content, Node};
+        use crate::model::Tab;
+        use serde_json::json;
+        if !running_alone("team_terminal_switch") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id":"root", "type":"block", "content":{"tab":"active"}
+        }));
+        let mut core = crate::hc::offline();
+        std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({"core":{"id":"c"}});
+        let record = json!({"address":"t2","state":"live","labels":{
+            "herdr-cn.core":"c","herdr-cn.route":"r","herdr-cn.member":"dev",
+            "herdr-cn.agent":"codex","herdr-cn.mission":"team","herdr-cn.task":"@team"
+        }});
+        let snapshot = json!({"team":{"crew":{"members":[{"id":"dev","agent":"codex"}]}},
+            "conversations":[{"member":"dev","terminal":"t2","owner":"r"}]});
+        view.update_in(cx, |this, window, cx| {
+            this.core = core;
+            this.model.add_space("s", "one", "/one", Tab::new("a", "", "pa", "t1"));
+            let role = Node::block("pb", Content::Mod { name: "herdr-cn".into(), props:
+                json!({"page":"team","team":"team","space":"s","project":"/one"}) });
+            assert!(this.model.split_with("pa", Axis::Row, role));
+            this.live.insert("t1".into(), json!({"address":"t1","state":"live"}));
+            this.live.insert("t2".into(), record.clone());
+            this.swapped.insert("pb".into(), "t2".into());
+            this.team_routes.insert("pb".into(), super::teams::TeamRoute::from_snapshot(&snapshot, "t2").unwrap());
+            this.sync(window, cx);
+            assert!(this.pane_focus("pb", cx).unwrap().is_focused(window));
+            this.run("pane.focus", json!({"pane":"pa"}), window, cx);
+            assert!(this.pane_focus("pa", cx).unwrap().is_focused(window));
+            assert_eq!(this.team_views()[0]["active"], false);
+            this.run("pane.focus", json!({"pane":"pb"}), window, cx);
+            assert_eq!(this.team_views()[0]["terminal"], "t2");
+            let result = this.run_as("terminal.show", json!({"pane":"pb","terminal":"t9"}), false, window, cx);
+            assert!(result.get("error").is_some());
+            assert_eq!(this.team_views()[0]["terminal"], "t2", "a stale selection is not a request to hide");
+            this.model.add_space("s2", "two", "/two", Tab::new("b", "", "pc", "t3"));
+            this.sync(window, cx);
+            assert!(!this.terms.contains_key("pb#swap"));
+            assert_eq!(this.team_views()[0]["active"], false);
+            this.model.focus_pane("pb");
+            this.sync(window, cx);
+            assert!(this.pane_focus("pb", cx).unwrap().is_focused(window));
+            this.terms["pb#swap"].view.update(cx, |t, _| t.ended = Some("holder_lost".into()));
+            this.terminal_ended("pb#swap", window, cx);
+            assert_eq!(this.team_views()[0]["terminal"], "t2");
+            let mut changed = record;
+            changed["labels"]["herdr-cn.member"] = json!("other");
+            this.terminals_listed(json!({"terminals":[{"address":"t1","state":"live"},
+                {"address":"t3","state":"live"},changed]}), window, cx);
+            assert!(!this.terms.contains_key("pb#swap"));
+            assert!(this.team_views()[0]["terminal"].is_null());
+            assert!(this.team_routes.is_empty());
+            assert_eq!(this.model.focused_pane().as_deref(), Some("pb"));
+            assert!(this.terms.contains_key("pa"), "the ordinary terminal stays attached");
         });
     }
 

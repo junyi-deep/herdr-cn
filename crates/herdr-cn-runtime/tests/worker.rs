@@ -24,9 +24,29 @@ impl Mock {
             status: "working".into(),
         }
     }
+    fn role_receipt(target: &Target) -> Receipt {
+        Receipt {
+            terminal: format!("t{}", target.member.id),
+            status: "idle".into(),
+            session: String::new(),
+        }
+    }
 }
 impl Transport for Mock {
+    fn initialize(
+        &mut self,
+        target: &Target,
+        key: &str,
+        spool: &Path,
+    ) -> Result<Receipt, DeliveryError> {
+        assert!(spool.is_dir());
+        self.sent.send((target.clone(), key.to_owned())).unwrap();
+        Ok(Self::role_receipt(target))
+    }
     fn probe(&mut self, target: &Target) -> Result<Probe, String> {
+        if target.task == "@team" {
+            return Ok(Probe::Live(Self::role_receipt(target)));
+        }
         assert!(target.terminal.is_empty() || target.terminal == "t92");
         Ok(Probe::Live(Self::receipt()))
     }
@@ -38,8 +58,96 @@ impl Transport for Mock {
         let id = message.split_whitespace().next().unwrap();
         assert_eq!(id.len(), 32);
         self.sent.send((target.clone(), id.into())).unwrap();
+        if target.task == "@team" {
+            return Ok(Self::role_receipt(target));
+        }
         Ok(Self::receipt())
     }
+}
+
+#[test]
+fn standalone_role_can_ask_the_user_and_message_its_team_without_a_task() {
+    let home = TempDir::new().unwrap();
+    let (sent, rx) = mpsc::channel();
+    let rt = Runtime::start_teams(home.path().to_owned(), Mock { sent }).unwrap();
+    rt.request(
+        json!({"op":"save_crew","crew":{"id":"duo","name":"Pair","members":[
+            {"id":"1","agent":"codex","role":"开发"},
+            {"id":"2","agent":"claude","role":"设计"}
+        ]}}),
+    )
+    .unwrap();
+    let templates = rt.request(json!({"op":"templates"})).unwrap();
+    let created = rt
+        .request(json!({"op":"team_create","name":"Demo","space":"s",
+        "project":home.path(),"template":templates["crews"][0]}))
+        .unwrap();
+    let mut roles = [
+        rx.recv_timeout(LIMIT).unwrap(),
+        rx.recv_timeout(LIMIT).unwrap(),
+    ];
+    roles.sort_by(|a, b| a.0.member.id.cmp(&b.0.member.id));
+    let [(first, key), (second, _)] = roles;
+    let emit = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr-cn-report"))
+            .env("HERDR_CN_SPOOL", home.path().join("mission/spool"))
+            .env("HERDR_CN_MESSAGE", &key)
+            .env("HERDR_CN_MEMBER", &first.member.id)
+            .env("HERDR_CN_ROUTE", &first.ownership)
+            .env("CODEX_THREAD_ID", SESSION)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    emit(&[
+        "--route",
+        &second.ownership,
+        "message",
+        "wrong route",
+        "--to",
+        "2",
+    ]);
+    emit(&["--member", "2", "message", "wrong member", "--to", "*"]);
+    emit(&["question", "如何继续？"]);
+    emit(&["message", "正在讨论", "--to", "user"]);
+    for _ in 0..2 {
+        emit(&["--id", "stable-note", "message", "定向消息", "--to", "@2"]);
+    }
+    emit(&["message", "全员消息", "--to", "*"]);
+    for _ in 0..2 {
+        let (recipient, _) = rx.recv_timeout(LIMIT).unwrap();
+        assert_eq!(recipient.ownership, second.ownership);
+        assert_eq!(recipient.terminal, "t2");
+    }
+    let snap = rt
+        .request(json!({"op":"team_snapshot","project":home.path(),"space":"s","id":created["id"]}))
+        .unwrap();
+    let feed = snap["feed"].as_array().unwrap();
+    for (body, to) in [
+        ("如何继续？", "user"),
+        ("正在讨论", "user"),
+        ("定向消息", "2"),
+        ("全员消息", "2"),
+    ] {
+        assert_eq!(
+            feed.iter()
+                .filter(|m| m["body"] == body && m["sender"] == "1" && m["recipient"] == to)
+                .count(),
+            1
+        );
+    }
+    assert!(
+        !feed
+            .iter()
+            .any(|m| m["body"] == "wrong route" || m["body"] == "wrong member")
+    );
+    rt.shutdown();
+    assert!(rx.try_recv().is_err());
 }
 fn launch(home: &Path) -> (Runtime, Receiver<(Target, String)>) {
     let (sent, rx) = mpsc::channel();

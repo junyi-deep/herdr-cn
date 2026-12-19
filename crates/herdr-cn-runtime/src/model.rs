@@ -180,6 +180,9 @@ impl Task {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Mission {
     pub id: String,
+    /// Non-empty only for workspace teams. Older records remain separate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub space: String,
     pub goal: String,
     pub context: String,
     pub criteria: String,
@@ -194,6 +197,30 @@ pub struct Mission {
 }
 
 impl Mission {
+    /// Persist zero-task sessions as paused for compatibility with schema v1.
+    pub fn draft(v: &Value, crew: Crew) -> Result<Self> {
+        let project = field(v, "project");
+        ensure!(
+            project.is_empty() || Path::new(project).is_absolute(),
+            "请选择绝对路径 / Choose an absolute project path"
+        );
+        Ok(Self {
+            id: id(),
+            space: String::new(),
+            goal: required(v, "goal")?.into(),
+            project: project.into(),
+            context: String::new(),
+            criteria: String::new(),
+            layout: field(v, "layout").into(),
+            limit: 2,
+            created: now(),
+            crew,
+            paused: Some(now()),
+            cancelled: false,
+            tasks: Vec::new(),
+        })
+    }
+
     pub fn new(v: &Value, mut crew: Crew) -> Result<Self> {
         let project = field(v, "project");
         for m in &mut crew.members {
@@ -277,6 +304,7 @@ impl Mission {
         }
         Ok(Self {
             id: id(),
+            space: String::new(),
             goal: required(v, "goal")?.into(),
             context: field(v, "context").into(),
             criteria: required(v, "criteria")?.into(),
@@ -300,6 +328,9 @@ impl Mission {
         use State::*;
         if self.cancelled {
             return "cancelled";
+        }
+        if self.tasks.is_empty() {
+            return "paused";
         }
         if self.tasks.iter().all(|t| t.state.is_done()) {
             return "completed";

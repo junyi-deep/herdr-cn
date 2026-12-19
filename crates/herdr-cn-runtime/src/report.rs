@@ -10,10 +10,11 @@ use std::{
 };
 use uuid::Uuid;
 
-const HELP:&str="herdr-cn-report --spool DIR --message ID [--id STABLE_ID] KIND [BODY] [--to MEMBER|*] [--artifacts REFS] [--verification EVIDENCE] [--session UUID]
+const HELP:&str="herdr-cn-report [--spool DIR --message ID] [--route OWNER --member ID] [--id STABLE_ID] KIND [BODY] [--to MEMBER|*|user] [--artifacts REFS] [--verification EVIDENCE] [--session UUID]
+  Role terminals inherit HERDR_CN_SPOOL, HERDR_CN_MESSAGE, HERDR_CN_ROUTE and HERDR_CN_MEMBER.
   received | processed                    Confirm receipt / processing of a message
   progress | question | error BODY         Progress, request input, or report failure
-  message BODY --to MEMBER                 Send a note to another member or '*' for team
+  message BODY --to MEMBER                 Address @member, '*' for the team, or user
   result BODY --artifacts REFS --verification EVIDENCE
   approve BODY --verification EVIDENCE | changes BODY
 Use one stable --id per distinct event and reuse it on retries. A queued report is not yet imported.";
@@ -21,7 +22,18 @@ Use one stable --id per distinct event and reuse it on retries. A queued report 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut doc = json!({"id":Uuid::new_v4().simple().to_string()});
-    let mut spool = PathBuf::new();
+    let mut spool = env::var_os("HERDR_CN_SPOOL")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    for (field, key) in [
+        ("message", "HERDR_CN_MESSAGE"),
+        ("route", "HERDR_CN_ROUTE"),
+        ("member", "HERDR_CN_MEMBER"),
+    ] {
+        if let Ok(value) = env::var(key) {
+            doc[field] = json!(value);
+        }
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -29,7 +41,8 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             "--spool" => spool = PathBuf::from(args.next().context(HELP)?),
-            "--message" | "--id" | "--to" | "--artifacts" | "--verification" | "--session" => {
+            "--message" | "--route" | "--member" | "--id" | "--to" | "--artifacts"
+            | "--verification" | "--session" => {
                 doc[&arg[2..]] = json!(args.next().context(HELP)?);
             }
             kind if doc["kind"].is_null() => {

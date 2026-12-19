@@ -35,10 +35,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 zhcn.HcPath=将 hc 命令添加到当前用户的 PATH（新终端生效）
 english.HcPath=Add hc to the current user's PATH (new terminals)
 
+zhcn.Busy=此安装目录中的 Herdr CN 或 Core 正在运行。退出应用并停止 Core 会中断正在运行的终端和角色会话，未保存的内容可能丢失。请先保存工作。%n%n是否退出并继续安装？
+english.Busy=Herdr CN or Core is running from this installation. Closing the app and stopping Core interrupts terminals and role sessions. Unsaved work may be lost. Save your work first.%n%nExit and continue installation?
+zhcn.WaitExit=尚未确认程序已退出。请手动关闭此安装的应用和 Core，再重试。取消将停止安装。
+english.WaitExit=Setup could not confirm shutdown. Close this installation's app and Core manually and retry, or cancel setup.
+zhcn.StopSetup=已停止安装，没有替换程序文件。
+english.StopSetup=Setup stopped without replacing application files.
+
 [Tasks]
 Name: "hcpath"; Description: "{cm:HcPath}"
 
 [Files]
+Source: "..\target\cn-package\herdr-cn-setup.exe"; Flags: dontcopy
 Source: "..\target\cn-package\herdr-cn\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
@@ -50,6 +58,46 @@ Filename: "{app}\herdr-app.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Her
 [Code]
 const
   OwnerKey = 'Software\herdr-cn';
+
+function SetupCheck(Confirmed: Boolean): Integer;
+var
+  Args: String;
+  Code: Integer;
+begin
+  Args := '"' + ExpandConstant('{app}') + '"';
+  if Confirmed then Args := Args + ' --close-confirmed';
+  Result := 11;
+  if Exec(ExpandConstant('{tmp}\herdr-cn-setup.exe'), Args, '', SW_HIDE,
+      ewWaitUntilTerminated, Code) then Result := Code;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+  Confirmed: Boolean;
+begin
+  Result := '';
+  ExtractTemporaryFile('herdr-cn-setup.exe');
+  Confirmed := False;
+  repeat
+    Code := SetupCheck(Confirmed);
+    if Code = 0 then exit;
+    if WizardSilent then begin
+      Result := CustomMessage('WaitExit');
+      exit;
+    end;
+    if (Code = 10) and not Confirmed then begin
+      if MsgBox(CustomMessage('Busy'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then begin
+        Result := CustomMessage('StopSetup');
+        exit;
+      end;
+      Confirmed := True;
+    end else if MsgBox(CustomMessage('WaitExit'), mbError, MB_RETRYCANCEL or MB_DEFBUTTON2) <> IDRETRY then begin
+      Result := CustomMessage('StopSetup');
+      exit;
+    end;
+  until False;
+end;
 
 procedure SetHcPath(Install: Boolean);
 var

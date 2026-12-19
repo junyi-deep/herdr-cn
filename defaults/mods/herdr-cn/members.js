@@ -1,0 +1,234 @@
+import { div } from "gpui-kit";
+import { h_flex, Input, Popup } from "gpui-base";
+import { exec, spaces, panes } from "herdr";
+import { column, text, label, button, fields, field, pathField } from "./controls.js";
+
+const presets = ["Coordinator","Developer","Reviewer"];
+const roleColor = (t,name) => {
+  const index = presets.findIndex(key => name === t.l(key) || name === key);
+  return [t.working,t.done,t.blocked][index] ?? t.accent;
+};
+export const roleLabel = (t,name) => {
+  const color = roleColor(t,name);
+  return text(name,color,11.5).font_medium().px(6).py(2).rounded(5).bg(color.slice(0,7)+"19").truncate().tooltip(name);
+};
+
+const defaults = (agent,prefs) => ({cli:prefs[agent] || "",args:agent === "codex" ? "--no-daemon" : ""});
+const identity = (t,id) => ({duty:id,prompt:id ? t.l("You are ")+id : ""});
+
+// An inherited path is a live preference, never copy it into the stored override.
+// Keep unsaved edits per agent when switching between Claude and Codex.
+export function overrides(m) {
+  const out = {};
+  for (const key of ["cli","args"]) {
+    const value = m.input[key].ref.value();
+    out[key] = value === m.inherited[key] && !m.explicit[key] ? "" : value;
+  }
+  return out;
+}
+
+export function switchAgent(m,agent,prefs) {
+  if (agent === m.agent) return;
+  // An empty draft and a field that still follows preferences are distinct.
+  const draft = m.edits[m.agent] = {explicit:m.explicit};
+  for (const key of ["cli","args"]) {
+    const value = m.input[key].ref.value();
+    if (m.explicit[key] || value !== m.inherited[key]) draft[key] = value;
+  }
+  m.agent = agent;
+  m.inherited = defaults(agent,prefs);
+  const saved = m.edits[agent];
+  m.explicit = saved?.explicit ?? {cli:false,args:false};
+  for (const key of ["cli","args"]) {
+    m.input[key].ref.set_value(saved?.[key] ?? m.inherited[key]);
+  }
+}
+
+export function member(view,key,seed) {
+  const t = view.t, id = seed?.id ?? (key === 1 ? "dev" : key === 2 ? "review" : "agent"+key);
+  const agent = seed?.agent ?? (key === 2 ? "claude" : "codex");
+  const inherited = defaults(agent,view.preferences);
+  const input = fields({
+    id,role:seed?.role ?? t.l(key === 2 ? "Reviewer" : "Developer"),
+    ...(seed ? {duty:seed.duty,prompt:seed.prompt} : identity(t,id)),
+    cwd:seed?.cwd,worktree:seed?.worktree,cli:seed?.cli || inherited.cli,
+    args:seed?.args?.length ? seed.args.join("\n") : inherited.args,
+  },["prompt","args"],{cwd:t.l("Use the project folder"),args:t.l("No extra arguments")});
+  const m = {key,agent,input,advanced:false,inherited,edits:{},
+    explicit:{cli:!!seed?.cli,args:!!seed?.args?.length},lastId:id};
+  const auto = new Set(["duty","prompt"]);
+  input.id.ref.on("change",(_e,cx) => {
+    const next = input.id.ref.value().trim();
+    const before = identity(t,m.lastId), after = identity(t,next);
+    for (const key of auto) {
+      if (input[key].ref.value() === before[key]) input[key].ref.set_value(after[key]);
+      else auto.delete(key);
+    }
+    m.lastId = next;
+    cx.notify();
+  });
+  input.cwd.ref.on("change",(_e,cx) => {
+    if (view.form?.menu === "member-"+key+"-worktree") view.form.menu = null;
+    cx.notify();
+  });
+  input.role.ref.on("change",(_e,cx) => {
+    if (input.role.active && view.form) view.form.menu = "member-"+key+"-roles";
+    cx.notify();
+  });
+  input.role.ref.on("submit",(_e,cx) => {
+    if (view.form?.menu === "member-"+key+"-roles") view.form.menu = null;
+    cx.notify();
+  });
+  for (const key of ["worktree","cli","args"])
+    input[key].ref.on("change",(_e,cx) => cx.notify());
+  return m;
+}
+
+function roles(view,t) {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem("crew-roles") || "[]"); } catch {}
+  return [...new Set([...presets.map(t.l),...view.data.crews.flatMap(c => c.members.map(m => m.role)),
+    ...(view.form.target?.crew.members.map(m => m.role) ?? []),
+    ...(Array.isArray(saved) ? saved : [])].filter(name => typeof name === "string" && name.trim()))];
+}
+
+// Keep option lists outside the measured disclosure and the two-column row.
+// Re-measure the trigger when the sidebar or window changes size.
+function picker(form,t,id,trigger,options) {
+  const key = id+"-width";
+  // Both regions receive outside presses during capture. Only dismiss a press
+  // outside both, so pressing the arrow again reaches its own toggle handler.
+  let outside = 0;
+  const dismiss = (event,cx) => {
+    if (event.button === "left" && ++outside === 2 && form.menu === id) { form.menu = null; cx.notify(); }
+  };
+  trigger.when(form.menu === id, el => el.on_mouse_down_out(dismiss)
+    .on_window_mouse_up("left",() => outside = 0))
+    .id("cn-trigger-"+id).on_size_change(({width},cx) => {
+    if (width > 0 && form[key] !== width) {
+      form[key] = width;
+      if (form.menu === id) cx.notify();
+    }
+  });
+  return Popup.new("cn-popup-"+id,trigger).w_full().anchor("top_left")
+    .when(form.menu === id, el => el.content(column().id("cn-options-"+id)
+      .w(form[key] ? form[key] / (t.zoom || 1) : 220).mt(4).gap(2).p(4).rounded(10).border_1().border_color(t.border)
+      .bg(t.surface).shadow_md().on_scroll_wheel((_e,cx) => cx.stop_propagation())
+      .on_mouse_down_out(dismiss)
+      .child(options())));
+}
+
+const optionList = (id,count) => column().id("cn-list-"+id).gap(2)
+  .h(Math.min(194, count * 32 - 2)).overflow_y_scrollbar();
+
+export function rolePicker(view,t,m,k) {
+  const {l} = t, f = view.form, id = k+"-roles", open = f.menu === id;
+  const {ref,active} = m.input.role, current = ref.value();
+  const choose = value => { ref.set_value(value); f.menu = null; };
+  const add = () => {
+    const name = ref.value().trim();
+    if (!name) { ref.focus(); return; }
+    const custom = [name,...roles(view,t)].filter(r => !presets.map(l).includes(r));
+    localStorage.setItem("crew-roles",JSON.stringify([...new Set(custom)].slice(0,64)));
+    choose(name);
+  };
+  const items = open ? roles(view,t) : [];
+  const trigger = h_flex().items_center().gap(1).h(34).w_full().rounded(10).px(2).border_1()
+      .border_color(active || open ? t.accent : t.input)
+      .child(Input.new(ref).flex_1().min_w(0).h(30).px(8).text_size(13)
+        .text_color(roleColor(t,current)).accessibility_label(l("Role")))
+      .child(button(t,id,l("Choose role"),() => f.menu = open ? null : id,"icon","chevron-down"))
+      .child(button(t,k+"-add-role",l("Add role"),add,"icon","plus",l("Add role")+" · "+current));
+  return column().gap(4).child(label(t,l("Role")))
+    .child(picker(f,t,id,trigger,() => optionList(id,items.length)
+      .children(items.map((name,i) =>
+        button(t,k+"-role-"+i,name,() => choose(name),current === name ? "on" : "plain",current === name ? "check" : null)
+          .w_full().flex_none().justify_start().text_color(roleColor(t,name))
+          .when(current === name,b => b.bg(roleColor(t,name).slice(0,7)+"16"))))));
+}
+
+export function workspaceFolders() {
+  const local = spaces().filter(s => !s.machine);
+  const tabs = new Set(local.flatMap(s => (s.tabs ?? []).map(tab => tab.id)));
+  return [...new Set([...local.map(s => s.folder),...panes().filter(p => tabs.has(p.tab)).map(p => p.cwd)].filter(Boolean))];
+}
+
+export function linkedTrees(output,root) {
+  const normalize = s => {
+    const path = s.replaceAll("\\","/").replace(/\/$/,"");
+    return /^(?:[a-z]:\/|\/\/)/i.test(path) ? path.toLowerCase() : path;
+  };
+  const current = normalize(root);
+  return output.split("\0\0").slice(1).flatMap(record => {
+    const first = record.split("\0")[0];
+    if (!first.startsWith("worktree ") || record.includes("\0prunable ")) return [];
+    const path = first.slice(9);
+    return normalize(path) === current ? [] : [path];
+  });
+}
+
+// Long Windows paths frequently share a prefix. Keep the folder name visible
+// in narrow menus and expose the entire path in the tooltip and accessible name.
+function directoryLabel(path) {
+  const leaf = path.replace(/[\\/]+$/,"").split(/[\\/]/).pop();
+  return leaf && path.length > 36 ? leaf+"  ·  "+path : path;
+}
+
+function filteredFolders(f) {
+  const normalize = path => path.toLowerCase().replaceAll("\\","/");
+  const query = normalize(f.aux.query.ref.value().trim());
+  return f.paths.filter(path => normalize(path).includes(query));
+}
+
+export function submitFolder(f) {
+  const row = f.rows.find(m => m.key === f.open);
+  if (!row) return;
+  const key = ["cwd","worktree"].find(name => f.menu === "member-"+row.key+"-"+name);
+  if (!key) return;
+  const paths = filteredFolders(f);
+  if (paths.length !== 1) return;
+  const ref = row.input[key].ref;
+  f.menu = null;
+  ref.set_value(paths[0]);
+  ref.focus();
+}
+
+export function directoryPicker(view,t,m,k,tree) {
+  const f = view.form, {l} = t, key = tree ? "worktree" : "cwd", id = k+"-"+key;
+  const ref = m.input[key].ref, open = f.menu === id;
+  const name = l(tree ? "Git worktree (optional)" : "Working directory");
+  const root = m.input.cwd.ref.value().trim() || f.target?.project || view.scope?.project;
+  const toggle = cx => {
+    f.menu = open ? null : id;
+    f.request = null;
+    if (open) return;
+    f.aux.query.ref.set_value("");
+    f.aux.query.ref.focus();
+    if (!tree) { f.paths = workspaceFolders(); return; }
+    f.paths = [];
+    if (!root || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(root)) { f.treeStatus = l("Choose a working directory first."); return; }
+    f.treeStatus = l("Loading…");
+    const request = f.request = {};
+    cx.spawn(async cx => {
+      try {
+        const result = await exec("git",["worktree","list","--porcelain","-z"],{cwd:root,timeout:5000});
+        if (view.form !== f || f.menu !== id || f.request !== request) return;
+        f.paths = result.code === 0 ? linkedTrees(result.stdout,root) : [];
+        f.treeStatus = result.code === 0 ? "" : l("Cannot list worktrees.");
+      } catch {
+        if (view.form !== f || f.menu !== id || f.request !== request) return;
+        f.treeStatus = l("Cannot list worktrees.");
+      }
+      cx.notify();
+    });
+  };
+  const paths = open ? filteredFolders(f) : [];
+  const trigger = h_flex().w_full().gap(4).items_start()
+      .child(div().flex_1().min_w(0).child(tree ? field(t,m.input,key,name) : pathField(view,t,id,m.input,key,name)))
+      .child(button(t,id+"-list",l(tree ? "Choose worktree" : "Search workspaces"),toggle,"icon",open ? "chevron-down" : "search").mt(24));
+  return picker(f,t,id,trigger,() => column().gap(4).p(3)
+      .child(field(t,f.aux,"query",l("Filter folders")))
+      .child(paths.length ? optionList(id,paths.length).children(paths.map((p,i) =>
+        button(t,id+"-"+i,directoryLabel(p),() => { ref.set_value(p); f.menu = null; },"plain",tree ? "branch" : "folder",p)
+          .flex_none().justify_start())) : label(t,(tree && f.treeStatus) || l("No matching folders"))));
+}

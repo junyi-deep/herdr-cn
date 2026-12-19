@@ -68,6 +68,79 @@ fn open(home: &Path) -> Store {
     recover(&mut s).unwrap();
     s
 }
+#[test]
+fn empty_session_survives_restart_and_dispatches_once_with_its_own_snapshot() {
+    let home = TempDir::new().unwrap();
+    let mut s = open(home.path());
+    let req = json!({"op":"new_session","operation_id":"draft","goal":"空会话"});
+    let id = s.request(&req).unwrap()["id"].clone();
+    assert_eq!(s.request(&req).unwrap()["id"], id);
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    drop(s);
+    let mut s = open(home.path());
+    let data = snap(&mut s);
+    assert_eq!(data["missions"][0]["state"], "draft");
+    assert_eq!(data["mission"]["state"], "draft");
+    assert_eq!(data["mission"]["crew"]["members"], json!([]));
+    assert!(s.request(&json!({"op":"resume","mission":id})).is_err());
+    s.request(&json!({"op":"save_crew","crew":{"id":"pair","name":"Pair",
+        "members":[{"id":"dev","agent":"codex","args":["--test"]}]}}))
+        .unwrap();
+    let attach = json!({"op":"attach_crew","mission":id,"crew":"pair","expected_crew":data["mission"]["crew"]});
+    s.request(&attach).unwrap();
+    assert!(s.request(&attach).is_err());
+    s.request(&json!({"op":"delete_crew","crew":"pair"}))
+        .unwrap();
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    let crew = snap(&mut s)["mission"]["crew"].clone();
+    assert_eq!(crew["members"][0]["args"][0], "--test");
+    let mut dispatch = json!({"op":"dispatch","operation_id":"run","mission":id,"expected_crew":crew,
+        "goal":"Fix","criteria":"Tests","project":s.root,"tasks":[{"id":"T1","member":"nobody","title":"Fix"}]});
+    assert!(s.request(&dispatch).is_err());
+    assert_eq!(snap(&mut s)["mission"]["state"], "draft");
+    dispatch["tasks"][0]["member"] = json!("dev");
+    assert_eq!(s.request(&dispatch).unwrap()["id"], id);
+    assert_eq!(s.request(&dispatch).unwrap()["id"], id);
+    dispatch["operation_id"] = json!("other");
+    assert!(s.request(&dispatch).is_err());
+    assert!(s.request(&attach).is_err());
+    let mut f = Fake::new();
+    send(&mut s, &mut f);
+    assert_eq!(f.prompts.len(), 1);
+    assert_eq!(snap(&mut s)["missions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn direct_agent_does_not_require_or_create_a_template() {
+    let home = TempDir::new().unwrap();
+    let mut s = open(home.path());
+    let id = s
+        .request(&json!({"op":"new_session","goal":"draft"}))
+        .unwrap()["id"]
+        .clone();
+    let empty = snap(&mut s)["mission"]["crew"].clone();
+    let mut v = json!({"op":"dispatch","mission":id,"agent":"claude","expected_crew":empty,
+        "goal":"Fix","criteria":"Tests","project":s.root,"tasks":[{"id":"T1","member":"claude","title":"Fix"}]});
+    s.request(&v).unwrap();
+    assert_eq!(
+        snap(&mut s)["mission"]["crew"]["members"][0]["agent"],
+        "claude"
+    );
+    v["op"] = json!("create");
+    assert_ne!(s.request(&v).unwrap()["id"], id);
+    assert_eq!(snap(&mut s)["crews"], json!([]));
+    let new = s
+        .request(&json!({"op":"new_session","goal":"solo","agent":"codex"}))
+        .unwrap()["id"]
+        .clone();
+    s.request(&json!({"op":"cancel","mission":new})).unwrap();
+    assert_eq!(snap(&mut s)["mission"]["state"], "cancelled");
+    assert!(
+        s.request(&json!({"op":"new_session","goal":"bad","agent":"unknown"}))
+            .is_err()
+    );
+}
+
 fn examples() -> Value {
     json!([{"id":"build","member":"alice","title":"Implement","reviewer":"ben"},
            {"id":"docs","member":"docs","title":"Write manual"},
@@ -503,4 +576,101 @@ fn no_trusted_session_prevents_resume_even_if_transport_offers_one() {
     assert_eq!(f.reconnects, 0);
     assert_eq!(snap(&mut s)["tasks"][0]["state"], "interrupted");
     assert_eq!(f.prompts.len(), 1);
+}
+
+#[test]
+fn chat_without_tasks_has_stable_routes_and_never_completes_a_task() {
+    let home = TempDir::new().unwrap();
+    let mut s = open(home.path());
+    let m = s
+        .request(&json!({"op":"new_session","goal":"chat"}))
+        .unwrap()["id"]
+        .clone();
+    for id in ["前端", "qa"] {
+        let prior = snap(&mut s)["mission"]["crew"].clone();
+        s.request(&json!({"op":"add_member","mission":m,"expected_crew":prior,
+            "member":{"id":id,"role":"Developer","agent":"codex"}}))
+            .unwrap();
+    }
+    let c = snap(&mut s)["mission"]["crew"].clone();
+    let mut req = json!({"op":"team_send","mission":m,"expected_crew":c,"project":s.root,
+        "recipients":["qa","missing"],"body":"Discuss"});
+    assert!(s.request(&req).is_err());
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    req["recipients"] = json!(["*"]);
+    req["operation_id"] = json!("all");
+    s.request(&req).unwrap();
+    s.request(&req).unwrap();
+    let mut f = Fake::new();
+    let k = send(&mut s, &mut f);
+    let k2 = send(&mut s, &mut f);
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    assert_eq!(f.prompts.len(), 2);
+    ingest(&mut s, &k, "result", "invalid");
+    assert_eq!(
+        crate::store::message(&s.db, &k).unwrap()["state"],
+        "written"
+    );
+    ingest(&mut s, &k, "processed", "ok");
+    ingest(&mut s, &k2, "processed", "ok");
+    assert_eq!(snap(&mut s)["mission"]["state"], "draft");
+    assert!(
+        s.request(&json!({"op":"attach_crew","mission":m,"expected_crew":c,"agent":"claude"}))
+            .is_err()
+    );
+    req["operation_id"] = json!("one");
+    req["recipients"] = json!(["qa"]);
+    s.request(&req).unwrap();
+    let k3 = send(&mut s, &mut f);
+    assert_eq!(
+        crate::store::message(&s.db, &k2).unwrap()["owner"],
+        crate::store::message(&s.db, &k3).unwrap()["owner"]
+    );
+    let data = s.request(&json!({"op":"snapshot","member":"qa"})).unwrap();
+    assert_eq!(data["conversations"].as_array().unwrap().len(), 2);
+    assert!(
+        data["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["sender"] == "qa" || item["recipient"] == "qa")
+    );
+    s.db.execute("UPDATE messages SET due=0 WHERE id=?", [&k3])
+        .unwrap();
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    assert_eq!(
+        crate::store::message(&s.db, &k3).unwrap()["state"],
+        "uncertain"
+    );
+    req["operation_id"] = json!("again");
+    assert!(s.request(&req).is_err());
+    s.request(&json!({"op":"dismiss_message","message":k3}))
+        .unwrap();
+    assert!(prepare(&mut s, true).unwrap().is_none());
+}
+
+#[test]
+fn adding_a_member_preserves_a_live_assignment_and_template() {
+    let home = TempDir::new().unwrap();
+    let mut s = open(home.path());
+    let id = create(&mut s, examples(), 1);
+    let mut f = Fake::new();
+    let k = send(&mut s, &mut f);
+    let before = snap(&mut s);
+    let add = json!({"op":"add_member","mission":id,"expected_crew":before["mission"]["crew"],
+        "member":{"id":"extra","role":"Designer","agent":"claude"}});
+    s.request(&add).unwrap();
+    assert!(s.request(&add).is_err());
+    let after = snap(&mut s);
+    assert_eq!(before["tasks"], after["tasks"]);
+    assert_eq!(before["crews"], after["crews"]);
+    assert_eq!(
+        after["mission"]["crew"]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    ingest(&mut s, &k, "progress", "ok");
+    assert_eq!(snap(&mut s)["tasks"][0]["state"], "running");
 }

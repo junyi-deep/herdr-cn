@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { cn, spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -34,6 +34,25 @@ const RAIL_CELL = 32;
 // A space's name and its git tail never shrink below this, so a short one ("api")
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
+
+function spaceButton(t, id, label, glyph, action) {
+  return h_flex().id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
+    .size(24).flex_none().rounded(6).items_center().justify_center().cursor_pointer().text_color(t.muted)
+    .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected).text_color(t.accent))
+    .on_mouse_down("left", (_e,cx) => cx.stop_propagation())
+    .on_click((_e,cx) => { cx.stop_propagation(); action(cx); })
+    .child(svg("mods/workspace-chrome/"+glyph+".svg").size(15));
+}
+
+// Always bind the team to the space's folder. A terminal changing directories
+// only affects Git labels, never which teams are available in this space.
+function openTeam(w, team) {
+  const page = team ? "team" : "create";
+  const name = team ? team.name : cn({op:"translate",text:"New team"});
+  const props = {page, space:w.id, project:team?.project ?? w.folder ?? ""};
+  if (team) props.team = team.id;
+  run("tab.new",{space:w.id, mod:"herdr-cn", name, props});
+}
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
@@ -129,6 +148,8 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
+    this.teams = new Map();
+    try { this.foldedTeams = new Set(JSON.parse(localStorage.getItem("teams.folded") ?? "[]")); } catch { this.foldedTeams = new Set(); }
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -407,13 +428,59 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  readTeams(sp) {
+    if (checking() || typeof cn !== "function") return;
+    const revision = cn({op:"revision"});
+    const visible = new Set();
+    for (const w of sp) {
+      if (w.machine) continue;
+      visible.add(w.id);
+      const project = w.folder || "";
+      const prior = this.teams.get(w.id);
+      if (prior?.revision === revision && prior?.project === project) continue;
+      let items = [];
+      try { items = cn({op:"teams",space:w.id,project}).teams ?? []; }
+      catch { /* Keep the space usable if the local database is unavailable. */ }
+      this.teams.set(w.id,{revision,project,items});
+    }
+    for (const id of this.teams.keys()) if (!visible.has(id)) this.teams.delete(id);
+    return cn({op:"team_views"})?.find(view => view.active && view.page === "team");
+  }
+
+  teamRow(t, w, tree, team, selected) {
+    return h_flex().id("space-team-"+w.id+"-"+team.id).role("button").tab_index(0)
+      .accessibility_label(team.name).tooltip(team.name).h(27).pl(tree ? 54 : 32).pr(8).gap(7)
+      .items_center().flex_none().min_w(0).rounded(7).cursor_pointer().text_size(12.5)
+      .text_color(selected ? t.foreground : t.muted)
+      .when(selected, el => el.bg(t.selected)).when(!selected, el => el.hover(s => s.bg(t.hover)))
+      .focus(s => s.bg(t.selected).text_color(t.accent))
+      .on_click((_e,cx) => { cx.stop_propagation(); openTeam(w,team); })
+      .child(svg("mods/workspace-chrome/team.svg").size(14).flex_none().text_color(selected ? t.accent : t.dim))
+      .child(div().flex_1().min_w(0).truncate().child(team.name));
+  }
+
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors) {
+  grouped(t, collapsed, sp, ms, colors, width) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const draw = r => {
-      const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+    const activeTeam = !collapsed && this.readTeams(sp);
+    const draw = (list,offset) => {
+      const items = [];
+      for (const r of list) {
+        const {w,tree} = r;
+        const fill = markFill(t, colors[w.id]);
+        if (w.active) this.activeAt = offset + items.length;
+        if (collapsed) { items.push(this.compact(r,t,fill)); continue; }
+        const teams = this.teams.get(w.id)?.items ?? [];
+        const folded = this.foldedTeams.has(w.id);
+        const selected = folded || activeTeam?.space !== w.id ? -1 : teams.findIndex(team => team.id === activeTeam.id);
+        items.push(this.row(r,t,fill,fromIndex,sp,width,teams.length > 0,selected >= 0));
+        if (!folded) {
+          if (selected >= 0) this.activeAt = offset + items.length + selected;
+          items.push(...teams.map((team,i) => this.teamRow(t,w,tree,team,i === selected)));
+        }
+      }
+      return items;
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -428,8 +495,7 @@ export class SpaceList {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      return draw(rows,0);
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -487,9 +553,7 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? draw(mine,before + 1 + guidance.length) : [loading(m) ? loadingRow(m) : cell(empty)])];
       before += items.length;
       return items;
     });
@@ -524,14 +588,16 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
-    const on = w.active;
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, width, hasTeams, teamActive) {
+    const on = w.active && !teamActive;
+    const folded = this.foldedTeams.has(w.id);
+    const tight = !w.machine && width < (tree ? 268 : 246);
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
-      .px(8)
+      .pl(hasTeams ? 2 : 8).pr(w.machine ? 8 : 3)
       .h(tree ? 28 : 30)
       .flex_none()
       .justify_center()
@@ -571,14 +637,25 @@ export class SpaceList {
       .on_mouse_down("right", () => this.menu(w))
       .child(
         h_flex()
-          .gap(9)
+          .gap(tight ? 3 : 6)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
-          .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
+          .when(Boolean(tree), el => el.pl(22))
+          .when(hasTeams, el => el.child(spaceButton(t,"space-teams-toggle-"+w.id,
+            folded ? "Expand teams" : "Collapse teams", folded ? "chevron-right" : "chevron-down", cx => {
+              if (folded) this.foldedTeams.delete(w.id); else this.foldedTeams.add(w.id);
+              this.save("teams.folded",[...this.foldedTeams]);
+              cx.notify();
+            })))
+          .when(!hasTeams && tree, el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
+          .when(!hasTeams && !tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+          .when(!hasTeams && !tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(div().flex_initial().min_w(tight ? 0 : SIDE_MIN).truncate().tooltip(w.name).text_color(on ? t.foreground : t.muted)
+            .child(emoji && !tree && !hasTeams ? w.name.slice(emoji.length).trimStart() : w.name))
+          .child(g && !tight ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(!w.machine, el => el.child(h_flex().flex_none().items_center()
+            .child(spaceButton(t,"space-team-new-"+w.id,"New team","team",() => openTeam(w)))
+            .child(spaceButton(t,"space-tab-new-"+w.id,"New session","plus",() => run("tab.new",{space:w.id}))))),
       );
   }
 
@@ -604,7 +681,7 @@ export class SpaceList {
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  rows(t, collapsed, sp) {
+  rows(t, collapsed, sp, width = 268) {
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
@@ -629,6 +706,6 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    return this.grouped(t, collapsed, sp, ms, colors, width);
   }
 }

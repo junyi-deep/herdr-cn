@@ -182,12 +182,13 @@ export const ui = {
   },
 
   segmented(t, id, options, current, select) {
-    return h_flex().p(2).gap(2).rounded(8).border_1().border_color(t.subtleBorder).bg(t.rail)
+      return h_flex().flex_wrap().p(2).gap(2).rounded(8).border_1().border_color(t.subtleBorder).bg(t.rail)
       .children(options.map(([value, label]) => {
         const selected = current === value;
         return div().id(`${id}-${label}`).role("button").tab_index(0).accessibility_label(label).tooltip(label).px(10).h(24).flex().items_center().rounded(6)
           .text_size(12.5).font_medium().text_color(selected ? t.foreground : t.muted).cursor_pointer()
-          .when(selected, el => el.bg(t.control).border_1().border_color(t.border))
+            .border_1().border_color(selected ? t.border : "#00000000").focus(s => s.border_color(t.accent))
+            .when(selected, el => el.bg(t.control))
           .hover(s => s.bg(t.controlHover).text_color(t.foreground))
           .on_click((_e, cx) => select(value, cx)).child(label);
       }));

@@ -1,214 +1,168 @@
-import { focused, spaces, shared } from "herdr";
-import { row, column, text, title, label, block, button, choices, fields, values, release, field, pathField } from "./controls.js";
+import { div } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { row, column, text, title, label, block, button, fields, values, release, field, pathField, agentButtons, agentIcon } from "./controls.js";
+import { member, rolePicker, roleLabel, directoryPicker, submitFolder, overrides, switchAgent } from "./members.js";
 
-// Immutable local keys keep input and dependency identity when an earlier row is removed.
-function member(key, seed = {}) {
-  return {
-    key, agent: seed.agent ?? (key === 2 ? "claude" : "codex"),
-    input: fields({
-      id: seed.id ?? (key === 1 ? "dev" : key === 2 ? "review" : "agent" + key),
-      role: seed.role, duty: seed.duty, prompt: seed.prompt, cwd: seed.cwd,
-      worktree: seed.worktree, cli: seed.cli, args: (seed.args ?? []).join("\n"),
-    }, ["prompt","args"]),
-  };
-}
-
-function task(key, crew) {
-  const member = crew.members[0].id;
-  return {id:"T" + key, member, reviewer:"", depends:[], input:fields({title:"", timeout:3600}, ["title"])};
-}
-
-export function validGraph(tasks) {
-  const byId = new Map(tasks.map(t => [t.id, t]));
-  const path = new Set(), seen = new Set();
-  function visit(id) {
-    if (seen.has(id)) return true;
-    if (path.has(id) || !byId.has(id)) return false;
-    path.add(id);
-    if (!byId.get(id).depends.every(visit)) return false;
-    path.delete(id);
-    seen.add(id);
-    return true;
-  }
-  return tasks.every(t => visit(t.id));
+function nextMember(view,key,ids) {
+  const item = member(view,key);
+  let id = item.input.id.ref.value();
+  while (ids.has(id)) id = "agent"+(++key);
+  if (id !== item.input.id.ref.value()) item.input.id.ref.set_value(id);
+  return item;
 }
 
 export const forms = {
-  releaseForm() {
-    const f = this.form;
+  releaseForm(f = this.form) {
     if (!f) return;
     release(f.input);
-    for (const item of f.rows ?? []) release(item.input);
-    this.form = null;
+    release(f.aux);
+    for (const item of f.rows) release(item.input);
+    if (this.form === f) this.form = null;
+  },
+
+  openForm(rows,crew,target) {
+    this.releaseForm();
+    this.error = "";
+    const aux = fields({query:""});
+    aux.query.ref.on("change",(_e,cx) => cx.notify());
+    aux.query.ref.on("submit",(_e,cx) => {
+      if (this.form?.aux === aux) submitFolder(this.form);
+      cx.notify();
+    });
+    this.form = {id:crew?.id, target, aux, rows, input:target ? null : fields({name:crew?.name}),
+      count:rows.length, open:rows[0].key};
+    this.scroll?.scroll_to_item(0);
   },
 
   editCrew(crew) {
-    const rows = crew ? crew.members.map((m, i) => member(i+1, m)) : [member(1), member(2)];
-    if (!crew) {
-      rows[0].input.role.ref.set_value(this.t.l("Developer"));
-      rows[1].input.role.ref.set_value(this.t.l("Reviewer"));
-    }
-    this.openForm({type:"crew", id:crew?.id, input:fields({name:crew?.name}), rows, count:rows.length, open:1});
+    const rows = crew?.members.length ? crew.members.map((m,i) => member(this,i+1,m)) : [member(this,1),member(this,2)];
+    this.openForm(rows,crew);
   },
 
-  newMission(crew) {
-    const project = focused()?.cwd ?? spaces().find(s => s.active)?.folder ?? "";
-    this.openForm({
-      type:"mission", crew, rows:[task(1, crew)], count:1, open:"T1",
-      input:fields({goal:"",context:"",criteria:"",project,limit:Math.min(2, crew.members.length)}, ["goal","context","criteria"]),
-    });
-  },
-
-  openForm(form) {
-    this.releaseForm();
-    this.clear();
-    this.form = form;
-    this.scroll.scroll_to_item(0);
+  addToSession(team) {
+    const ids = new Set(team.crew.members.map(m => m.id));
+    this.openForm([nextMember(this,ids.size+1,ids)],null,team);
   },
 
   remove(item) {
     const f = this.form;
+    f.menu = null;
     release(item.input);
     f.rows = f.rows.filter(r => r !== item);
-    if (f.type === "mission") for (const r of f.rows) r.depends = r.depends.filter(id => id !== item.id);
-    f.open = f.rows[0].id ?? f.rows[0].key;
+    if (f.open === item.key) f.open = f.rows[0].key;
   },
 
   saveCrew() {
     const f = this.form;
-    const {name} = values(f.input);
-    if (!name) return this.fail("Enter a crew name.");
-    const ids = new Set(["user","system"]);
+    f.menu = null;
+    const name = f.input && values(f.input).name;
+    if (!f.target && !name) { f.input.name.ref.focus(); return this.fail("Enter a template name."); }
+    const ids = new Set(["user","system",...(f.target?.crew.members.map(m => m.id) ?? [])]);
     const members = [];
     for (const m of f.rows) {
-      const {args, worktree, cli, ...value} = values(m.input);
+      const {args, worktree, cli, ...value} = {...values(m.input),...overrides(m)};
       if (!/^[\p{L}\p{N}._-]{1,64}$/u.test(value.id) || ids.has(value.id)) {
         f.open = m.key;
+        m.input.id.ref.focus();
         return this.fail("Use a unique member ID (1–64 letters, digits, dots, underscores or hyphens).");
       }
-      if (!value.role) { f.open = m.key; return this.fail("Each member needs a role."); }
+      if (!value.role) { f.open = m.key; m.input.role.ref.focus(); return this.fail("Each member needs a role."); }
       ids.add(value.id);
       members.push({...value, agent:m.agent, args:args.split(/\r?\n/).filter(Boolean),
-        ...(cli ? {cli} : {}), ...(worktree ? {worktree} : {})});
+        ...(cli.trim() ? {cli:cli.trim()} : {}), ...(worktree ? {worktree} : {})});
     }
-    this.mutate({op:"save_crew", crew:{...(f.id ? {id:f.id} : {}), name, members}}, () => this.go("crews"));
-  },
-
-  createMission(paused = false) {
-    const f = this.form;
-    const crew = this.data.crews.find(c => c.id === f.crew.id);
-    if (JSON.stringify(crew) !== JSON.stringify(f.crew)) return this.fail("The template has changed. Reopen the form before starting.");
-    const {goal,context,criteria,project,limit} = values(f.input);
-    if (!goal || !criteria || !project) return this.fail("Provide the goal, completion criteria and project path.");
-    if (!Number.isInteger(+limit) || +limit < 1 || +limit > 32) return this.fail("Concurrency must be between 1 and 32.");
-    if (!validGraph(f.rows)) return this.fail("Check the dependencies. A task cannot depend on itself, directly or indirectly.");
-    const tasks = [];
-    for (const task of f.rows) {
-      const {title,timeout} = values(task.input);
-      if (!title || !Number.isInteger(+timeout) || +timeout < 10 || +timeout > 604800) {
-        f.open = task.id;
-        return this.fail("Every task needs a title and a timeout of 10–604800 seconds.");
-      }
-      const {id,member,reviewer,depends} = task;
-      tasks.push({id,title,member,depends,timeout:+timeout,...(reviewer ? {reviewer} : {})});
+    if (f.target) {
+      return this.mutate({op:"team_add",...this.scope,id:f.target.id,expected_crew:f.target.crew,member:members[0]},
+        () => this.finishForm());
     }
-    this.mutate({op:"create", paused, crew:crew.id, goal, context, criteria, limit:+limit, tasks, project, layout:shared("layout") ?? "main"},
-      result => this.selectMission(result.id));
+    this.mutate({op:"save_crew",crew:{...(f.id ? {id:f.id} : {}),name,members}},() => this.finishForm());
   },
 
   templates(t) {
     const {l} = t;
-    return column()
-      .child(row().justify_between().child(title(t,l("Crew templates")))
-        .child(button(t,"new-crew",l("New crew"),() => this.editCrew(), "primary","plus")))
-      .child(text(l("Use a crew to start a mission. Running missions keep the original roles and prompts."),t.muted))
-      .children(this.data.crews.map(crew => block(t)
-        .child(title(t,crew.name))
-        .children(crew.members.map(m => row().child(text(m.id,t.foreground)).child(label(t,m.role + " · " + m.agent))))
-        .child(row()
-          .child(button(t,"create-" + crew.id,l("Start"),() => this.newMission(crew),"primary"))
-          .child(button(t,"edit-" + crew.id,l("Edit"),() => this.editCrew(crew),"","square-pen"))
-          .child(button(t,"copy-" + crew.id,l("Duplicate"),() => this.mutate({op:"copy_crew",crew:crew.id})))
-          .child(button(t,"delete-" + crew.id,l("Delete"),() => this.ask(l("Delete this template? Existing missions keep their snapshots."),
-            () => this.mutate({op:"delete_crew",crew:crew.id})), "danger")))))
-      .when(!this.data.crews.length, el => el.child(text(l("No template yet."),t.dim)));
+    return column().gap(4)
+      .child(row().justify_between().child(title(t,l("Team templates")).text_size(19))
+        .child(button(t,"new-crew",l("New template"),() => this.editCrew(),"icon","plus").bg(t.hover)))
+      .children(this.data.crews.map(crew => block(t).gap(8)
+        .child(h_flex().items_center().gap(6)
+          .child(title(t,crew.name).flex_1().truncate().tooltip(crew.name))
+          .child(row().gap(2).flex_none()
+            .child(button(t,"edit-"+crew.id,l("Edit"),() => this.editCrew(crew),"icon","square-pen",l("Edit")+" · "+crew.name))
+            .child(button(t,"copy-"+crew.id,l("Duplicate"),() => this.mutate({op:"copy_crew",crew:crew.id}),"icon","files",l("Duplicate")+" · "+crew.name))
+            .child(button(t,"delete-"+crew.id,l("Delete template"),() => this.mutate({op:"delete_crew",crew:crew.id}),
+              "icon","trash",l("Delete template")+" · "+crew.name))))
+        .child(row().gap(10).children(crew.members.map(m => row().gap(5).max_w_full()
+          .child(agentIcon(m.agent)).child(text(m.id,t.foreground,12).truncate().tooltip(m.id)).child(roleLabel(t,m.role)))))))
+      .when(!this.data.crews.length, el => el.child(text(l("No template yet."),t.dim).py(16)));
   },
 
   editor(t) {
-    const f = this.form;
-    const {l} = t;
-    const crew = f.type === "crew";
-    const name = crew ? l(f.id ? "Edit crew" : "New crew") : l("New mission") + " · " + f.crew.name;
-    const save = crew ? () => this.saveCrew() : () => this.createMission();
-    return column()
-      .child(row().justify_between().child(title(t,name)).child(button(t,"form-back",l("Back"),() => this.back(),"plain","chevron-left")))
-      .when(crew, el => el.child(field(t,f.input,"name",l("Crew name"))))
-      .when(!crew, el => el
-        .child(pathField(this,t,"project",f.input,"project",l("Project folder")))
-        .child(field(t,f.input,"goal",l("Goal")))
-        .child(field(t,f.input,"context",l("Context")))
-        .child(field(t,f.input,"criteria",l("Completion criteria")))
-        .child(field(t,f.input,"limit",l("Concurrency"), l("Independent tasks run in parallel, subject to the concurrency limit."))))
-      .child(title(t,l(crew ? "Members" : "Tasks")))
-      .children(f.rows.map(item => crew ? this.memberForm(t,item) : this.taskForm(t,item)))
+    const f = this.form, {l} = t;
+    const heading = f.target ? "Add role" : f.id ? "Edit template" : "New template";
+    return column().gap(14)
       .child(row().justify_between()
-        .when(f.rows.length < (crew ? 64 : 256), el => el.child(button(t,"form-add",l(crew ? "Add member" : "Add task"),() => {
-          const item = crew ? member(++f.count) : task(++f.count,f.crew);
-          f.rows.push(item);
-          f.open = item.key ?? item.id;
-        },"","plus")))
-        .when(!crew, el => el.child(button(t,"form-paused",l("Create paused"),() => this.createMission(true),"",null,l("Link existing terminals before dispatch"))))
-        .child(button(t,"form-save",l(crew ? "Save template" : "Start mission"),save,"primary","check")));
+        .child(row().child(this.backButton(t)).child(title(t,l(heading)).text_size(19)))
+        .child(button(t,"form-save",l(f.target ? "Join team" : "Save template"),() => this.saveCrew(),"primary","check")))
+      .when(f.target, el => el.child(label(t,f.target.name)))
+      .when(!f.target, el => el
+        .child(field(t,f.input,"name",l("Template name")))
+        .child(row().justify_between()
+          .child(title(t,l("Members")+" · "+f.rows.length))
+          .when(f.rows.length < 64, bar => bar.child(button(t,"form-add",l("Add member"),() => {
+            const ids = new Set(f.rows.map(r => r.input.id.ref.value().trim()));
+            const item = nextMember(this,++f.count,ids);
+            f.menu = null;
+            f.rows.push(item);
+            f.open = item.key;
+          },"","plus")))))
+      .children(f.rows.map(item => this.memberForm(t,item)));
+  },
+
+  // Keep the shell in the tree for both directions of the transition. Unmount
+  // collapsed inputs immediately so Tab cannot enter a hidden editor.
+  disclosure(item, id, open, render) {
+    const key = id+"-height";
+    const animate = !this.preferences.reduce_motion;
+    return div().id("cn-fold-"+id).w_full().flex_none().overflow_hidden()
+      .when(!open || (animate && item[key]), el => el.h(open ? item[key] : 0))
+      .when(animate, el => el.transition("height",{duration:190,easing:"ease-out"}))
+      .when(open, el => el.child(render().id("cn-body-"+id)
+        .when(animate, child => child.on_size_change((size,cx) => {
+          const h = Math.ceil(size.height / (this.t.zoom || 1));
+          if (h > 0 && item[key] !== h) { item[key] = h; cx.notify(); }
+        }))));
   },
 
   memberForm(t,m) {
-    const {l} = t, f = this.form;
-    const k = "member-" + m.key;
-    const active = m.key === f.open;
-    const name = m.input.id.ref.value() || String(m.key);
-    const cli = this.preferences[m.agent];
-    return block(t).child(row().justify_between()
-      .child(button(t,k,name + " · " + m.agent,() => f.open = active ? null : m.key,"plain", active ? "chevron-down" : "chevron-right",
-        l(active ? "Hide" : "Edit") + " · " + name))
-      .when(f.rows.length > 1, el => el.child(button(t,k+"-remove",l("Remove member"),() => this.remove(m),"icon","x"))))
-      .when(active, el => el
-        .child(field(t,m.input,"id",l("Member ID")))
-        .child(choices(t,k+"-agent",[["claude","Claude Code"],["codex","Codex CLI"]],m.agent,agent => m.agent=agent))
-        .child(field(t,m.input,"role",l("Role")))
-        .child(row().children(["Coordinator","Developer","Reviewer"].map((name,i) =>
-          button(t,k+"-role-"+i,l(name),() => m.input.role.ref.set_value(l(name)),"plain"))))
-        .child(field(t,m.input,"duty",l("Duties")))
-        .child(field(t,m.input,"prompt",l("Prompt")))
-        .child(pathField(this,t,k+"-cwd",m.input,"cwd",l("Working directory"),l("Use mission project")))
-        .child(field(t,m.input,"worktree",l("Git worktree (optional)"),l("Absolute path for a separate checkout")))
-        .child(pathField(this,t,k+"-cli",m.input,"cli",l("CLI executable"),cli ? l("Use global setting")+" · "+cli : l("Configure the CLI path in Settings or for this member.")))
-        .child(field(t,m.input,"args",l("CLI arguments"),l("One argument per line. Never enter credentials."))));
-  },
-
-  taskForm(t,task) {
-    const f = this.form, k = "task-" + task.id, {l} = t;
-    const active = task.id === f.open;
-    const options = f.crew.members.map(m => [m.id,m.id + " · " + m.role]);
-    const other = f.rows.filter(r => r !== task);
-    return block(t).child(row().justify_between()
-      .child(button(t,k,task.id + " · " + task.member,() => f.open = active ? null : task.id,"plain", active ? "chevron-down" : "chevron-right",
-        l(active ? "Hide" : "Edit") + " · " + task.id))
-      .when(f.rows.length > 1, el => el.child(button(t,k+"-remove",l("Remove task"),() => this.remove(task),"icon","x"))))
-      .when(!active, el => el.child(text(task.input.title.ref.value(),t.muted).truncate()))
-      .when(active, el => el.child(field(t,task.input,"title",l("Task title")))
-        .child(label(t,l("Owner"))).child(choices(t,k+"-owner",options,task.member,member => {
-          task.member = member;
-          if (task.reviewer === member) task.reviewer = "";
-        }))
-        .when(options.length > 1, el => el.child(label(t,l("Reviewer"))).child(choices(t,k+"-review",
-          [["",l("No review")],...options.filter(([id]) => id !== task.member)],task.reviewer,id => task.reviewer=id)))
-        .when(other.length, el => el.child(label(t,l("Depends on")))
-          .child(row().children(other.map(r => {
-            const on = task.depends.includes(r.id);
-            return button(t,k+"-dep-"+r.id,r.id,() => {
-              task.depends = on ? task.depends.filter(id => id !== r.id) : [...task.depends,r.id];
-            },on ? "on" : "",on ? "check" : null, l("Depends on")+" · "+r.id+" "+r.input.title.ref.value().slice(0,70));
-          }))))
-        .child(field(t,task.input,"timeout",l("Time limit (seconds)"))));
+    const {l} = t, f = this.form, k = "member-"+m.key;
+    const active = m.key === f.open, n = m.input;
+    const name = n.id.ref.value() || String(m.key);
+    const extra = overrides(m);
+    const role = n.role.ref.value();
+    const custom = !!(extra.cli || extra.args || n.cwd.ref.value().trim() || n.worktree.ref.value().trim());
+    const toggle = l(active ? "Collapse" : "Expand")+" · "+name;
+    const advanced = l("Advanced settings")+(custom ? " · "+l("Overrides") : "");
+    const cell = (body,min) => div().min_w(min).flex_1().child(body);
+    return column().gap(0).border_1().rounded(13).border_color(active ? t.input : t.border)
+      .child(h_flex().w_full().min_w(0).items_center().gap(5).p(7).rounded(12).bg(active ? t.rail : t.surface)
+        .child(button(t,k,name,() => { f.menu = null; f.open = active ? null : m.key; },"plain",active ? "chevron-down" : "chevron-right",toggle).max_w(138))
+        .child(roleLabel(t,role)).child(div().flex_1())
+        .child(agentIcon(m.agent))
+        .when(f.rows.length>1, el => el.child(button(t,k+"-remove",l("Remove member"),() => this.remove(m),
+          "icon","trash",l("Remove member")+" · "+name).flex_none())))
+      .child(this.disclosure(m,k,active,() => column().p(14).gap(11)
+        .child(row().w_full().items_start().gap(9)
+          .child(cell(field(t,n,"id",l("Member ID")),138))
+          .child(cell(rolePicker(this,t,m,k),168)))
+        .child(agentButtons(t,k+"-agent",m.agent,agent => switchAgent(m,agent,this.preferences)))
+        .child(field(t,n,"duty",l("Duties")))
+        .child(field(t,n,"prompt",l("Prompt")))
+        .child(button(t,k+"-advanced",advanced,() => { f.menu = null; m.advanced = !m.advanced; },
+          "plain",m.advanced ? "chevron-down" : "chevron-right",l(m.advanced ? "Collapse" : "Expand")+" · "+advanced))
+        .child(this.disclosure(m,k+"-advanced",m.advanced,() => column().gap(8)
+          .child(directoryPicker(this,t,m,k,false))
+          .child(directoryPicker(this,t,m,k,true))
+          .child(pathField(this,t,k+"-cli",n,"cli",l("CLI executable")))
+          .child(field(t,n,"args",l("CLI arguments"),l("One argument per line. Never enter credentials.")))))));
   },
 };

@@ -745,6 +745,7 @@ pub struct Snapshot {
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
     pub panes: Value,
+    team_views: Value,
     program_backgrounds: HashMap<String, crate::vt::Rgb>,
     pub terminals: Value,
     pub focused: Value,
@@ -757,7 +758,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), team_views: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
     }
 }
 
@@ -859,6 +860,9 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
     changed
 }
 
+pub fn publish_team_views(v: Value) -> bool {
+    publish("team_views", |s| (std::mem::replace(&mut s.team_views, v.clone()), v))
+}
 pub fn publish_panes(v: Value) -> bool {
     publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
 }
@@ -1407,8 +1411,12 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let cn_reads = reads.clone();
     let module = HostModule::new("herdr")
         .function("cn", move |a| {
-            record(&cn_reads, "herdr-cn");
             let req = from_host(a.value(0)?);
+            if req["op"] == "team_views" {
+                record(&cn_reads, "team_views");
+                return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.team_views)));
+            }
+            record(&cn_reads, "herdr-cn");
             crate::cn::call(req, checking()).map(|value| to_host(&value)).map_err(HostError::new)
         })
         .async_function("exec", |a| {

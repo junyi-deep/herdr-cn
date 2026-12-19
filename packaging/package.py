@@ -265,6 +265,9 @@ def package(target: str, binary_dir: Path | None = None):
             if any(x in imports for x in (b"vcruntime140", b"msvcp140")):
                 raise ValueError(f"{file} needs a dynamic Visual C++ runtime. Rebuild with +crt-static.")
             win_sign(bin_dir / file)
+        setup_helper = WORK / "herdr-cn-setup.exe"
+        shutil.copy2(builds / setup_helper.name, setup_helper)
+        win_sign(setup_helper)
         win_installer(installer)
         signature = "authenticode" if os.getenv("WINDOWS_CERTIFICATE_PFX") else "unsigned"
     smoke(app, target)

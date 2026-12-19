@@ -7,6 +7,7 @@ mod inbox;
 mod model;
 mod scheduler;
 mod store;
+mod teams;
 mod transport;
 
 pub use inbox::validate_report;
@@ -75,7 +76,17 @@ const STOPPED: &str = "调度器已停止 / Scheduler stopped";
 
 impl Runtime {
     pub fn start(home: PathBuf, transport: impl Transport) -> Result<Self, String> {
+        Self::open(home, transport, false)
+    }
+
+    /// Desktop entry point. Preserve old history without activating its scheduler.
+    pub fn start_teams(home: PathBuf, transport: impl Transport) -> Result<Self, String> {
+        Self::open(home, transport, true)
+    }
+
+    fn open(home: PathBuf, transport: impl Transport, teams_only: bool) -> Result<Self, String> {
         let mut store = Store::open(&home).map_err(diagnostic)?;
+        store.teams_only = teams_only;
         scheduler::recover(&mut store).map_err(diagnostic)?;
         let shared = Arc::new(Shared {
             store: Mutex::new(Some(store)),
@@ -111,7 +122,10 @@ impl Runtime {
             .ok_or(STOPPED)?
             .request(&request)
             .map_err(diagnostic)?;
-        if request["op"] != "snapshot" && request["op"] != "attention" {
+        if !matches!(
+            request["op"].as_str(),
+            Some("snapshot" | "attention" | "templates" | "teams" | "team_snapshot")
+        ) {
             self.0.shared.changed();
             self.0.worker.unpark();
         }
@@ -230,3 +244,6 @@ fn work(shared: &Shared, mut transport: impl Transport) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod team_tests;

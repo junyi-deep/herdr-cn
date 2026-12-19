@@ -125,6 +125,40 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
     let task = required(&msg, "task")?;
     let owner = required(&msg, "owner")?;
     let mut target = target(db, owner)?;
+    let kind = required(d, "kind")?;
+    let body = field(d, "body");
+    let sender = required(&msg, "recipient")?;
+    let note = field(&msg, "kind") == "message";
+    let mut m = load(db, mission)?;
+    ensure!(
+        target.ownership == owner
+            && target.mission == mission
+            && target.member.id == sender
+            && m.crew.member(sender).is_ok(),
+        "消息路由不匹配 / Report route mismatch"
+    );
+    if !m.space.is_empty() {
+        ensure!(
+            !m.cancelled
+                && task == TEAM_NOTE
+                && target.task == TEAM_NOTE
+                && (note || (field(&msg, "kind") == "initialize" && state == "processed"))
+                && required(d, "route")? == owner
+                && required(d, "member")? == sender,
+            "角色会话不匹配 / Role session mismatch"
+        );
+        crate::teams::validate_route(db, &m, &target)?;
+    } else if !note {
+        let t = m.task(task)?;
+        ensure!(
+            owner == t.owner && !t.state.is_done(),
+            "成员已变更或任务已结束 / Stale assignment or closed task"
+        );
+        ensure!(
+            key == t.dispatch || field(&msg, "kind") == "answer",
+            "原派发已过期 / Superseded dispatch"
+        );
+    }
     let session = if target.member.agent == "codex" && d["session"].is_null() {
         field(d, "codex_session")
     } else {
@@ -144,21 +178,44 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
             )?;
         }
     }
-    let kind = required(d, "kind")?;
-    let body = field(d, "body");
-    let sender = required(&msg, "recipient")?;
-    let note = field(&msg, "kind") == "message";
-    let mut m = load(db, mission)?;
-    let t = m.task(task)?;
-    if !note {
-        ensure!(
-            owner == t.owner && !t.state.is_done(),
-            "成员已变更或任务已结束 / Stale assignment or closed task"
-        );
-        ensure!(
-            key == t.dispatch || field(&msg, "kind") == "answer",
-            "原派发已过期 / Superseded dispatch"
-        );
+    if !m.space.is_empty() {
+        // An explicit reply also verifies a previous uncertain write. Role
+        // messages belong in the feed once, addressed to the actual recipient.
+        db.execute(
+            "UPDATE messages SET state='processed',error='' WHERE id=?",
+            [key],
+        )?;
+        match kind {
+            "received" | "processed" => return Ok(()),
+            "message" => {
+                let addr = required(d, "to")?;
+                let to = addr.strip_prefix('@').unwrap_or(addr);
+                ensure!(
+                    to != sender && (to != "*" || addr == "*"),
+                    "收件人无效 / Invalid recipient"
+                );
+                if to != "user" {
+                    return route(db, &m, task, sender, to, body, key);
+                }
+            }
+            "question" | "progress" | "error" => {}
+            _ => bail!("不支持的角色消息 / Invalid role message"),
+        }
+        post(
+            db,
+            Post {
+                mission,
+                task,
+                owner,
+                kind,
+                sender,
+                recipient: "user",
+                body,
+                reply: key,
+                state: "recorded",
+            },
+        )?;
+        return Ok(());
     }
     if matches!(kind, "received" | "processed") && (state == "processed" || state == kind) {
         return Ok(());

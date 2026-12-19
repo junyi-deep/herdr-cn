@@ -11,6 +11,11 @@ const WRITE_UNCERTAIN: &str = "未收到确认，可能已执行。请先核对�
 /// A later spool report can disambiguate it; neither PTY status nor a restart can.
 pub fn recover(store: &mut Store) -> Result<()> {
     let tx = store.db.transaction()?;
+    crate::teams::recover(&tx)?;
+    if store.teams_only {
+        tx.commit()?;
+        return Ok(());
+    }
     mark_uncertain(&tx, true)?;
     tx.execute("UPDATE sessions SET checked=0 WHERE mission IN (SELECT id FROM missions WHERE state NOT IN ('completed','cancelled')) AND checked<>0",[])?;
     for mut m in active(&tx)? {
@@ -45,8 +50,11 @@ fn interrupt(db: &Connection, key: &str, state: State, why: &str) -> Result<()> 
     let mission = field(&msg, "mission");
     let task = field(&msg, "task");
     let mut m = load(db, mission)?;
-    let t = m.task(task)?;
-    if field(&msg, "kind") != "message" && t.owner == field(&msg, "owner") && !t.state.is_done() {
+    if field(&msg, "kind") != "message"
+        && let t = m.task(task)?
+        && t.owner == field(&msg, "owner")
+        && !t.state.is_done()
+    {
         t.block(state, why);
         save(db, &m)?;
     }
@@ -204,6 +212,12 @@ fn task_description(m: &Mission, t: &Task) -> Result<String> {
 }
 
 pub enum Action {
+    Initialize {
+        target: Target,
+        key: String,
+        spool: std::path::PathBuf,
+    },
+    RoleProbe(Target),
     Send {
         target: Target,
         key: String,
@@ -224,18 +238,48 @@ fn quote(path: &Path) -> String {
     }
 }
 
-fn prompt(root: &Path, key: &str, body: &str, kind: &str) -> Result<String> {
+fn report_command(root: &Path, key: &str) -> Result<String> {
     let helper = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "herdr-cn-report.exe"
     } else {
         "herdr-cn-report"
     });
     let executable = if cfg!(windows) { "& " } else { "" };
-    let command = format!(
+    Ok(format!(
         "{executable}{} --spool {} --message {key}",
         quote(&helper),
         quote(&root.join("spool"))
+    ))
+}
+
+pub fn team_prompt(
+    root: &Path,
+    key: &str,
+    t: &Target,
+    roster: &str,
+    from: &str,
+    body: &str,
+) -> Result<String> {
+    let command = report_command(root, key)?;
+    let member = &t.member;
+    let shell = if cfg!(windows) { " in PowerShell" } else { "" };
+    let prompt = format!(
+        "You are @{} ({}). {}\n{}\nYour team: {roster}.\nFrom @{from}:\n{body}\n\n\
+        Reply on the shared activity feed by running{shell}:\n\
+        {command} --route {} --member {} message 'text' --to user\n\
+        To collaborate, replace the recipient with '@member' or '*' for everyone else. \
+        To ask the human, replace message and its arguments with question 'text'. \
+        Avoid automatic reply loops. Do not include credentials.",
+        member.id, member.role, member.duty, member.prompt, t.ownership, member.id
     );
+    Ok(prompt
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect())
+}
+
+fn prompt(root: &Path, key: &str, body: &str, kind: &str) -> Result<String> {
+    let command = report_command(root, key)?;
     let shell = if cfg!(windows) { " in PowerShell" } else { "" };
     // Never paste control sequences from a report, prompt or generated artifact into the TUI.
     let body: String = body
@@ -272,13 +316,16 @@ pub fn prepare(store: &mut Store, tick: bool) -> Result<Option<Action>> {
         inbox::import(&mut store.db, &store.root)?;
     }
     let tx = store.db.transaction()?;
-    if tick {
+    if tick && !store.teams_only {
         mark_uncertain(&tx, false)?;
         for mut m in active(&tx)? {
             schedule(&tx, &mut m)?;
         }
     }
-    let action = claim(&tx, &store.root)?;
+    let mut action = crate::teams::claim(&tx, &store.root, &mut store.role_poll)?;
+    if action.is_none() && !store.teams_only {
+        action = claim(&tx, &store.root)?;
+    }
     tx.commit()?;
     Ok(action)
 }
@@ -286,10 +333,13 @@ pub fn prepare(store: &mut Store, tick: bool) -> Result<Option<Action>> {
 fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
     let key = db
         .query_row(
-            "SELECT id FROM messages WHERE state='pending' AND due<=?
-        AND mission IN (SELECT id FROM missions WHERE state NOT IN ('cancelled','paused'))
-        ORDER BY seq LIMIT 1",
-            [now()],
+            "SELECT q.id FROM messages q JOIN missions m ON q.mission=m.id
+        WHERE q.state='pending' AND q.due<=? AND m.state!='cancelled' AND json_extract(m.doc,'$.space') IS NULL
+        AND (m.state!='paused' OR (q.task=?2 AND q.kind='message' AND json_array_length(m.doc,'$.tasks')=0))
+        AND (q.task!=?2 OR NOT EXISTS(SELECT 1 FROM messages prev WHERE prev.owner=q.owner AND prev.seq<q.seq
+            AND prev.state IN ('pending','delivering','written','received','uncertain')))
+        ORDER BY q.seq LIMIT 1",
+            params![now(),TEAM_NOTE],
             |r| r.get::<_, String>(0),
         )
         .optional()?;
@@ -309,11 +359,21 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
         let body = field(&msg, "body");
         let kind = field(&msg, "kind");
         let labelled = if kind == "message" {
-            format!(
-                "From {} · {}\n{body}",
-                field(&msg, "sender"),
-                field(&msg, "task")
-            )
+            ensure!(
+                t.mission == field(&msg, "mission")
+                    && t.member.id == field(&msg, "recipient")
+                    && t.ownership == field(&msg, "owner"),
+                "消息路由不匹配 / Note route mismatch"
+            );
+            let from = field(&msg, "sender");
+            if field(&msg, "task") == TEAM_NOTE {
+                format!(
+                    "You are @{} ({}) {}\n{}\nFrom {from}\n{body}",
+                    t.member.id, t.member.role, t.member.duty, t.member.prompt
+                )
+            } else {
+                format!("From {from} · {}\n{body}", field(&msg, "task"))
+            }
         } else if kind == "answer" {
             let q = message(db, field(&msg, "reply_to"))?;
             format!("Question: {}\nAnswer: {body}", field(&q, "body"))
@@ -366,6 +426,7 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
 }
 
 pub enum Outcome {
+    RoleStatus(Box<Target>, Result<Probe, String>),
     Delivery(String, Result<Receipt, DeliveryError>),
     Status(Box<Target>, bool, Result<Receipt, String>),
 }
@@ -373,6 +434,17 @@ pub enum Outcome {
 impl Action {
     pub fn run(self, transport: &mut impl Transport) -> Outcome {
         match self {
+            Self::RoleProbe(target) => {
+                let result = transport.probe(&target);
+                Outcome::RoleStatus(Box::new(target), result)
+            }
+            Self::Initialize { target, key, spool } => {
+                let result = transport.initialize(&target, &key, &spool).and_then(|r| {
+                    verify_receipt(&target, &r).map_err(DeliveryError::Uncertain)?;
+                    Ok(r)
+                });
+                Outcome::Delivery(key, result)
+            }
             Self::Send {
                 mut target,
                 key,
@@ -437,7 +509,7 @@ impl Action {
     }
 }
 
-fn verify_receipt(t: &Target, r: &Receipt) -> Result<(), String> {
+pub(crate) fn verify_receipt(t: &Target, r: &Receipt) -> Result<(), String> {
     if !r
         .terminal
         .strip_prefix('t')
@@ -451,7 +523,7 @@ fn verify_receipt(t: &Target, r: &Receipt) -> Result<(), String> {
     Ok(())
 }
 
-fn update_route(db: &Connection, mut t: Target, r: &Receipt) -> Result<()> {
+pub(crate) fn update_route(db: &Connection, mut t: Target, r: &Receipt) -> Result<()> {
     t.terminal = r.terminal.clone();
     if !r.session.is_empty() {
         t.session = r.session.clone();
@@ -467,6 +539,7 @@ impl Outcome {
     pub fn commit(&self, db: &mut Connection) -> Result<()> {
         let tx = db.transaction()?;
         match self {
+            Self::RoleStatus(t, result) => crate::teams::probed(&tx, t, result)?,
             Self::Delivery(key, result) => record_delivery(&tx, key, result)?,
             Self::Status(t, explicit, result) => record_probe(&tx, t, *explicit, result)?,
         }
@@ -483,6 +556,9 @@ fn record_delivery(
     let msg = message(db, key)?;
     let mission = field(&msg, "mission");
     let task = field(&msg, "task");
+    if task == TEAM_NOTE && !load(db, mission)?.space.is_empty() {
+        return crate::teams::complete(db, key, result);
+    }
     let t = target(db, required(&msg, "owner")?)?;
     if field(&msg, "state") != "delivering" {
         if let Ok(r) = result {

@@ -84,6 +84,14 @@ impl Preferences {
     fn snapshot(&self) -> Value {
         let mut data = json!(self);
         data["cli_errors"] = json!(self.errors);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+            let mut enabled = 1i32;
+            // SAFETY: SPI_GETCLIENTAREAANIMATION writes a single Windows BOOL.
+            let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) };
+            data["reduce_motion"] = json!(ok != 0 && enabled == 0);
+        }
         data
     }
 }
@@ -187,7 +195,7 @@ pub fn replace_core(core: Arc<Core>) {
 pub fn start(core: Arc<Core>) -> bool {
     replace_core(core);
     language::activate();
-    match RUNTIME.get_or_init(|| Runtime::start(mods::app_dir(), adapter::Local)) {
+    match RUNTIME.get_or_init(|| Runtime::start_teams(mods::app_dir(), adapter::Local)) {
         Ok(_) => true,
         Err(e) => {
             tracing::error!("Mission database: {e}");
@@ -198,9 +206,9 @@ pub fn start(core: Arc<Core>) -> bool {
 fn runtime() -> Result<&'static Runtime, String> {
     RUNTIME
         .get()
-        .ok_or_else(|| "编排服务未运行 / Mission runtime offline".to_owned())?
+        .ok_or_else(|| "协作服务未运行 / Team runtime offline".to_owned())?
         .as_ref()
-        .map_err(|e| format!("无法打开任务数据库 / Cannot open mission database · {e}"))
+        .map_err(|e| format!("无法打开协作数据库 / Cannot open team database · {e}"))
 }
 pub fn changed() {
     CHANGES.fetch_add(1, Ordering::Relaxed);
@@ -217,6 +225,7 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
         "translate" => Ok(json!(tr(req["text"].as_str().unwrap_or_default()))),
         "preferences" => Ok(preferences().read().unwrap().snapshot()),
         "proxy.get" => crate::update::proxy(req),
+        "templates" | "teams" if checking || RUNTIME.get().is_none() => Ok(json!({"teams":[],"crews":[]})),
         "attention" if checking || RUNTIME.get().is_none() => Ok(json!({"count":0})),
         "snapshot" if checking || RUNTIME.get().is_none() => {
             Ok(json!({"missions":[],"crews":[],"feed":[],"questions":[],"sessions":[],"mission":null}))

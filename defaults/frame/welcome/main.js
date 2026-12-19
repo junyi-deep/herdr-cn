@@ -209,8 +209,8 @@ export default class Welcome extends View {
       .child(h_flex().gap(10).items_center().child(div().w(92).text_size(13).text_color(t.muted).child("Appearance")).child(this.segment(t, APPEARANCES, this.appearance, (v, cx) => this.setAppearance(v, cx))))
       .child(h_flex().gap(10).items_center().child(div().w(92).text_size(13).text_color(t.muted).child("Size")).child(this.sizeControl(t)))
       .child(this.feature(t,"terminal","Real terminals","Use the plus button to open a shell, Claude Code or Codex. Split tabs to see multiple sessions at once."))
-      .child(this.feature(t,"layers","Missions and crews","Open Missions beside your terminals. Create a crew template, set a goal and assign tasks and reviewers."))
-      .child(this.feature(t,"messages","Resume with care","Closing the panel keeps scheduling active. Quitting stops scheduling. On restart, inspect uncertain deliveries before retrying."));
+      .child(this.feature(t,"layers","Role sessions","Select New team beside a space, choose a template and name the team. Open its Activity tab to chat with everyone or @mention a role."))
+      .child(this.feature(t,"messages","Resume with care","Closing a team tab keeps its role sessions running. Reopen the team from the sidebar. Check its terminals before retrying an uncertain delivery."));
   }
 
   pageTwo(t) {
@@ -273,9 +273,9 @@ export default class Welcome extends View {
 
   pageThree(t) {
     return v_flex().gap(14)
-      .child(this.title(t,"Choose your panels","Missions is always available. Choose additional panels for the tab bar. Drag the divider to resize a panel."))
+      .child(this.title(t,"Choose your panels","Role sessions appear alongside the active team. Choose other panels for the tab bar and drag the divider to resize them."))
       .children(PANELS.map(p => this.panelCard(t,p)))
-      .child(this.para(t,"The command palette opens Missions in any layout. Settings also includes light and dark themes and personal layouts."));
+      .child(this.para(t,"Open Team templates from the command palette in any layout. Settings also includes light and dark themes and personal layouts."));
   }
 
   render() {

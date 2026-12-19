@@ -1,9 +1,9 @@
 {
   "place": "none",
-  "title": "Missions",
+  "title": "Team templates",
   "focusable": true,
-  "overlay": { "kind": "dialog", "width": 640, "height": 0.82, "modal": true },
+  "overlay": { "kind": "dialog", "frame": "none", "width": 0.72, "height": 0.78, "modal": true },
   "palette": [
-    { "title": "Missions and crews", "command": "mod.open", "args": { "name": "herdr-cn" }, "words": "编队 协作 任务 计划 动态 成员 agents teams missions crew feed" }
+    { "title": "Team templates", "command": "mod.open", "args": { "name": "herdr-cn" }, "words": "会话 小队 协作 角色 模板 agents teams crew" }
   ]
 }
