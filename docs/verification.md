@@ -1,5 +1,9 @@
 # 验证记录
 
+## 2026-12-19 · 自由填写 Issue
+
+- 用 Bun 解析 Issue 配置，确认仅保留 `blank_issues_enabled: true`，Bug 和 Mod API 必填表单均已移除。README 和贡献指南均指向本仓库新建 Issue 页面。未提交测试工单。
+
 ## 2026-12-19 · 官方优先同步规则（Windows x64）
 
 - 基于 `48e36b6` 单独提取同步规则，在干净克隆运行 `python3 packaging/upstream.py --check-current`。App HEAD 为 `11ca88ff`，Core 跟踪提交更新至 `87897769`。官方最新 Core 成品是 `v0.1.23`，标签提交 `d2148434`，协议代际 1。核对官方清单，两个归档地址和 SHA-256 与现有锁定值一致。未引入或修改 Core 源码。

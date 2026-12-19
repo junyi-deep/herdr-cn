@@ -34,6 +34,8 @@ Windows 支持原生 `.exe` 和官方 npm 全局入口（`.cmd`、`.ps1`、无�
 - 默认数据目录是 `~/.config/herdr-cn`，也可通过 `XDG_CONFIG_HOME` 选择配置根或 `HERDR_CN_HOME` 直接指定。程序、用户扩展和小队数据分开存放。升级前请处理仍在执行或待核对的操作。卸载会保留本地数据。
 - [安装、升级、证书诊断与回退](docs/cn-release.md) · [安全边界与数据位置](docs/security.md) · [角色通信和故障恢复](crates/herdr-cn-runtime/README.md)
 
+有问题或建议？可以直接[新建 Issue](https://github.com/junyi-deep/herdr-cn/issues/new)，自由描述，无需填写固定表格。请先移除敏感信息。
+
 ## 扩展与开发
 
 使用与 Herdr App 0.1.21 兼容的本地 mod 和布局。先审查来源和权限，再用本安装目录中的可执行文件运行 `herdr-app import-mod <目录> [名称]`。macOS 可执行文件位于 `Herdr CN.app/Contents/MacOS/Herdr`，Windows 位于 `%LOCALAPPDATA%\Programs\herdr-cn\herdr-app.exe`。运行 check 会执行扩展代码，重名时请换名，勿覆盖个人副本。
