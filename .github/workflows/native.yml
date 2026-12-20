@@ -110,6 +110,9 @@ jobs:
         run: |
           cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- update::tests:: update_notes::tests:: core_bin::tests:: cn:: windows_path::
           cargo test --release --target "$TRIPLE" --locked -p herdr-app --test notices --test api_lock
+      - name: Exercise optimized Windows Mod and typed-array bindings
+        if: runner.os == 'Windows'
+        run: cargo test --release --target "$TRIPLE" --locked -p herdr-app --test kitchen_sink
       - name: Package and verify installed artifacts
         env:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 || '' }}

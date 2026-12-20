@@ -25,6 +25,7 @@
     "vendor/gpui-pre/Cargo.toml",
     "vendor/gpui-pre/LICENSE-APACHE",
     "vendor/quickjs-jit-runtime/Cargo.toml",
+    "vendor/quickjs-jit-runtime/cn-abi/Cargo.toml",
     "vendor/quickjs-jit-runtime/LICENSE",
     "about.toml",
     "scripts/notices.ts",

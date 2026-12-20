@@ -55,6 +55,9 @@ use crate::{
     view::ScriptView,
 };
 
+// QuickJS writes size_t through out-pointers for buffers and typed array views.
+const _: () = assert!(size_of::<rquickjs::qjs::size_t>() == size_of::<usize>());
+
 const MAX_MODULE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A script value that defines a view type — a JS class.

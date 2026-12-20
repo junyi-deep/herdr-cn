@@ -1,0 +1,18 @@
+[package]
+name = "herdr-cn-jit-abi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+upstream = { package = "quickjs-jit-core", version = "=0.12.11", git = "https://github.com/longbridge/quickjs-jit", rev = "96593cd7a54440ac060a391b8baea7e9a3cf1393", features = ["jit-abi", "loader"] }
+
+# The bundled Win64 bindings declare size_t as c_ulong, which is only 32 bits.
+[target.'cfg(windows)'.dependencies]
+upstream = { package = "quickjs-jit-core", version = "=0.12.11", git = "https://github.com/longbridge/quickjs-jit", rev = "96593cd7a54440ac060a391b8baea7e9a3cf1393", features = ["bindgen"] }
+
+[features]
+bindgen = ["upstream/bindgen"]
+parallel = ["upstream/parallel"]
+jit-test-support = ["upstream/jit-test-support"]

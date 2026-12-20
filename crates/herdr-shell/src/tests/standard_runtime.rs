@@ -18,6 +18,13 @@ export default class Probe extends View {
     const input = Buffer.from("shell", "utf8");
     const compressed = deflateSync(input);
     const inflated = inflateSync(compressed).toString("utf8");
+    const framed = new Uint8Array(compressed.length + 2);
+    framed.set(compressed, 1);
+    const view = framed.subarray(1, 1 + compressed.length);
+    if (inflateSync(view).toString("utf8") !== "shell") throw new Error("incorrect typed-array view");
+    let rejected = false;
+    try { inflateSync(view.subarray(0, view.length - 1)); } catch { rejected = true; }
+    if (!rejected) throw new Error("accepted a truncated stream");
     const digest = createHash("sha256").update(input).digest("hex");
     const url = new URL("https://example.com/a?b=1");
     return v_flex().child([

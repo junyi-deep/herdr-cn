@@ -24,7 +24,7 @@ rquickjs-sys = { package = "quickjs-jit-sys", version = "=0.12.11", git = "https
 
 [dependencies]
 rustc-hash = "2.1"
-rquickjs-core = { package = "quickjs-jit-core", version = "=0.12.11", git = "https://github.com/longbridge/quickjs-jit", rev = "96593cd7a54440ac060a391b8baea7e9a3cf1393", features = ["jit-abi", "loader"] }
+rquickjs-core = { package = "herdr-cn-jit-abi", path = "cn-abi" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

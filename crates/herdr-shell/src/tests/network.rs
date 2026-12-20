@@ -1018,6 +1018,13 @@ fn websocket_write_rejects_after_the_server_closes(cx: &mut TestAppContext) {
         let mut socket = tungstenite::accept(stream).expect("WebSocket handshake");
         socket.close(None).expect("queue close");
         socket.flush().expect("flush close");
+        // A flushed frame only proves that the server wrote it. Synchronize the
+        // test clock with the real peer before checking the post-close write.
+        socket
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound close handshake");
+        assert!(matches!(socket.read(), Ok(Message::Close(_))));
     });
 
     let source = WEBSOCKET_CLOSED_WRITE_PROBE.replace("__URL__", &format!("ws://{address}/closed"));
