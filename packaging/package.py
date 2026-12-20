@@ -214,14 +214,19 @@ def smoke(app: Path, target: str):
             raise ValueError("hc launcher mismatch")
 
 
-def package(target: str, binary_dir: Path | None = None):
-    os.chdir(ROOT)
-    info = TARGETS[target]
+def require_native_host(target: str):
     mac = target == MAC
     machine = platform.machine().lower()
     if (mac and (sys.platform != "darwin" or machine != "arm64")) or (
             not mac and (sys.platform != "win32" or machine not in ("amd64", "x86_64"))):
         raise RuntimeError(f"{target} requires a matching native build host")
+
+
+def package(target: str, binary_dir: Path | None = None):
+    os.chdir(ROOT)
+    info = TARGETS[target]
+    mac = target == MAC
+    require_native_host(target)
     version_info = metadata()
     DIST.mkdir(exist_ok=True)
     if WORK.exists():

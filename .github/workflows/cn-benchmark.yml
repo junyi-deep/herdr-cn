@@ -1,0 +1,47 @@
+name: CN pipeline rehearsal
+on:
+  push:
+    branches: [codex/cn-pipeline-benchmark]
+    paths:
+      - ".github/workflows/cn-benchmark.yml"
+      - ".github/workflows/native.yml"
+      - "packaging/ci_native.py"
+      - "packaging/native_bundle.py"
+      - "packaging/rehearse.py"
+permissions:
+  contents: read
+jobs:
+  full:
+    uses: ./.github/workflows/native.yml
+    with:
+      benchmark: true
+  upstream:
+    needs: full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 packaging/upstream.py --check-current
+  reuse:
+    needs: upstream
+    uses: ./.github/workflows/native.yml
+    with:
+      benchmark: true
+      replay: true
+  verify:
+    needs: reuse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          pattern: package-*
+          merge-multiple: true
+      - run: python3 packaging/test_release.py
+      - run: python3 packaging/rehearse.py

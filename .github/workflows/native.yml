@@ -5,6 +5,12 @@ on:
       sync:
         type: boolean
         default: false
+      benchmark:
+        type: boolean
+        default: false
+      replay:
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -22,6 +28,19 @@ env:
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
   PYTHONUTF8: "1"
 jobs:
+  pipeline-tests:
+    if: ${{ !inputs.sync }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run the CN pipeline and release gate tests
+        run: |
+          for test in packaging/test_*.py; do
+            python3 "$test"
+          done
   native:
     strategy:
       fail-fast: false
@@ -37,6 +56,7 @@ jobs:
     env:
       TRIPLE: ${{ matrix.triple }}
       PRODUCT: ${{ matrix.name }}
+      MODE: ${{ inputs.replay && 'replay' || inputs.benchmark && 'trial' || github.ref_type == 'tag' && 'release' || 'ci' }}
     steps:
       - name: Preserve repository line endings
         if: runner.os == 'Windows'
@@ -64,29 +84,57 @@ jobs:
       - name: Validate target, Core pin and version
         run: |
           python -c 'import sys,os; sys.path.insert(0,"packaging"); import package as p; assert p.TARGETS[os.environ["PRODUCT"]]["rust"] == os.environ["TRIPLE"]; print(p.metadata())'
+      # Cache bytes are untrusted. Authenticate the manifest via immutable
+      # Actions metadata for this repository, commit, run and attempt.
+      - name: Look up the verified main build
+        id: receipt
+        if: inputs.replay || (github.event_name == 'push' && github.ref_type == 'tag')
+        run: python packaging/ci_native.py select "$MODE"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        id: transport
+        if: steps.receipt.outputs.key != ''
+        with:
+          path: target/cn-native/${{ matrix.name }}
+          key: ${{ steps.receipt.outputs.key }}
+      - name: Verify the exact cache entry and every native binary
+        id: reuse
+        if: steps.receipt.outputs.key != ''
+        env:
+          EXACT_HIT: ${{ steps.transport.outputs.cache-hit }}
+          MATCHED_KEY: ${{ steps.transport.outputs.cache-matched-key }}
+          EXPECTED_KEY: ${{ steps.receipt.outputs.key }}
+          MANIFEST_SHA: ${{ steps.receipt.outputs.digest }}
+        run: python packaging/ci_native.py restore "$MODE"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        if: steps.reuse.outputs.ready != 'true'
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.triple }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        if: steps.reuse.outputs.ready != 'true'
         with:
           version: "0.16.0"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: steps.reuse.outputs.ready != 'true'
         with:
           bun-version: "1.4.5"
       - name: Mod UI and API contract
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           bun install --frozen-lockfile
           bun test scripts/cn-ui.test.ts
       - name: TypeScript API compatibility with the released baseline
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.reuse.outputs.ready != 'true'
         run: bun test scripts/api-lock.test.ts
       - name: Pre-fetch hash-locked Ghostty VT sources
+        if: steps.reuse.outputs.ready != 'true'
         run: python packaging/zig.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: ${{ !inputs.sync }}
+        if: ${{ !inputs.sync && steps.reuse.outputs.ready != 'true' }}
         with:
           key: herdr-cn-${{ matrix.name }}
+          cache-workspace-crates: true
+          env-vars: 'RUST_VERSION CARGO_PROFILE_RELEASE_ HERDR_APP_RELEASE CARGO_TARGET_'
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       - name: Windows tools
@@ -99,20 +147,25 @@ jobs:
             if ($LASTEXITCODE) { throw "Inno Setup install failed" }
           }
       - name: Runtime and update fault-injection tests
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           cargo test --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-runtime/Cargo.toml
           cargo test --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-update/Cargo.toml
       - name: Build report CLI and GPUI host
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           cargo build --release --target "$TRIPLE" --locked --target-dir target --manifest-path crates/herdr-cn-runtime/Cargo.toml --bin herdr-cn-report
           cargo build --release --target "$TRIPLE" --locked -p herdr-app
       - name: Host integration and compatibility tests
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- update::tests:: update_notes::tests:: core_bin::tests:: cn:: windows_path::
-          cargo test --release --target "$TRIPLE" --locked -p herdr-app --test notices --test api_lock
-      - name: Exercise optimized Windows Mod and typed-array bindings
-        if: runner.os == 'Windows'
-        run: cargo test --release --target "$TRIPLE" --locked -p herdr-app --test kitchen_sink
+          tests=(--test notices --test api_lock)
+          if [[ "$RUNNER_OS" == Windows ]]; then tests+=(--test kitchen_sink); fi
+          cargo test --release --target "$TRIPLE" --locked -p herdr-app "${tests[@]}"
+      - name: Keep the exact isolated PTY harness
+        if: runner.os == 'macOS' && steps.reuse.outputs.ready != 'true'
+        run: python packaging/ci_native.py stage-pty
       - name: Package and verify installed artifacts
         env:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_P12 || '' }}
@@ -126,12 +179,31 @@ jobs:
       - name: Exercise an isolated PTY with helpers extracted from the update
         if: runner.os == 'macOS'
         timeout-minutes: 5
-        run: |
-          helpers="$PWD/target/cn-package/verify/Herdr CN.app/Contents/MacOS"
-          export HERDR_CN_TEST_CORE="$helpers/herdr-core" HERDR_CN_TEST_REPORT="$helpers/herdr-cn-report"
-          cargo test --release --target "$TRIPLE" --locked -p herdr-app --bin herdr-app -- --ignored --exact cn::real_tests::isolated_core_pty --nocapture --test-threads=1
+        run: python packaging/ci_native.py test-pty
+      - name: Seal unsigned native inputs for a matching tag
+        id: seal
+        if: >-
+          success() && !inputs.sync && !inputs.replay &&
+          github.event_name == 'push' && github.repository == 'junyi-deep/herdr-cn' &&
+          (github.ref == 'refs/heads/main' || inputs.benchmark)
+        run: python packaging/ci_native.py save "$MODE"
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.seal.outputs.key != ''
+        with:
+          path: target/cn-native/${{ matrix.name }}
+          key: ${{ steps.seal.outputs.key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ !inputs.sync }}
+        if: steps.seal.outputs.key != ''
+        with:
+          name: ${{ steps.seal.outputs.key }}
+          path: target/cn-native/${{ matrix.name }}/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Keep native bundles out of the Cargo cache
+        if: steps.seal.outputs.key != ''
+        run: mv target/cn-native "$RUNNER_TEMP/cn-native"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !inputs.sync && (!inputs.benchmark || inputs.replay) }}
         with:
           name: package-${{ matrix.name }}
           path: dist/
