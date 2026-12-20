@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from urllib.parse import urlencode
 
 import native_bundle
@@ -69,6 +70,26 @@ def receipt(run, target, digest):
     return f"{PREFIX}{run['id']}-{run['run_attempt']}-{target}-{digest}"
 
 
+class MainPending(ValueError):
+    """The matching main run is visible but has not finished."""
+
+
+def wait_for_main(fetch=get):
+    """A simultaneous branch/tag push can start the release before CI finishes."""
+    sha = context("release")
+    started = time.monotonic()
+    while time.monotonic() - started < 7200:
+        try:
+            lookup(sha, None, fetch=fetch)
+            return
+        except MainPending:
+            # One Linux job waits before allocating the two native signers.
+            time.sleep(120)
+        except (ConnectionError, TimeoutError):
+            time.sleep(120)
+    raise TimeoutError("No successful main CI within two hours")
+
+
 def lookup(sha, target, *, replay=None, fetch=get):
     """Select a single run, never combine artifacts from different attempts."""
     branch = "main" if replay is None else BENCH
@@ -77,6 +98,8 @@ def lookup(sha, target, *, replay=None, fetch=get):
         query = urlencode(dict(event="push", branch=branch, head_sha=sha, per_page=10))
         runs = fetch(f"workflows/{workflow}/runs?{query}")["workflow_runs"]
         if not runs:
+            if target is None:
+                raise MainPending("Waiting for the main push run")
             return None
         run = max(runs, key=lambda r: r["id"])
     else:
@@ -94,8 +117,12 @@ def lookup(sha, target, *, replay=None, fetch=get):
             and all(type(run[k]) is int and run[k] > 0 for k in ("id", "run_attempt")),
             "CI run provenance mismatch")
     if replay is None:
+        if run["status"] in {"queued", "in_progress", "requested", "waiting", "pending"} and run["conclusion"] is None:
+            raise MainPending("Main CI has not finished")
         require(run["status"] == "completed" and run["conclusion"] == "success",
                 "Latest CI for this commit has not passed")
+        if target is None:
+            return
     else:
         jobs = fetch(f"runs/{replay}/attempts/{run['run_attempt']}/jobs?per_page=100")
         required = {"full / pipeline-tests", "upstream", *(

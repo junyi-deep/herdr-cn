@@ -1,5 +1,10 @@
 # 验证记录
 
+## 2026-12-21 · 0.3.1 发布准备
+
+- Windows 已通过 12 项 CI 来源和复用测试，包括同时推送分支和标签时，先后收到空列表、排队、运行和成功状态。失败、取消、提交不符和查询超时均被拦截。签名、证书和测试要求保持不变。
+- 仅调整 CN 产品版本、发行说明与流水线，依赖版本不变。上游差异审计仍为 79 个既有文件。正式发布结果以 GitHub Actions 为准。
+
 ## 2026-12-21 · 双平台发布演练
 
 [测试分支 84c5e6a](https://github.com/junyi-deep/herdr-cn/actions/runs/50644243283) 的 8 个作业全部成功。对照为 v0.3.0 的[主分支 CI](https://github.com/junyi-deep/herdr-cn/actions/runs/50633737907) 和[正式发布](https://github.com/junyi-deep/herdr-cn/actions/runs/50635691290)。每段从其首个作业开始到最后一个作业结束，包含段内等待。两端并发，平台时间不能相加。

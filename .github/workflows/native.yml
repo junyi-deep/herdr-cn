@@ -31,17 +31,23 @@ jobs:
   pipeline-tests:
     if: ${{ !inputs.sync }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Run the CN pipeline and release gate tests
+        timeout-minutes: 10
         run: |
           for test in packaging/test_*.py; do
             python3 "$test"
           done
+      - name: Require successful main CI before allocating release runners
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: python3 -c 'import sys; sys.path.insert(0, "packaging"); import ci_native; ci_native.wait_for_main()'
   native:
+    needs: pipeline-tests
+    if: ${{ !cancelled() && (inputs.sync || needs.pipeline-tests.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:

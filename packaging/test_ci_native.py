@@ -77,6 +77,23 @@ class NativeReceiptTest(unittest.TestCase):
         self.assertIsNone(self.lookup(self.win, {**self.mac, "expired": True}))
         self.assertIsNone(self.lookup({**self.win, "expired": True}, self.mac))
 
+    def test_tag_waits_for_same_commit_and_does_not_accept_failed_or_foreign_ci(self):
+        def runs(**change):
+            return {"workflow_runs": [dict(self.run_info, **change)]}
+
+        fetch = Mock(side_effect=[{"workflow_runs": []}, runs(status="queued", conclusion=None),
+                                  runs(status="in_progress", conclusion=None), runs()])
+        with patch.object(ci.time, "sleep") as sleep:
+            ci.wait_for_main(fetch)
+        self.assertEqual(sleep.call_count, 3)
+        for bad in (runs(conclusion="failure"), runs(conclusion="cancelled"), runs(head_sha="c" * 40)):
+            with patch.object(ci.time, "sleep") as sleep, self.assertRaises(ValueError):
+                ci.wait_for_main(Mock(return_value=bad))
+            sleep.assert_not_called()
+        with patch.object(ci.time, "monotonic", side_effect=[0, 0, 7201]), patch.object(ci.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                ci.wait_for_main(Mock(side_effect=ConnectionError()))
+
     def test_reject_untrusted_or_unsuccessful_run_even_with_older_success(self):
         previous = {**self.run_info, "id": 52}
         for change in (

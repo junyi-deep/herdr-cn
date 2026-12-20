@@ -127,6 +127,8 @@ cargo run --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example p
 
 ### 同一提交的原生产物复用
 
+如需推送后直接离开，先在 main 的版本提交上执行 `just -f cn.just release-check`，核对提交并创建对应的注释标签。用 `git push --atomic --no-follow-tags origin HEAD:refs/heads/main refs/tags/vX.Y.Z` 同时推送两者，替换示例标签为实际版本。远端发布流程会先等待同一提交的 main 推送 CI 成功，再分配原生打包运行器。查询超时、结果失败或来源不匹配都会停止发布。该方式不执行本地发布后回验，可另行执行 `verify-release`。
+
 - 主分支推送经过完整构建、测试、打包和安装验证。两个平台各自保留签名前的必要二进制和清单，并向 GitHub Actions 上传包含清单摘要的回执。回执保留 7 天。发布私钥仅进入正式发布的对应步骤。
 - 标签流程先检查上游。只有同仓库、同一提交、主分支最新成功的推送 CI、同一次运行和尝试、两端回执齐全时才选择缓存。通过 [GitHub Actions 产物元数据](https://docs.github.com/en/rest/actions/artifacts) 取得预期摘要，单独校验缓存键、清单、目标架构、配置、文件集合、大小和 SHA-256。缺少回执或未命中时完整重建，命中但内容不符则停止。须保护 main、发布标签和能写入其缓存的工作流。上游试合并通过 [cache-mode](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode) 禁用缓存访问。
 - 命中后仍下载并核验官方 Core，重新执行平台签名或明确记录未签名状态、打包、安装和解压比对。macOS 使用同一构建的测试程序对解压出的组件重跑隔离 PTY。最终发布仍校验两端元数据并签署更新清单与校验表。
