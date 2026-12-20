@@ -176,8 +176,28 @@ class NativeReceiptTest(unittest.TestCase):
         self.origin("cn-benchmark", "refs/heads/" + ci.BENCH)
         record = {**run_record(ci.BENCH, "cn-benchmark"), "status": "in_progress", "conclusion": None}
         items = [artifact(record, t) for t in (MAC, WIN)]
-        fetch = Mock(side_effect=[record, {"total_count": 2, "artifacts": items}])
-        self.assertEqual(ci.lookup(SHA, WIN, replay=53, fetch=fetch), (self.key, DIGEST))
+        checks = [dict(name=n, run_id=53, run_attempt=2, head_sha=SHA, status="completed", conclusion="success")
+                  for n in ("full / pipeline-tests", "upstream",
+                            "full / native (windows-amd64, windows-2022, x86_64-pc-windows-msvc)",
+                            "full / native (macos-arm64, macos-15, aarch64-apple-darwin)")]
+
+        def replay(run, jobs):
+            fetch = Mock(side_effect=[run, {"total_count": len(jobs), "jobs": jobs},
+                                      {"total_count": 2, "artifacts": items}])
+            return ci.lookup(SHA, WIN, replay=53, fetch=fetch)
+
+        for state in ("queued", "in_progress"):
+            current = dict(record, status=state)
+            self.assertEqual(replay(current, checks), (self.key, DIGEST))
+            for bad in ({"conclusion": "failure"}, {"head_sha": "f" * 40}, {"run_attempt": 1},
+                        {"run_id": 1}, {"status": "queued"}, {"name": "upstream"}):
+                with self.subTest(state=state, bad=bad), self.assertRaises(ValueError):
+                    replay(current, checks[:-1] + [dict(checks[-1], **bad)])
+            with self.assertRaises(ValueError):
+                replay(current, checks[:-1])
+        for change in ({"status": "completed"}, {"run_attempt": 1}, {"conclusion": "cancelled"}):
+            with self.assertRaises(ValueError):
+                replay(dict(record, **change), checks)
         with self.assertRaises(ValueError):
             ci.lookup(SHA, WIN, replay=54, fetch=Mock(return_value=record))
         with patch.object(ci, "lookup", return_value=None), self.assertRaises(RuntimeError):

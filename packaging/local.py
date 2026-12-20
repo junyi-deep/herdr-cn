@@ -61,7 +61,7 @@ def tests(env, scratch: Path, fast: bool, serial: bool):
     session = "test-" + secrets.token_hex(8)
     socket = rf"\\.\pipe\herdr-{session}.sock" if os.name == "nt" else str(scratch / "test.sock")
     env = dict(env, HERDR_CN_HOME=str(scratch / "home"), HERDR_TEST_TMPDIR=str(scratch),
-               HC_SESSION=session, HC_SOCKET=socket)
+               HC_SESSION=session, HC_SOCKET=socket, HC_TEST_ISOLATED="1")
     if os.name == "nt":
         # Shell dependency fixtures can exceed MAX_PATH. Never edit global Git config.
         n = int(env.get("GIT_CONFIG_COUNT") or 0)
@@ -116,12 +116,15 @@ def tests(env, scratch: Path, fast: bool, serial: bool):
         raise failures[0]
 
 
-def build(env) -> dict[str, Path]:
+def build(env, *, binaries_needed=True) -> dict[str, Path]:
     run(env, sys.executable, "packaging/zig.py")
     # The test profile can also produce debug/herdr-app. Take only the executables
     # Cargo selected for this build, including when it reports them as fresh.
     binaries = {}
     for args in (("--manifest-path", RUNTIME, "--bin", "herdr-cn-report"), ("-p", "herdr-app")):
+        if not binaries_needed:
+            run(env, "cargo", "build", "--locked", *args)
+            continue
         output = run(env, "cargo", "build", "--locked", "--message-format=json-render-diagnostics",
                      *args, capture=True)
         for line in output.splitlines():
@@ -246,7 +249,7 @@ def main(argv=None):
                 tests(env, Path(tmp), args.command == "test-fast", getattr(args, "serial", False))
             return
         if args.command == "build":
-            build(env)
+            build(env, binaries_needed=False)
             return
         product = native_target()
         root = dev_root(product)

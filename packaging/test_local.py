@@ -44,6 +44,7 @@ class LocalTest(unittest.TestCase):
             self.assertEqual(Path(env["CARGO_TARGET_DIR"]), self.target)
             self.assertNotEqual(env["HC_SOCKET"], "daily.sock")
             self.assertTrue(env["HC_SESSION"].startswith("test-"))
+            self.assertEqual(env["HC_TEST_ISOLATED"], "1")
             self.assertEqual(env["HERDR_APP_NO_UPDATE"], "1")
             self.assertNotEqual(env["HERDR_CN_HOME"], "daily")
             self.assertFalse(Path(env["HERDR_TEST_TMPDIR"]).exists())
@@ -102,6 +103,15 @@ class LocalTest(unittest.TestCase):
             self.assertEqual(call.args[0]["CARGO_TARGET_DIR"], str(self.target))
             self.assertEqual(call.args[1:4], ("cargo", "build", "--locked"))
             self.assertNotIn("--release", call.args)
+
+    def test_build_only_uses_the_same_locked_targets_without_capturing_artifacts(self):
+        local.main(["build"])
+        calls = self.run_command.call_args_list
+        self.assertEqual([c.args[1:] for c in calls[1:]], [
+            ("cargo", "build", "--locked", "--manifest-path", local.RUNTIME, "--bin", "herdr-cn-report"),
+            ("cargo", "build", "--locked", "-p", "herdr-app"),
+        ])
+        self.assertTrue(all(c.args[0]["CARGO_TARGET_DIR"] == str(self.target) for c in calls))
 
     def test_bad_explicit_archive_fails_before_any_build_download_or_execution(self):
         archive = self.root / "invalid.zip"

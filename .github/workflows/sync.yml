@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A trial merge may execute code from a new upstream commit on the default branch.
+cache-mode: none
 jobs:
   inspect:
     runs-on: ubuntu-24.04

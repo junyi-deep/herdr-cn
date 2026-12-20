@@ -81,7 +81,11 @@ def lookup(sha, target, *, replay=None, fetch=get):
         run = max(runs, key=lambda r: r["id"])
     else:
         run = fetch(f"runs/{replay}")
-        require(run["id"] == replay and run["status"] == "in_progress", "Not the rehearsal run")
+        # A queued matrix sibling can leave the whole run "queued" even while
+        # this job is executing. Check its completed dependencies independently.
+        require(run["id"] == replay and run["status"] in ("queued", "in_progress")
+                and run["conclusion"] is None and run["run_attempt"] == int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                "Not the current rehearsal attempt")
 
     require(run["path"] == f".github/workflows/{workflow}" and run["event"] == "push"
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
@@ -92,6 +96,19 @@ def lookup(sha, target, *, replay=None, fetch=get):
     if replay is None:
         require(run["status"] == "completed" and run["conclusion"] == "success",
                 "Latest CI for this commit has not passed")
+    else:
+        jobs = fetch(f"runs/{replay}/attempts/{run['run_attempt']}/jobs?per_page=100")
+        required = {"full / pipeline-tests", "upstream", *(
+            f"full / native ({name}, {runner}, {package.TARGETS[name]['rust']})"
+            for name, runner in ((package.MAC, "macos-15"), (package.WIN, "windows-2022"))
+        )}
+        checks = [job for job in jobs["jobs"] if job["name"] in required]
+        require(jobs["total_count"] == len(jobs["jobs"]) and len(checks) == len(required)
+                and {j["name"] for j in checks} == required
+                and all(j["run_id"] == replay and j["run_attempt"] == run["run_attempt"]
+                        and j["head_sha"] == sha and j["status"] == "completed"
+                        and j["conclusion"] == "success" for j in checks),
+                "Rehearsal prerequisites have not all passed")
 
     response = fetch(f"runs/{run['id']}/artifacts?per_page=100")
     require(response["total_count"] == len(response["artifacts"]), "Incomplete artifact listing")
