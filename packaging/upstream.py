@@ -7,6 +7,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import cn_patches
+
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "target/upstream"
 CONTRACT = "schema/hc.openrpc.json"
@@ -156,6 +158,10 @@ def main(check_current=False):
     if release_diff:
         summarize("- Core HEAD 与随包版本的 OpenRPC 存在差异，升级前审阅 `core-release-schema.diff`。")
     trial_merge(app_old, app_tip)
+    # The worktree now includes the entire candidate. Count only changes to
+    # files in that upstream commit, using a separate, disposable Git index.
+    count = cn_patches.audit(ROOT, ROOT, app_tip, REPORT / "cn-patches.txt")
+    summarize(f"- CN 定制涉及 {count} 个受检查的上游源文件，详见 `cn-patches.txt`。")
     manifest = core_manifest()
     if manifest["version"] != core["version"]:
         version_key(manifest["version"])

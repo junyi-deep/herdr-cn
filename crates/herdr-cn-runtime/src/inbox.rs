@@ -12,7 +12,12 @@ pub fn validate_report(d: &Value) -> Result<()> {
         d.to_string().len() as u64 <= MAX_REPORT,
         "回报过长 / Report exceeds 256 KiB"
     );
-    ensure!(required(d, "id")?.len() <= 128, "ID too long");
+    let id = required(d, "id")?;
+    // MCP keys include the whole member handle, which may be 64 CJK characters.
+    ensure!(
+        id.len() <= 128 || (d.get("mcp_team").is_some() && id.chars().count() <= 128),
+        "ID too long"
+    );
     Uuid::parse_str(required(d, "message")?)?;
     if let Some(session) = d["session"].as_str() {
         Uuid::parse_str(session)?;
@@ -27,6 +32,10 @@ pub fn validate_report(d: &Value) -> Result<()> {
             if field(d, "kind") == "result" {
                 required(d, "artifacts")?;
             }
+        }
+        "question" if d.get("questions").is_some() => {
+            let data = crate::questions::checked(&d["questions"])?;
+            ensure!(data[0]["question"] == d["body"], "Invalid question body");
         }
         "question" | "progress" | "error" | "changes" => {}
         _ => bail!("回报类型无效 / Unsupported report kind"),
@@ -63,9 +72,32 @@ pub fn import(db: &mut Connection, root: &Path) -> Result<()> {
         let msg = field(&doc, "message");
         let key = field(&doc, "id");
         let mut tx = db.transaction()?;
+        // Never let a misaddressed tool call insert a report or error event
+        // in a different user's team, even when it knows a valid message ID.
+        if doc.get("mcp_team").is_some()
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND mission=? AND owner=?
+                AND recipient=? AND kind='message' AND task=?)",
+                params![
+                    msg,
+                    field(&doc, "mcp_team"),
+                    field(&doc, "route"),
+                    field(&doc, "member"),
+                    TEAM_NOTE
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            tx.commit()?;
+            fs::remove_file(path)?;
+            continue;
+        }
+        // A surviving terminal can still call the reporter after its team
+        // was deleted. Do not put those payloads back into the database.
         if tx.execute(
-            "INSERT OR IGNORE INTO reports VALUES(?,?,?,?, '')",
-            params![key, msg, now(), doc.to_string()],
+            "INSERT OR IGNORE INTO reports SELECT ?1,?2,?3,?4,''
+             WHERE ?5 OR EXISTS (SELECT 1 FROM messages WHERE id=?2)",
+            params![key, msg, now(), doc.to_string(), doc.get("route").is_none()],
         )? == 1
         {
             let mut savepoint = tx.savepoint()?;
@@ -130,6 +162,17 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
     let sender = required(&msg, "recipient")?;
     let note = field(&msg, "kind") == "message";
     let mut m = load(db, mission)?;
+    if d.get("mcp_team").is_some() {
+        ensure!(
+            !m.space.is_empty()
+                && m.id == required(d, "mcp_team")?
+                && target.permission != crate::Permission::Inherit
+                && note
+                && matches!(kind, "message" | "question")
+                && field(d, "to") != "*",
+            "协作消息不属于当前小队 / Invalid team tool route"
+        );
+    }
     ensure!(
         target.ownership == owner
             && target.mission == mission
@@ -148,6 +191,10 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
             "角色会话不匹配 / Role session mismatch"
         );
         crate::teams::validate_route(db, &m, &target)?;
+        ensure!(
+            !crate::team_lifecycle::unavailable(db, &m, sender)?,
+            "角色已离线 / Role is offline"
+        );
     } else if !note {
         let t = m.task(task)?;
         ensure!(
@@ -198,7 +245,8 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
                     return route(db, &m, task, sender, to, body, key);
                 }
             }
-            "question" | "progress" | "error" => {}
+            "question" => return crate::questions::record(db, &msg, d),
+            "progress" | "error" => {}
             _ => bail!("不支持的角色消息 / Invalid role message"),
         }
         post(

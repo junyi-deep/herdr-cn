@@ -1,6 +1,34 @@
-//! A team occupies one normal mod pane. Only the visible member uses a native
-//! terminal view. Neither closing that view nor restoring a layout runs a CLI.
+//! A team occupies one normal mod pane. Only the visible group uses native
+//! terminal views. Neither closing those views nor restoring a layout runs a CLI.
+#[path = "team_events.rs"]
+mod team_events;
+#[path = "team_layout.rs"]
+mod team_layout;
+#[path = "team_panes.rs"]
+mod team_panes;
 use super::{AppWindow, Content, Kind, Node, Value, json, model};
+use std::collections::HashMap;
+pub(super) use team_layout::owner_pane;
+pub(super) use team_panes::ShellLaunch;
+
+/// Ephemeral projection only. Team membership, routes and layout remain
+/// authoritative in the runtime. Never serialize this with the native tabs.
+#[derive(Default)]
+pub(super) struct WindowState {
+    pub(super) routes: HashMap<String, TeamRoute>,
+    pub(super) dividers: super::team_dividers::TeamDividers,
+    zoom: HashMap<String, String>,
+    watches: HashMap<String, Vec<team_panes::SeatWatch>>,
+    revision: u64,
+    #[cfg(target_os = "macos")]
+    locale: bool,
+}
+
+// The team mod draws its own navigation. Only verified terminal leaves
+// inside the projection use the native pane frame.
+pub(super) fn owns_frame(content: &Content) -> bool {
+    matches!(content, Content::Mod { name, .. } if name == "herdr-cn" || name == "#cn-wait")
+}
 
 fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
     let Content::Mod { name, props } = node.content()? else {
@@ -15,22 +43,94 @@ fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
         .then_some(props)
 }
 
+pub(super) fn check_open(name: &str, props: &Value) -> Result<(), String> {
+    if name == "herdr-cn"
+        && props["page"] == "team"
+        && let Some(id) = props["team"].as_str()
+        && crate::cn::deleted_team(id).is_some()
+    {
+        return Err("小队已删除 / Team deleted".into());
+    }
+    Ok(())
+}
+
+// Apply a committed deletion to all matching panes, including stale layouts
+// read back from Core. Never close a tab via the terminal lifecycle commands.
+pub(super) fn prune_deleted(
+    model: &mut model::Model,
+    deleted: impl Fn(&str) -> Option<(String, String)>,
+) -> bool {
+    let mut panes = vec![];
+    for space in &model.spaces {
+        for tab in &space.tabs {
+            for node in tab.root.panes() {
+                if let Some(p) = scope(space, node)
+                    && let Some((owner, project)) = p["team"].as_str().and_then(&deleted)
+                    && owner == space.id
+                    && p["project"] == project
+                {
+                    panes.push((space.id.clone(), tab.id.clone(), node.id.clone()));
+                }
+            }
+        }
+    }
+    for (id, tab, pane) in &panes {
+        let Some(space) = model.space(id) else {
+            continue;
+        };
+        // Removing the last pane would close the workspace. Reuse its slot
+        // with fresh create props and no stale role or origin.
+        if space.tabs.len() == 1 && space.tabs[0].root.panes().len() == 1 {
+            let props = json!({"page":"create","space":id,"project":space.folder});
+            if let Some(tab) = model.tab_mut(tab)
+                && let Some(node) = tab.root.find_mut(pane)
+            {
+                node.kind = Kind::Block {
+                    content: Content::Mod {
+                        name: "herdr-cn".into(),
+                        props,
+                    },
+                };
+                tab.name = crate::cn::tr("New team");
+                tab.settled = None;
+            }
+        } else {
+            model.remove_pane(pane);
+        }
+    }
+    !panes.is_empty()
+}
+
 pub(super) fn role_terminal(record: &Value) -> bool {
     record["labels"]["herdr-cn.task"] == "@team"
 }
 
 /// Pin the membership verified at selection time. The Core can reuse a short
 /// address, and changing a label need not produce a terminal status change.
+#[derive(Clone, PartialEq)]
 pub(super) struct TeamRoute {
+    split: Option<team_layout::TeamSplit>,
     owner: String,
     member: String,
     agent: String,
+    name: String,
 }
 
 impl TeamRoute {
+    pub(super) fn resolve(
+        snapshot: &Value, addr: &str, props: &Value, core: &Value,
+        live: &std::collections::HashMap<String, Value>,
+    ) -> Option<Self> {
+        let mut route = Self::from_snapshot(snapshot, addr)?;
+        if !route.matches(live.get(addr)?, props, core) {
+            return None;
+        }
+        route.split = team_layout::TeamSplit::resolve(snapshot, &route.member, props, core, live);
+        Some(route)
+    }
+
     pub(super) fn from_snapshot(snapshot: &Value, addr: &str) -> Option<Self> {
-        let digits = addr.strip_prefix('t')?;
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        if !herdr_cn_runtime::is_local_terminal(addr) {
             return None;
         }
         let mut sessions = snapshot["conversations"]
@@ -45,19 +145,41 @@ impl TeamRoute {
         let role = snapshot["team"]["crew"]["members"]
             .as_array()?
             .iter()
-            .find(|v| v["id"] == member)?;
+            .find(|v| v["id"] == member)
+            .unwrap_or(&Value::Null);
+        let shell = session["local_shell"] == true;
+        let name = role["display_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(member);
+        let name = if shell {
+            crate::cn::tr("Terminal")
+        } else {
+            name.to_owned()
+        };
         Some(Self {
+            split: None,
             owner: session["owner"]
                 .as_str()
                 .filter(|s| !s.is_empty())?
                 .to_owned(),
             member: member.to_owned(),
-            agent: role["agent"].as_str().filter(|s| !s.is_empty())?.to_owned(),
+            agent: if shell {
+                "@shell".into()
+            } else {
+                role["agent"].as_str().filter(|s| !s.is_empty())?.to_owned()
+            },
+            name,
         })
     }
 
     fn matches(&self, record: &Value, team: &Value, core: &Value) -> bool {
         let labels = &record["labels"];
+        if self.agent == "@shell" {
+            return team_panes::local_shell(record, team, core)
+                && labels["herdr-cn.slot-owner"] == self.owner
+                && labels["herdr-cn.slot"] == self.member;
+        }
         record["state"] == "live"
             && role_terminal(record)
             && core.as_str().is_some_and(|s| !s.is_empty())
@@ -128,6 +250,57 @@ impl AppWindow {
         Some(json!({"space":space,"tab":tab,"pane":pane}))
     }
 
+    // tab.new returns no pane to a mod. Resolve the destination as part of
+    // opening the tab, never by issuing terminal.show on an implicit focus.
+    // The transient target stays outside the props saved to the layout.
+    pub(super) fn select_team_view(
+        &mut self,
+        opened: &Value,
+        props: &Value,
+        target: &Value,
+    ) -> Result<(), String> {
+        let changed = || "角色会话已变更 / Role session changed".to_string();
+        let pane = opened["pane"].as_str().ok_or_else(changed)?;
+        let space = self.model.space_of(pane).ok_or_else(changed)?;
+        let visible = self
+            .model
+            .tab_of(pane)
+            .and_then(|t| t.root.find(pane))
+            .and_then(|n| scope(space, n))
+            .ok_or_else(changed)?;
+        if ["space", "project", "team"]
+            .iter()
+            .any(|k| visible[*k] != props[*k])
+        {
+            return Err(changed());
+        }
+        self.teams.watches.remove(pane);
+        if target == "feed" {
+            self.swapped.remove(pane);
+            self.teams.routes.remove(pane);
+        } else {
+            let address = target["terminal"].as_str().ok_or_else(changed)?;
+            let route = self.team_terminal(pane, address)?;
+            if target["member"] != route.member || target["owner"] != route.owner {
+                return Err(changed());
+            }
+            self.teams.routes.insert(pane.to_owned(), route);
+            self.swapped.insert(pane.to_owned(), address.to_owned());
+        }
+        self.focused_pane = None;
+        Ok(())
+    }
+
+    pub(super) fn restore_team_proportions(&mut self, space: &str, project: &str, team: &str) {
+        let Some(workspace) = self.model.space(space) else { return };
+        self.teams.dividers.retain(|pane| {
+            let props = workspace.tabs.iter()
+                .find_map(|tab| tab.root.find(pane))
+                .and_then(|node| scope(workspace, node));
+            !props.is_some_and(|p| p["team"] == team && p["project"] == project)
+        });
+    }
+
     pub(super) fn team_views(&self) -> Value {
         let mut views = vec![];
         for s in &self.model.spaces {
@@ -144,6 +317,7 @@ impl AppWindow {
                     }
                     views.push(json!({"space":s.id,"tab":tab.id,"pane":n.id,"page":props["page"],
                         "id":props["team"],"project":props["project"],"terminal":self.swapped.get(&n.id),
+                        "shells":self.team_shells(props),
                         "active":self.model.active.as_ref()==Some(&s.id) && s.active.as_ref()==Some(&tab.id)
                             && tab.focused_pane().as_ref()==Some(&n.id)}));
                 }
@@ -161,27 +335,26 @@ impl AppWindow {
             .and_then(|tab| tab.root.find(pane))
             .and_then(|n| scope(space, n))
             .ok_or_else(invalid)?;
-        let record = self.live.get(addr).ok_or_else(invalid)?;
-        let snapshot = crate::cn::call(
+        self.live.get(addr).ok_or_else(invalid)?;
+        let mut snapshot = crate::cn::call(
             json!({"op":"team_snapshot","space":space.id,
             "project":p["project"],"id":p["team"],"size":1}),
             false,
         )?;
-        let route = TeamRoute::from_snapshot(&snapshot, addr).ok_or_else(invalid)?;
-        if !route.matches(record, p, &self.core.hello["core"]["id"]) {
-            return Err(invalid());
-        }
-        Ok(route)
+        team_panes::project_shells(&mut snapshot, self.team_shells(p));
+        TeamRoute::resolve(&snapshot, addr, p, &self.core.hello["core"]["id"], &self.live)
+            .ok_or_else(invalid)
     }
 
     pub(super) fn retain_terminal_views(&mut self) -> bool {
+        let mut changed = false;
         let model = &self.model;
         let before = self.swapped.len();
         self.swapped.retain(|pane, addr| {
             let Some(record) = self.live.get(addr) else {
                 return false;
             };
-            let Some(route) = self.team_routes.get(pane) else {
+            let Some(route) = self.teams.routes.get_mut(pane) else {
                 return !role_terminal(record) && model.address_of(pane).is_some();
             };
             let Some(space) = model.space_of(pane) else {
@@ -194,18 +367,105 @@ impl AppWindow {
             else {
                 return false;
             };
-            route.matches(record, props, &self.core.hello["core"]["id"])
+            let core = &self.core.hello["core"]["id"];
+            if let Some(split) = route.split.as_mut() {
+                changed |= split.prune(props, core, &self.live);
+            }
+            route.matches(record, props, core)
         });
         if self
             .focused_pane
             .as_ref()
-            .is_some_and(|p| self.team_routes.contains_key(p) && !self.swapped.contains_key(p))
+            .is_some_and(|p| self.teams.routes.contains_key(p) && !self.swapped.contains_key(p))
         {
             self.focused_pane = None;
         }
-        self.team_routes
+        self.teams
+            .routes
             .retain(|pane, _| self.swapped.contains_key(pane));
-        self.swapped.len() != before
+        self.teams
+            .dividers
+            .retain(|pane| model.tab_of(pane).is_some());
+        self.teams.zoom.retain(|pane, addr| {
+            self.swapped.get(pane) == Some(addr)
+                && self.teams.routes.get(pane).is_some_and(|r| r.split.is_some())
+        });
+        changed || self.swapped.len() != before
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+    use crate::{
+        layout::Axis,
+        model::{Model, Tab},
+    };
+
+    fn pane(pane: &str, id: &str) -> Node {
+        Node::block(
+            pane,
+            Content::Mod {
+                name: "herdr-cn".into(),
+                props: json!({"page":"team","space":"s","project":"local","team":id,"origin":"old"}),
+            },
+        )
+    }
+
+    fn deleted(id: &str) -> Option<(String, String)> {
+        (id == "gone").then(|| ("s".into(), "local".into()))
+    }
+
+    #[test]
+    fn removes_only_matching_views_and_preserves_split_terminals_and_focus() {
+        let mut model = Model::default();
+        model.add_space("s", "", "local", Tab::new("tb1", "", "shell", "t2"));
+        assert!(model.split_with("shell", Axis::Row, pane("p1", "gone")));
+        model.add_tab("s", Tab::with_pane("tb2", "same", pane("p2", "keep")));
+        model.add_tab("s", Tab::with_pane("tb3", "same", pane("p3", "gone")));
+        assert!(prune_deleted(&mut model, deleted));
+        assert_eq!(model.active_tab().unwrap().id, "tb2");
+        assert_eq!(
+            model.tab("tb1").unwrap().focused_pane().as_deref(),
+            Some("shell")
+        );
+        assert_eq!(model.pane_of("t2").as_deref(), Some("shell"));
+        assert_eq!(model.tabs().count(), 2);
+        assert!(!prune_deleted(&mut model, deleted));
+    }
+
+    #[test]
+    fn last_slot_is_reused_only_on_positive_local_deletion_evidence() {
+        let mut model = Model::default();
+        model.add_space(
+            "s",
+            "",
+            "local",
+            Tab::with_pane("tb", "last", pane("p", "gone")),
+        );
+        assert!(!prune_deleted(&mut model, |_| None));
+        assert!(!prune_deleted(&mut model, |_| Some((
+            "other".into(),
+            "local".into()
+        ))));
+        assert!(!prune_deleted(&mut model, |_| Some((
+            "s".into(),
+            "elsewhere".into()
+        ))));
+        model.space_mut("s").unwrap().machine = Some("vm".into());
+        assert!(!prune_deleted(&mut model, deleted));
+        model.space_mut("s").unwrap().machine = None;
+        assert!(prune_deleted(&mut model, deleted));
+        let tab = model.active_tab().unwrap();
+        assert_eq!(tab.id, "tb");
+        let Content::Mod { props, .. } = tab.root.find("p").unwrap().content().unwrap() else {
+            panic!("expected a new team page")
+        };
+        assert_eq!(
+            props,
+            &json!({"page":"create","space":"s","project":"local"})
+        );
+        assert!(model.recent.is_empty());
     }
 }
 
@@ -231,7 +491,10 @@ fn member_view_rejects_recycled_terminals() {
         assert!(!route.matches(&other, &team, &json!("c")));
     }
     assert!(TeamRoute::from_snapshot(&snapshot, "t1").is_none());
-    for invalid in ["", "remote/t2", "t", "tab"] {
+    snapshot["conversations"][0]["terminal"] = json!("t1b");
+    let route = TeamRoute::from_snapshot(&snapshot, "t1b").unwrap();
+    assert!(route.matches(&record, &team, &json!("c")));
+    for invalid in ["", "remote/t2", "remote/t1b", "t", "tab", "t1a"] {
         snapshot["conversations"][0]["terminal"] = json!(invalid);
         assert!(TeamRoute::from_snapshot(&snapshot, invalid).is_none());
     }

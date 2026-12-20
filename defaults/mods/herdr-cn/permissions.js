@@ -1,0 +1,250 @@
+import { cn, run } from "herdr";
+import { svg } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { row, column, text, label, button, values, actions as footer } from "./controls.js";
+import { picker } from "./members.js";
+
+const levels = {
+  inherit:["Inherit from agent","Use each CLI’s own permission settings.","shield","accent"],
+  collaboration:["Collaboration","Preapprove only this team’s MCP messaging tools. Each CLI still controls files, commands and folder trust.","shield-check","done"],
+  full:["Full access","New roles may run commands without approval. Codex also runs outside its sandbox. Organization policies still apply.","shield-alert","blocked"],
+};
+const actions = {
+  team_create:"Grant full access and create",
+  team_add:"Grant full access and add",
+  team_retry:"Grant full access and restart",
+};
+
+export function permissionSummary(t,team) {
+  const level = team.permission ?? "inherit";
+  const [name,description] = levels[level] ?? levels.inherit;
+  return column().gap(4)
+    .child(row().gap(8).child(label(t,t.l("Team permissions")))
+      .child(text(t.l(name),level==="full" ? t.blocked:t.foreground,12).font_medium().tooltip(t.l(description))))
+    .child(label(t,t.l("New roles use this default. Retries keep the role’s permissions.")));
+}
+
+function permissionReview(t,level,heading) {
+  const [,info,icon,color]=levels[level];
+  const ink=t[color], danger=level==="full";
+  return column().gap(8).p(12).rounded(10).border_1()
+    .border_color(danger?ink.slice(0,7)+"55":t.border)
+    .bg(danger?ink.slice(0,7)+"09":t.hover)
+    .child(h_flex().w_full().items_start().gap(6)
+      .child(svg("mods/herdr-cn/"+icon+".svg").size(16).mt(2).flex_none().text_color(ink))
+      .child(text(heading,danger?ink:t.foreground,13).flex_1().font_semibold().whitespace_normal()))
+    .child(text(t.l(info),t.foreground,12).whitespace_normal());
+}
+
+export const currentPermission = (team,role) => role?.permission ?? team.permission ?? "inherit";
+const canReplace = role => !!role.owner && (["failed","exited"].includes(role.status) ||
+  (["idle","done","unreported"].includes(role.status) && !!role.terminal));
+const matchesView = (r,pane) => cn({op:"team_views"}).some(v => v.active && v.page==="team" &&
+  v.pane===pane && v.id===r.id && v.space===r.space && v.project===r.project);
+
+function memberDraft(form) {
+  const member = form?.rows[0];
+  return member && JSON.stringify([member.agent,member.avatar,values(member.input)]);
+}
+
+export const permissions = {
+  permissionMenu(t,member,role,all=false) {
+    const {l} = t, team = this.data.team;
+    const id = all ? "team-permission" : role ? "permission-"+member.id : "permission";
+    const current = all ? currentPermission(team) : role ? currentPermission(team,role) : this.permission;
+    const mixed = all && team.crew.members.some(p=>currentPermission(team,this.role(p.id))!==current);
+    const open = this.menu===id;
+    const option = (key,trigger) => {
+      const [name,info,icon,color] = levels[key];
+      const selected = key===current && !mixed;
+      const caption = trigger && mixed ? l("Mixed") : l(name);
+      const title = (all ? l("Apply to all roles")+" · " : role ? "@"+member.id+" · " : "")+caption+
+        (trigger && mixed ? "" : " · "+l(info));
+      return button(t,trigger ? id : id+"-"+key,caption,() => {
+        if (trigger) {
+          this.menu = open ? null : id;
+          this.review = null;
+          return;
+        }
+        this.menu = null;
+        if (selected) return;
+        this.error = "";
+        this.review = null;
+        if (all) this.reviewTeam(team,key);
+        else if (role) this.reviewPermission(team,member,role,key);
+        else this.permission = key;
+      },trigger ? "" : selected ? "on" : "plain",trigger && mixed ? "shield" : icon,title,trigger && mixed ? t.muted : t[color])
+        .w_full().flex_none().justify_start().text_color(trigger && mixed?t.muted:key==="full"?t.blocked:t.foreground)
+        .when((role || all) && trigger,el=>el.h(26).px(6).gap(4).rounded(8).text_size(11.5))
+        .when(trigger && open,el=>el.border_color(t.accent).bg(t.selected))
+        .when(!trigger,el=>el.px(8).h(32).rounded(8))
+        .when(!trigger,el=>el.aria_selected(selected))
+        .when(trigger || selected,el=>el.child(h_flex().flex_1())
+          .child(svg("mods/workspace-chrome/"+(trigger ? "chevron-down" : "check")+".svg").size(14).flex_none()));
+    };
+    const trigger = h_flex().w_full().child(option(current,true));
+    const menuWidth = t.en ? 198 : 152;
+    return h_flex().w(role || all ? (t.en ? 157:113) : menuWidth).max_w_full().flex_none()
+      .child(picker(this,t,id,trigger,()=>column().gap(2).children(Object.keys(levels).map(key=>option(key,false))),menuWidth));
+  },
+
+  permissionPicker(t) {
+    const {l} = t, current = this.permission;
+    return column().gap(6)
+      .child(row().gap(8)
+        .child(label(t,l("Team permissions")))
+        .child(this.permissionMenu(t)))
+      .when(!this.review,el => el.child(text(l(levels[current][1]),current==="full" ? t.blocked:t.muted,12)))
+      .when(!!this.review,el => el.child(this.fullConfirmation(t,review => this.create(review))));
+  },
+
+  teamRoster(team) {
+    return team.crew.members.map(p=>{
+      const role = this.role(p.id);
+      return {member:p.id,owner:role.owner,permission:currentPermission(team,role),
+        expected_status:role.status,terminal:role.terminal};
+    });
+  },
+
+  reviewTeam(team,permission) {
+    const roster = this.teamRoster(team);
+    const changed = roster.filter(r=>r.permission!==permission);
+    const blocked = changed.filter(r=>!canReplace(this.role(r.member)));
+    if (blocked.length) return this.fail(blocked.map(r=>"@"+r.member).join(", ")+" · "+
+      this.t.l("Wait for the role to become idle before changing permissions."));
+    const roles = roster.map(({terminal,...r})=>r);
+    const request = {op:"team_permission",...this.scope,id:team.id,expected_crew:team.crew,
+      expected_permission:currentPermission(team),permission,roles};
+    this.review = {request,roster,changed,pane:this.view.pane,terminal:this.view.terminal};
+    if (!this.reviewCurrent()) this.fail("Details changed. Review permissions again.");
+  },
+
+  teamConfirmation(t) {
+    const review = this.review, {request:r,changed} = review, {l} = t;
+    const [name] = levels[r.permission];
+    const manual = changed.filter(p=>p.expected_status==="unreported");
+    const full = r.permission==="full";
+    const caption = l(full ? "Grant full access to all" : "Apply to all roles");
+    const names = items => items.map(p=>"@"+p.member).join(", ");
+    return permissionReview(t,r.permission,l("Team permissions")+" → "+l(name))
+      .child(text(l("Sets the default for new roles and replaces individual overrides."),t.muted,12))
+      .when(changed.length>0,el=>el
+        .child(text(l("New sessions")+" · "+names(changed),t.foreground,12))
+        .child(text(l("Previous terminals keep their permissions and history outside the team."),t.muted,12)))
+      .when(manual.length>0,el=>el.child(text(l("Check these terminals are idle first.")+" "+names(manual),t.blocked,12)))
+      .child(footer()
+        .child(button(t,"team-cancel",l("Cancel"),()=>{this.review=null;}))
+        .child(button(t,"team-confirm",manual.length?l("Verified idle")+" · "+caption:caption,()=>{
+          if (this.review!==review) return;
+          if (!this.reviewCurrent() || !matchesView(r,review.pane))
+            return this.fail("Details changed. Review permissions again.");
+          this.review=null;
+          const roles = r.roles.map(p=>manual.some(m=>m.member===p.member)?{...p,confirm_idle:true}:p);
+          this.mutate({...r,roles,confirm_replace:true,...(full?{confirm_full:true}:{})},result=>{
+            if (review.terminal && changed.some(p=>p.terminal===review.terminal && result.replaced?.includes(p.member)))
+              run("terminal.show",{pane:review.pane});
+          });
+        },full?"danger":"confirm",null,caption+" · "+this.data.team.name)));
+  },
+
+  reviewPermission(team,member,role,permission) {
+    if (!canReplace(role)) return this.fail("Wait for the role to become idle before changing permissions.");
+    const request = {op:"team_edit",...this.scope,id:team.id,expected_crew:team.crew,member:member.id,
+      owner:role.owner,display_name:member.display_name ?? "",prompt:member.prompt ?? "",permission};
+    this.review = {request,pane:this.view.pane,terminal:this.view.terminal,from:currentPermission(team,role),
+      status:role.status,roleTerminal:role.terminal};
+    if (!this.reviewCurrent()) this.fail("Details changed. Review permissions again.");
+  },
+
+  replaceConfirmation(t) {
+    const review = this.review, r = review.request, {l} = t;
+    const [name] = levels[r.permission];
+    const manual = review.status==="unreported";
+    const action = manual
+      ? l(r.permission==="full" ? "Verified idle, grant full access" : "Verified idle, start session")
+      : l(r.permission==="full" ? "Grant full access and start a new session" : "Start new session");
+    return permissionReview(t,r.permission,"@"+r.member+" → "+l(name))
+      .child(text(l("Changes apply to a new session. The previous terminal and history stay available, but the old session leaves the team."),t.muted,12))
+      .when(manual,el=>el.child(text(l("Core has no activity information. Check the terminal first. Continue only if the role is idle."),t.blocked,12)))
+      .child(footer()
+        .child(button(t,"replace-cancel",l("Cancel"),() => {this.review=null;}))
+        .child(button(t,"replace-confirm",action,() => {
+          if (this.review!==review) return;
+          if (!this.reviewCurrent() || !matchesView(r,review.pane)) return this.fail("Details changed. Review permissions again.");
+          this.review = null;
+          const active = review.terminal && this.role(r.member).terminal===review.terminal;
+          this.mutate({...r,confirm_replace:true,expected_status:review.status,...(manual ? {confirm_idle:true} : {}),
+            ...(r.permission==="full" ? {confirm_full:true} : {})},result=>{
+            if (active && result.replaced) run("terminal.show",{pane:review.pane});
+          });
+        },r.permission==="full" ? "danger" : "confirm",null,action+" · @"+r.member)));
+  },
+
+  // A confirmation belongs to one visible action. Never keep it with a saved
+  // draft, copy it to another member or reuse it when retrying a failed write.
+  reviewCurrent() {
+    const review = this.review;
+    if (!review) return false;
+    const {request:r,pane} = review;
+    if (!this.view?.active || this.view.pane!==pane || this.view.terminal!==review.terminal ||
+        this.scope.space!==r.space || this.scope.project!==r.project || this.unavailable) return false;
+    if (r.op==="team_create") {
+      const template = r.template && this.data.crews.find(c => c.id===r.template.id);
+      return this.permission==="full" && this.entry.name.ref.value().trim()===r.name && this.choice!==undefined &&
+        (!this.view.project || this.view.project===r.project) && JSON.stringify(template)===JSON.stringify(r.template);
+    }
+    const team = this.data.team;
+    if (team?.id!==r.id) return false;
+    if (r.op==="team_add") return team.permission==="full" && this.form?.target?.id===r.id && review.draft===memberDraft(this.form)
+      && JSON.stringify(this.data.team.crew)===JSON.stringify(r.expected_crew);
+    if (this.form || !(this.docked || this.showPeople)) return false;
+    if (r.op==="team_permission") return currentPermission(team)===r.expected_permission &&
+      JSON.stringify(team.crew)===JSON.stringify(r.expected_crew) &&
+      JSON.stringify(this.teamRoster(team))===JSON.stringify(review.roster) &&
+      review.changed.every(p=>canReplace(this.role(p.member)));
+    const role = this.role(r.member);
+    if (!r.owner || r.owner!==role.owner) return false;
+    if (r.op==="team_edit") return canReplace(role) && role.status===review.status &&
+      role.terminal===review.roleTerminal && currentPermission(team,role)===review.from &&
+      JSON.stringify(team.crew)===JSON.stringify(r.expected_crew);
+    return role.retryable && currentPermission(team,role)==="full";
+  },
+
+  launch(request,review,done) {
+    const creating = request.op==="team_create";
+    if (review && review!==this.review) return;
+    const team = this.data.team;
+    if (!creating && (!team || request.id!==team.id || !this.view?.active))
+      return this.fail("The workspace is unavailable.");
+    this.menu = null;
+    const role = request.op==="team_retry" ? this.role(request.member) : null;
+    const full = (creating ? request.permission : currentPermission(team,role))==="full";
+    if (review) {
+      const valid = full && this.reviewCurrent() && JSON.stringify(request)===JSON.stringify(review.request);
+      this.review = null;
+      if (!valid) return this.fail("Details changed. Review permissions again.");
+      if (!creating && !matchesView(request,review.pane))
+        return this.fail("The workspace is unavailable.");
+      request.confirm_full = true;
+    } else if (full) {
+      this.error = "";
+      this.review = {request,pane:this.view.pane,terminal:this.view.terminal,draft:memberDraft(this.form)};
+      if (!this.reviewCurrent()) this.fail("Details changed. Review permissions again.");
+      return;
+    }
+    this.review = null;
+    this.mutate(request,done);
+  },
+
+  fullConfirmation(t,accept) {
+    const review = this.review, r = review.request, {l} = t;
+    const target = r.op==="team_create" ? r.name : "@"+(r.op==="team_add" ? r.member.id : r.member);
+    const action = l(actions[r.op]);
+    return permissionReview(t,"full",l("Full access")+" · "+target)
+      .child(footer()
+        .child(button(t,"full-cancel",l("Cancel"),() => { this.review = null; }))
+        .child(button(t,"full-confirm",action,() => {
+          if (review===this.review) accept(review);
+        },"danger",null,action+" · "+target)));
+  },
+};

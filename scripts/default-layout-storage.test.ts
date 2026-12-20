@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 async function load(mod: string, file: string, name: string, bindings = {}) {
   const url = new URL("../defaults/mods/" + mod + "/" + file, import.meta.url);
-  const source = (await readFile(url, "utf8")).replace(/^import .*;\n/gm, "").replace(/^export (default )?/gm, "");
+  const source = (await readFile(url, "utf8")).replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
   return new Function(...Object.keys(bindings), source + "\nreturn " + name)(...Object.values(bindings));
 }
 

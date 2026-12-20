@@ -15,6 +15,7 @@ const SESSION: &str = "12dc11c9-049c-4389-9a65-f199356ebbb8";
 
 struct Mock {
     sent: Sender<(Target, String)>,
+    role_status: &'static str,
 }
 impl Mock {
     fn receipt() -> Receipt {
@@ -24,10 +25,10 @@ impl Mock {
             status: "working".into(),
         }
     }
-    fn role_receipt(target: &Target) -> Receipt {
+    fn role_receipt(target: &Target, status: &str) -> Receipt {
         Receipt {
             terminal: format!("t{}", target.member.id),
-            status: "idle".into(),
+            status: status.into(),
             session: String::new(),
         }
     }
@@ -41,11 +42,11 @@ impl Transport for Mock {
     ) -> Result<Receipt, DeliveryError> {
         assert!(spool.is_dir());
         self.sent.send((target.clone(), key.to_owned())).unwrap();
-        Ok(Self::role_receipt(target))
+        Ok(Self::role_receipt(target, self.role_status))
     }
     fn probe(&mut self, target: &Target) -> Result<Probe, String> {
         if target.task == "@team" {
-            return Ok(Probe::Live(Self::role_receipt(target)));
+            return Ok(Probe::Live(Self::role_receipt(target, self.role_status)));
         }
         assert!(target.terminal.is_empty() || target.terminal == "t92");
         Ok(Probe::Live(Self::receipt()))
@@ -59,17 +60,310 @@ impl Transport for Mock {
         assert_eq!(id.len(), 32);
         self.sent.send((target.clone(), id.into())).unwrap();
         if target.task == "@team" {
-            return Ok(Self::role_receipt(target));
+            return Ok(Self::role_receipt(target, self.role_status));
         }
         Ok(Self::receipt())
     }
 }
 
 #[test]
+fn role_stop_is_reserved_once_and_replacement_requires_a_confirmed_exit() {
+    let home = TempDir::new().unwrap();
+    let (sent, rx) = mpsc::channel();
+    let rt = Runtime::start_teams(
+        home.path().to_owned(),
+        Mock {
+            sent,
+            role_status: "idle",
+        },
+    )
+    .unwrap();
+    let team = rt
+        .request(json!({"op":"team_create","space":"s","project":home.path(),"name":"小队"}))
+        .unwrap();
+    let scope = json!({"op":"team_snapshot","space":"s","id":team["id"],"project":home.path()});
+    let snapshot = || rt.request(scope.clone()).unwrap();
+    let idle = || {
+        let start = Instant::now();
+        loop {
+            let data = snapshot();
+            if data["conversations"][0]["status"] == "idle" {
+                return data;
+            }
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut add = scope.clone();
+    add["op"] = json!("team_add");
+    add["member"] = json!({"id":"1","role":"开发","agent":"codex"});
+    add["expected_crew"] = snapshot()["team"]["crew"].clone();
+    rt.request(add).unwrap();
+    let (first, _) = rx.recv_timeout(LIMIT).unwrap();
+    let data = idle();
+    let mut offline = json!({"op":"team_offline","operation_id":"stop","id":team["id"],"space":"s",
+        "project":home.path(),"owner":first.ownership,"member":"1","expected_status":"idle"});
+    let chat = json!({"op":"team_chat","space":"s","project":home.path(),"id":team["id"],
+        "expected_crew":data["team"]["crew"],"body":"hi","recipients":["1"]});
+    let unexpected = |_: &Target, _: &str| panic!("must not stop");
+    assert!(rt.request(offline.clone()).is_err());
+    for (key, value) in [
+        ("owner", "wrong"),
+        ("project", "wrong"),
+        ("expected_status", "done"),
+        ("member", "2"),
+        ("operation_id", ""),
+    ] {
+        let mut invalid = offline.clone();
+        invalid[key] = json!(value);
+        assert!(rt.request_stop(invalid, unexpected).is_err());
+    }
+    let result = rt
+        .request_stop(offline.clone(), |target, status| {
+            assert_eq!(target.ownership, first.ownership);
+            assert_eq!(target.terminal, "t1");
+            assert_eq!(status, "idle");
+            assert_eq!(snapshot()["conversations"][0]["status"], "stopping");
+            assert!(rt.request_stop(offline.clone(), unexpected).is_err());
+            assert!(rt.request(chat.clone()).is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert!(result.get("replayed").is_none());
+    assert_eq!(
+        rt.request_stop(offline.clone(), unexpected).unwrap()["replayed"],
+        true
+    );
+    let data = snapshot();
+    assert_eq!(data["conversations"][0]["status"], "offline");
+    assert_eq!(data["conversations"][0]["closed"], false);
+    assert_eq!(data["conversations"][0]["terminal"], "");
+    assert!(rt.request(chat).is_err());
+    let mut close = offline.clone();
+    close["expected_status"] = json!("offline");
+    close["op"] = json!("team_close");
+    close["operation_id"] = json!("hide");
+    rt.request_stop(close.clone(), unexpected).unwrap();
+    assert_eq!(snapshot()["conversations"][0]["closed"], true);
+    assert_eq!(
+        rt.request_stop(close.clone(), unexpected).unwrap()["replayed"],
+        true
+    );
+    assert_eq!(snapshot()["conversations"][0]["needs_new"], true);
+    let mut online = close;
+    online["op"] = json!("team_online");
+    online["operation_id"] = json!("start");
+    assert!(rt.request(online.clone()).is_err());
+    online["confirm_new"] = json!(true);
+    let started = rt.request(online.clone()).unwrap();
+    assert!(started.get("replayed").is_none());
+    assert_eq!(rt.request(online).unwrap()["replayed"], true);
+    let (second, _) = rx.recv_timeout(LIMIT).unwrap();
+    assert_ne!(second.ownership, first.ownership);
+    assert_eq!(idle()["conversations"][0]["closed"], false);
+    offline["op"] = json!("team_close");
+    offline["operation_id"] = json!("close");
+    assert!(rt.request_stop(offline.clone(), unexpected).is_err());
+    offline["owner"] = json!(second.ownership);
+    rt.request_stop(offline.clone(), |_, _| {
+        assert_eq!(snapshot()["conversations"][0]["status"], "closing");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(snapshot()["conversations"][0]["closed"], true);
+    let mut again = offline.clone();
+    again["op"] = json!("team_online");
+    again["expected_status"] = json!("offline");
+    again["operation_id"] = json!("again");
+    again["confirm_new"] = json!(true);
+    rt.request(again).unwrap();
+    let (third, _) = rx.recv_timeout(LIMIT).unwrap();
+    idle();
+    offline["owner"] = json!(third.ownership);
+    offline["operation_id"] = json!("lost");
+    assert!(
+        rt.request_stop(offline.clone(), |_, _| Err("Lost stop receipt".into()))
+            .is_err()
+    );
+    assert!(rt.request_stop(offline, unexpected).is_err());
+    assert_ne!(snapshot()["conversations"][0]["status"], "offline");
+    assert!(rx.try_recv().is_err());
+    rt.shutdown();
+}
+
+#[test]
+fn changing_permission_rechecks_the_native_terminal_outside_the_store_lock() {
+    verify_replacement("idle", "done");
+    verify_replacement("done", "idle");
+}
+
+fn verify_replacement(role_status: &'static str, other_status: &str) {
+    let home = TempDir::new().unwrap();
+    let (sent, rx) = mpsc::channel();
+    let rt = Runtime::start_teams(home.path().to_owned(), Mock { sent, role_status }).unwrap();
+    rt.request(
+        json!({"op":"save_crew","crew":{"id":"one","name":"Solo","members":[
+            {"id":"1","agent":"codex","role":"开发"}
+        ]}}),
+    )
+    .unwrap();
+    let crew = rt.request(json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let team = rt
+        .request(json!({"op":"team_create","name":"Demo","space":"s",
+        "project":home.path(),"template":crew}))
+        .unwrap();
+    let (first, _) = rx.recv_timeout(LIMIT).unwrap();
+    let snapshot = || {
+        rt.request(json!({"op":"team_snapshot","space":"s",
+        "project":home.path(),"id":team["id"]}))
+            .unwrap()
+    };
+    let start = Instant::now();
+    while snapshot()["conversations"][0]["status"] != role_status {
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let req = json!({"op":"team_edit","operation_id":"replace","id":team["id"],"space":"s",
+        "project":home.path(),"owner":first.ownership,"expected_crew":crew,
+        "member":"1","permission":"inherit","confirm_replace":true,"expected_status":role_status});
+    assert!(rt.request(req.clone()).is_err());
+    for (terminal, status) in [
+        ("t1", "working"),
+        ("t2", role_status),
+        ("t1", other_status),
+        ("t1", "waiting_permission"),
+    ] {
+        assert!(
+            rt.request_with_probe(req.clone(), |_| {
+                assert_eq!(snapshot()["conversations"][0]["owner"], first.ownership);
+                Ok(Probe::Live(Receipt {
+                    terminal: terminal.into(),
+                    status: status.into(),
+                    session: String::new(),
+                }))
+            })
+            .is_err()
+        );
+    }
+    let result = rt
+        .request_with_probe(req.clone(), |t| {
+            Ok(Probe::Live(Mock::role_receipt(t, role_status)))
+        })
+        .unwrap();
+    assert_eq!(result["replaced"], true);
+    assert_eq!(rt.request(req).unwrap(), result);
+    assert_ne!(rx.recv_timeout(LIMIT).unwrap().0.ownership, first.ownership);
+    rt.shutdown();
+}
+
+#[test]
+fn team_permission_probes_every_changed_role_before_committing_the_batch() {
+    let home = TempDir::new().unwrap();
+    let (sent, rx) = mpsc::channel();
+    let rt = Runtime::start_teams(
+        home.path().to_owned(),
+        Mock {
+            sent,
+            role_status: "idle",
+        },
+    )
+    .unwrap();
+    rt.request(
+        json!({"op":"save_crew","crew":{"id":"pair","name":"Pair","members":[
+            {"id":"1","agent":"codex","role":"开发"},
+            {"id":"2","agent":"claude","role":"测试"}
+        ]}}),
+    )
+    .unwrap();
+    let crew = rt.request(json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let team = rt
+        .request(json!({"op":"team_create","space":"s","project":home.path(),
+        "name":"Demo","template":crew}))
+        .unwrap();
+    for _ in 0..2 {
+        rx.recv_timeout(LIMIT).unwrap();
+    }
+    let snapshot = || {
+        rt.request(
+            json!({"op":"team_snapshot","space":"s","project":home.path(),
+        "id":team["id"]}),
+        )
+        .unwrap()
+    };
+    let start = Instant::now();
+    let roles = loop {
+        let data = snapshot();
+        let roles = data["conversations"].as_array().unwrap();
+        if roles.len() == 2 && roles.iter().all(|r| r["status"] == "idle") {
+            break roles.clone();
+        }
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(10));
+    };
+    let review = roles
+        .iter()
+        .map(|r| {
+            json!({"member":r["member"],"owner":r["owner"],
+        "permission":r["permission"],"expected_status":r["status"]})
+        })
+        .collect::<Vec<_>>();
+    let req = json!({"op":"team_permission","operation_id":"batch","id":team["id"],
+        "space":"s","project":home.path(),"roles":review,"expected_crew":crew,
+        "expected_permission":"collaboration","permission":"inherit","confirm_replace":true});
+    assert!(rt.request(req.clone()).is_err());
+    let mut invalid = req.clone();
+    invalid["op"] = json!(" team_permission ");
+    assert!(rt.request(invalid).is_err());
+    for (terminal, status) in [("t1", "idle"), ("t2", "waiting_input"), ("t2", "done")] {
+        let mut seen = Vec::new();
+        let rejected = rt.request_with_probe(req.clone(), |t| {
+            assert_eq!(snapshot()["conversations"], json!(roles));
+            seen.push(t.member.id.clone());
+            let mut r = Mock::role_receipt(t, "idle");
+            if t.member.id == "2" {
+                r.terminal = terminal.into();
+                r.status = status.into();
+            }
+            Ok(Probe::Live(r))
+        });
+        assert!(rejected.is_err());
+        assert_eq!(seen, ["1", "2"]);
+        assert_eq!(snapshot()["conversations"], json!(roles));
+        assert!(rx.try_recv().is_err());
+    }
+    let result = rt
+        .request_with_probe(req.clone(), |t| {
+            Ok(Probe::Live(Mock::role_receipt(t, "idle")))
+        })
+        .unwrap();
+    assert_eq!(result["replaced"], json!(["1", "2"]));
+    assert_eq!(rt.request(req).unwrap(), result);
+    let mut launched = Vec::new();
+    for _ in 0..2 {
+        let (new, _) = rx.recv_timeout(LIMIT).unwrap();
+        assert!(roles.iter().all(|r| r["owner"] != new.ownership));
+        assert_eq!(new.permission, herdr_cn_runtime::Permission::Inherit);
+        launched.push(new.member.id);
+    }
+    launched.sort();
+    assert_eq!(launched, ["1", "2"]);
+    assert_eq!(snapshot()["team"]["permission"], "inherit");
+    assert!(rx.try_recv().is_err());
+    rt.shutdown();
+}
+
+#[test]
 fn standalone_role_can_ask_the_user_and_message_its_team_without_a_task() {
     let home = TempDir::new().unwrap();
     let (sent, rx) = mpsc::channel();
-    let rt = Runtime::start_teams(home.path().to_owned(), Mock { sent }).unwrap();
+    let rt = Runtime::start_teams(
+        home.path().to_owned(),
+        Mock {
+            sent,
+            role_status: "idle",
+        },
+    )
+    .unwrap();
     rt.request(
         json!({"op":"save_crew","crew":{"id":"duo","name":"Pair","members":[
             {"id":"1","agent":"codex","role":"开发"},
@@ -79,8 +373,10 @@ fn standalone_role_can_ask_the_user_and_message_its_team_without_a_task() {
     .unwrap();
     let templates = rt.request(json!({"op":"templates"})).unwrap();
     let created = rt
-        .request(json!({"op":"team_create","name":"Demo","space":"s",
-        "project":home.path(),"template":templates["crews"][0]}))
+        .request(
+            json!({"op":"team_create","name":"Demo","space":"s","permission":"inherit",
+        "project":home.path(),"template":templates["crews"][0]}),
+        )
         .unwrap();
     let mut roles = [
         rx.recv_timeout(LIMIT).unwrap(),
@@ -151,7 +447,17 @@ fn standalone_role_can_ask_the_user_and_message_its_team_without_a_task() {
 }
 fn launch(home: &Path) -> (Runtime, Receiver<(Target, String)>) {
     let (sent, rx) = mpsc::channel();
-    (Runtime::start(home.to_owned(), Mock { sent }).unwrap(), rx)
+    (
+        Runtime::start(
+            home.to_owned(),
+            Mock {
+                sent,
+                role_status: "idle",
+            },
+        )
+        .unwrap(),
+        rx,
+    )
 }
 
 fn submit(home: &Path, message: &str, args: &[&str]) {

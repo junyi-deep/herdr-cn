@@ -1,0 +1,357 @@
+//! Only the pinned Core can stop a role. Shells opened after a role exits
+//! have no team tools, credentials, route label or delivery privileges.
+use super::{adapter, runtime};
+use crate::hc::Core;
+use herdr_cn_runtime::{Probe, Target, is_local_terminal};
+use serde_json::{Value, json};
+use std::{sync::Mutex, time::Duration};
+
+const CHANGED: &str = "会话或终端已变更，请重新核对 / Session or terminal changed";
+static TRANSITION: Mutex<()> = Mutex::new(());
+
+fn list(core: &Core, labels: Value) -> Result<Vec<Value>, String> {
+    core.call_timeout(
+        "terminal.list",
+        json!({"labels":labels}),
+        Duration::from_secs(3),
+    )
+    .map_err(|_| CHANGED.to_string())?["terminals"]
+        .as_array()
+        .cloned()
+        .ok_or(CHANGED.to_string())
+}
+
+fn stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
+    if t.task != "@team"
+        || t.bound
+        || !is_local_terminal(&t.terminal)
+        || !matches!(expected, "unreported" | "done" | "idle")
+    {
+        return Err(CHANGED.into());
+    }
+    // Recheck the full role at the last read before kill. Matching ownership
+    // labels alone do not imply the same CLI session is still idle.
+    for _ in 0..2 {
+        let Probe::Live(receipt) = adapter::inspect(core, t)? else {
+            return Err(CHANGED.into());
+        };
+        if receipt.terminal != t.terminal
+            || receipt.status != expected
+            || receipt.session != t.session
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    kill_and_wait(core, &t.terminal)
+}
+
+fn kill_and_wait(core: &Core, addr: &str) -> Result<(), String> {
+    core.call_timeout(
+        "terminal.kill",
+        json!({"terminal":addr}),
+        Duration::from_secs(3),
+    )
+    .map_err(|_| "退出结果未知，请核对终端 / Stop not confirmed".to_string())?;
+    for _ in 0..12 {
+        // After an acknowledged kill, verify the address is gone from the
+        // full live list. A lost or changed label alone is inconclusive.
+        if !list(core, json!({}))?.iter().any(|r| r["address"] == addr) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Err("尚未确认终端退出 / Terminal exit not confirmed".into())
+}
+
+fn shell_record(record: &Value, labels: &Value) -> bool {
+    record["labels"]["herdr-cn.task"].is_null()
+        && record["labels"]["herdr-cn.route"].is_null()
+        && record["labels"]["herdr.space"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        && labels
+            .as_object()
+            .is_some_and(|obj| obj.iter().all(|(k, v)| record["labels"][k] == *v))
+}
+
+fn close_shell(core: &Core, addr: &str, labels: Value) -> Result<(), String> {
+    if !is_local_terminal(addr) {
+        return Err(CHANGED.into());
+    }
+    let response = core
+        .call_timeout(
+            "terminal.list",
+            json!({"all":true,"labels":labels}),
+            Duration::from_secs(3),
+        )
+        .map_err(|_| CHANGED.to_string())?;
+    let records = response["terminals"].as_array().ok_or(CHANGED)?;
+    // A missing label or a reused address is not proof of exit. A previously
+    // finished shell can share a role's slot, but never its active address.
+    let mut matches = records
+        .iter()
+        .filter(|r| r["address"] == addr || r["state"] == "live");
+    let record = matches.next().ok_or(CHANGED)?;
+    if matches.next().is_some() || record["address"] != addr || !shell_record(record, &labels) {
+        return Err(CHANGED.into());
+    }
+    match (record["state"].as_str(), record["reason"].as_str()) {
+        (Some("finished"), Some("exited" | "killed")) => Ok(()),
+        (Some("live"), _) => kill_and_wait(core, addr),
+        _ => Err(CHANGED.into()),
+    }
+}
+
+fn close_extra_on(
+    core: &Core,
+    expected: &str,
+    team: &str,
+    key: &str,
+    addr: &str,
+) -> Result<(), String> {
+    if expected.is_empty()
+        || core.hello["core"]["id"] != expected
+        || team.is_empty()
+        || !key
+            .strip_prefix("@shell-")
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(CHANGED.into());
+    }
+    close_shell(
+        core,
+        addr,
+        shell_labels(core, &json!({"id":team,"member":key,"owner":key})),
+    )
+}
+
+pub(crate) fn close_extra(core: &str, team: &str, key: &str, addr: &str) -> Result<(), String> {
+    let _guard = TRANSITION
+        .try_lock()
+        .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
+    let current = adapter::connection()?;
+    close_extra_on(&current, core, team, key, addr)
+}
+
+fn shell_labels(core: &Core, r: &Value) -> Value {
+    json!({"herdr-cn.slot":r["member"],"herdr-cn.slot-owner":r["owner"],
+        "herdr-cn.slot-team":r["id"],"herdr-cn.slot-core":core.hello["core"]["id"]})
+}
+
+fn existing(core: &Core, r: &Value) -> Result<Option<String>, String> {
+    let labels = shell_labels(core, r);
+    let rows = list(core, labels.clone())?;
+    let mut candidates = rows.iter().filter(|row| row["state"] == "live");
+    let Some(row) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some() || !shell_record(row, &labels) {
+        return Err(CHANGED.into());
+    }
+    row["address"]
+        .as_str()
+        .filter(|id| is_local_terminal(id))
+        .map(|s| Some(s.to_owned()))
+        .ok_or(CHANGED.into())
+}
+
+fn shell(core: &Core, r: &Value) -> Result<Value, String> {
+    let snapshot = runtime()?
+        .request(json!({"op":"team_snapshot","id":r["id"],"space":r["space"],
+        "project":r["project"],"size":1}))?;
+    if !snapshot["conversations"].as_array().is_some_and(|rows| {
+        rows.iter().any(|s| {
+            s["member"] == r["member"]
+                && s["owner"] == r["owner"]
+                && s["closed"] != true
+                && matches!(s["status"].as_str(), Some("exited" | "offline"))
+        })
+    }) {
+        return Err(CHANGED.into());
+    }
+    let address = if let Some(address) = existing(core, r)? {
+        address
+    } else {
+        let folder = snapshot["team"]["crew"]["members"]
+            .as_array()
+            .and_then(|members| members.iter().find(|m| m["id"] == r["member"]))
+            .and_then(|m| {
+                ["worktree", "cwd"]
+                    .iter()
+                    .find_map(|key| m[*key].as_str().filter(|p| !p.is_empty()))
+            })
+            .unwrap_or(r["project"].as_str().ok_or(CHANGED)?);
+        core.run(
+            vec![],
+            Some(folder.to_owned()),
+            shell_labels(core, r),
+            None,
+            None,
+            json!({}),
+        )
+        .map_err(|_| "未确认命令行是否打开，请核对本机终端 / Shell launch unconfirmed".to_owned())?
+    };
+    if !is_local_terminal(&address) {
+        return Err(CHANGED.into());
+    }
+    Ok(json!({"terminal":address}))
+}
+
+pub(super) fn action(req: Value) -> Result<Value, String> {
+    let _guard = TRANSITION
+        .try_lock()
+        .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
+    let core = adapter::connection()?;
+    let rt = runtime()?;
+    let op = req["op"].as_str().unwrap_or("");
+    if op == "team_shell" {
+        return shell(&core, &req);
+    }
+    let mut stopped = false;
+    let mut result = if matches!(op, "team_close" | "team_offline") {
+        rt.request_stop(req.clone(), |t, expected| {
+            stop(&core, t, expected)?;
+            stopped = true;
+            Ok(())
+        })?
+    } else {
+        rt.request(req.clone())?
+    };
+    if result["replayed"] == true {
+        return Ok(result);
+    }
+    if op == "team_offline" && stopped {
+        match shell(&core, &req) {
+            Ok(view) => result["terminal"] = view["terminal"].clone(),
+            Err(e) => result["warning"] = json!(e),
+        }
+    } else if matches!(op, "team_close" | "team_online" | "team_remove") {
+        // A shell can contain independent work. On reconnect/remove keep it
+        // in an ordinary workspace tab. Only an explicitly reviewed close
+        // may end that exact shell.
+        let settle = || -> Result<(), String> {
+            let Some(address) = existing(&core, &req)? else {
+                return Ok(());
+            };
+            if op == "team_close" && req["shell_terminal"] == address {
+                return close_shell(&core, &address, shell_labels(&core, &req));
+            }
+            core.call("terminal.label",json!({"terminal":address,"labels":{"herdr.space":req["space"],
+                "herdr-cn.slot":"","herdr-cn.slot-owner":"","herdr-cn.slot-team":"","herdr-cn.slot-core":""}}))
+                .map_err(|_|"原命令行仍在运行，请核对终端 / The original shell is still running".to_string())?;
+            Ok(())
+        };
+        if let Err(e) = settle() {
+            result["warning"] = json!(e);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const KEY: &str = "@shell-0123456789abcdef0123456789abcdef";
+    fn fake(mut f: impl FnMut(Value) -> Value + Send + 'static) -> Arc<Core> {
+        let mut core = crate::hc::with_test_rpc(move |req| Some(Ok(f(req))));
+        Arc::get_mut(&mut core).unwrap().hello = json!({"core":{"id":"local"}});
+        core
+    }
+
+    #[test]
+    fn extra_shell_checks_generation_owner_and_confirmed_exit() {
+        let labels = json!({"herdr-cn.slot":KEY,"herdr-cn.slot-team":"m","herdr-cn.slot-owner":KEY,"herdr-cn.slot-core":"local"});
+        let record = json!({"address":"t1b","state":"live","labels":labels});
+        let kills = Arc::new(AtomicUsize::new(0));
+        let count = kills.clone();
+        let core = fake(move |req| {
+            if req["method"] == "terminal.kill" {
+                assert_eq!(req["params"]["terminal"], "t1b");
+                count.fetch_add(1, Ordering::SeqCst);
+                return json!({});
+            }
+            assert_eq!(req["method"], "terminal.list");
+            if req["params"]["all"] != true {
+                return json!({"terminals":[]});
+            }
+            let mut current = record.clone();
+            let requested = &req["params"]["labels"];
+            if requested["herdr-cn.slot-team"] == "missing" {
+                return json!({"terminals":[]});
+            }
+            if requested["herdr-cn.slot-team"] == "duplicate" {
+                current["labels"] = requested.clone();
+                return json!({"terminals":[current,current]});
+            }
+            if requested["herdr-cn.slot-team"] == "changed" {
+                current["labels"] = requested.clone();
+                current["labels"]["herdr-cn.slot-owner"] = json!("old");
+            }
+            if requested["herdr-cn.slot-team"] == "role" {
+                current["labels"] = requested.clone();
+                current["labels"]["herdr-cn.task"] = json!("@team");
+            }
+            if matches!(
+                requested["herdr-cn.slot-team"].as_str(),
+                Some("lost" | "exited" | "killed")
+            ) {
+                current["labels"] = requested.clone();
+                current["state"] = json!("finished");
+                current["reason"] = requested["herdr-cn.slot-team"].clone();
+            }
+            json!({"terminals":[current]})
+        });
+        for team in ["missing", "duplicate", "changed", "role", "lost", "other"] {
+            assert!(close_extra_on(&core, "local", team, KEY, "t1b").is_err());
+        }
+        assert!(close_extra_on(&core, "prior", "m", KEY, "t1b").is_err());
+        assert!(close_extra_on(&core, "local", "m", "dev", "t1b").is_err());
+        assert!(close_extra_on(&core, "local", "m", KEY, "peer/t1b").is_err());
+        assert!(close_extra_on(&core, "local", "m", KEY, "t2").is_err());
+        for team in ["exited", "killed"] {
+            close_extra_on(&core, "local", team, KEY, "t1b").unwrap();
+        }
+        assert_eq!(kills.load(Ordering::SeqCst), 0);
+        close_extra_on(&core, "local", "m", KEY, "t1b").unwrap();
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn last_read_must_still_be_idle() {
+        let bin = std::env::current_exe().unwrap();
+        let target = Target {
+            mission: "m".into(),
+            task: "@team".into(),
+            ownership: "route".into(),
+            terminal: "t1".into(),
+            session: String::new(),
+            source: None,
+            bound: false,
+            permission: herdr_cn_runtime::Permission::Inherit,
+            member: serde_json::from_value(
+                json!({"id":"dev","agent":"codex","cwd":bin.parent().unwrap(),"cli":bin}),
+            )
+            .unwrap(),
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let core = fake(move |req| {
+            assert_eq!(req["method"], "terminal.list");
+            let status = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                "idle"
+            } else {
+                "working"
+            };
+            json!({"terminals":[{"state":"live","address":"t1","argv":[bin],"status":status,
+                "cwd":bin.parent().unwrap(),"labels":{"herdr-cn.core":"local","herdr-cn.route":"route",
+                "herdr-cn.mission":"m","herdr-cn.task":"@team","herdr-cn.member":"dev","herdr-cn.agent":"codex"}}]})
+        });
+        assert!(stop(&core, &target, "idle").is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+}

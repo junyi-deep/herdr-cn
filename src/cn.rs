@@ -1,6 +1,8 @@
 //! App-owned bridge. A mod subscribes through the same invalidation path as
 //! spaces and panes. Neither the database nor the dispatcher lives in a view.
 mod adapter;
+pub(crate) mod team_control;
+mod sources;
 pub mod import;
 #[cfg(test)]
 mod real_tests;
@@ -210,6 +212,10 @@ fn runtime() -> Result<&'static Runtime, String> {
         .as_ref()
         .map_err(|e| format!("无法打开协作数据库 / Cannot open team database · {e}"))
 }
+pub fn deleted_team(id: &str) -> Option<(String, String)> {
+    // A missing/offline runtime must never be interpreted as a deletion.
+    runtime().ok()?.deleted_team(id).ok().flatten()
+}
 pub fn changed() {
     CHANGES.fetch_add(1, Ordering::Relaxed);
 }
@@ -234,12 +240,17 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
             Err("检查或退出时无法修改 / Read-only during check or shutdown".into())
         }
         "preferences.save" => save_preferences(req),
+        "team_sources" => sources::discover(&req),
         "artifact.read" => read_artifact(&req).map(Value::String),
         "proxy.test" | "proxy.set" => {
             let result = crate::update::proxy(req)?;
             changed();
             Ok(result)
         }
+        "team_close" | "team_offline" | "team_online" | "team_remove" | "team_shell" => team_control::action(req),
+        "team_edit" | "team_permission" => runtime()?.request_with_probe(req, |t| {
+            herdr_cn_runtime::Transport::probe(&mut adapter::Local, t)
+        }),
         _ => runtime()?.request(req),
     }
 }

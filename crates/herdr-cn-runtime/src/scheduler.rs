@@ -1,4 +1,7 @@
-use crate::{DeliveryError, Probe, Receipt, Target, Transport, inbox, model::*, store::*};
+use crate::{
+    DeliveryError, Permission, Probe, Receipt, Target, Transport, inbox, model::*, store::*,
+    teams::Claim,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashSet, path::Path};
@@ -64,7 +67,10 @@ fn interrupt(db: &Connection, key: &str, state: State, why: &str) -> Result<()> 
 fn mark_uncertain(db: &Connection, crash: bool) -> Result<()> {
     let ids = list(
         db,
-        "SELECT id FROM messages WHERE ((state='written' OR (state='received' AND kind='message')) AND due<=?) OR (state='delivering' AND ?)",
+        "SELECT q.id FROM messages q JOIN missions m ON m.id=q.mission
+         WHERE (((q.state='written' OR (q.state='received' AND q.kind='message')) AND q.due<=?)
+                OR (q.state='delivering' AND ?))
+           AND json_extract(m.doc,'$.space') IS NULL",
         params![now(), crash],
         |r| r.get::<_, String>(0),
     )?;
@@ -213,12 +219,14 @@ fn task_description(m: &Mission, t: &Task) -> Result<String> {
 
 pub enum Action {
     Initialize {
+        claim: Claim,
         target: Target,
         key: String,
         spool: std::path::PathBuf,
     },
-    RoleProbe(Target),
+    RoleProbe(Target, Claim),
     Send {
+        claim: Claim,
         target: Target,
         key: String,
         prompt: String,
@@ -252,6 +260,28 @@ fn report_command(root: &Path, key: &str) -> Result<String> {
     ))
 }
 
+// Older editors copied the handle into duty. Preserve only distinct legacy
+// instructions without duplicating the handle, label, role or prompt.
+fn team_instructions(member: &crate::Member) -> std::borrow::Cow<'_, str> {
+    let duty = member.duty.trim();
+    if duty.is_empty()
+        || [
+            &member.id,
+            &member.display_name,
+            &member.role,
+            &member.prompt,
+        ]
+        .iter()
+        .any(|text| text.trim() == duty)
+    {
+        member.prompt.as_str().into()
+    } else if member.prompt.is_empty() {
+        duty.into()
+    } else {
+        format!("{duty}\n{}", member.prompt).into()
+    }
+}
+
 pub fn team_prompt(
     root: &Path,
     key: &str,
@@ -260,22 +290,84 @@ pub fn team_prompt(
     from: &str,
     body: &str,
 ) -> Result<String> {
-    let command = report_command(root, key)?;
     let member = &t.member;
-    let shell = if cfg!(windows) { " in PowerShell" } else { "" };
-    let prompt = format!(
-        "You are @{} ({}). {}\n{}\nYour team: {roster}.\nFrom @{from}:\n{body}\n\n\
-        Reply on the shared activity feed by running{shell}:\n\
-        {command} --route {} --member {} message 'text' --to user\n\
-        To collaborate, replace the recipient with '@member' or '*' for everyone else. \
-        To ask the human, replace message and its arguments with question 'text'. \
-        Avoid automatic reply loops. Do not include credentials.",
-        member.id, member.role, member.duty, member.prompt, t.ownership, member.id
-    );
+    let instructions = team_instructions(member);
+    // On Windows the Codex TUI can discard raw LF and tab characters when
+    // burst detection is off. Preserve line boundaries in a single input.
+    let single_line = cfg!(windows) && member.agent == "codex";
+    let context = if single_line {
+        let data = serde_json::json!({
+            "member": member.id, "role": member.role,
+            "instructions": instructions, "team": roster, "from": from, "body": body,
+        });
+        format!("You are @{}. Team message (JSON): {data}", member.id)
+    } else {
+        format!(
+            "You are @{} ({}).\n{instructions}\nYour team: {roster}.\nFrom @{from}:\n{body}\n",
+            member.id, member.role
+        )
+    };
+    let (reply, guidance) = team_reply(root, key, t, from)?;
+    let prompt = if single_line {
+        format!("{context} {guidance} {reply}").replace(['\n', '\t'], " ")
+    } else {
+        format!("{context}\n{reply}\n{guidance}")
+    };
     Ok(prompt
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect())
+}
+
+fn team_reply(root: &Path, key: &str, t: &Target, from: &str) -> Result<(String, &'static str)> {
+    let member = &t.member;
+    if t.permission != Permission::Inherit {
+        let tool = if member.agent == "codex" {
+            "mcp__herdr_team__send_message or herdr_team.send_message"
+        } else {
+            "mcp__herdr_team__send_message"
+        };
+        let action = if from == "user" {
+            "Send your answer to the user. Also message each teammate the user asks you to contact directly."
+        } else {
+            "Respond only if requested or needed. Do not echo messages or acknowledge acknowledgements."
+        };
+        return Ok((
+            format!(
+                "{action} For all replies and handoffs use only the herdr_team MCP tool ({tool}). \
+                 Pass exactly three arguments: message_id=\"{key}\" (this incoming message), \
+                 to=\"user\" or the exact teammate ID without @, and body (plain text). \
+                 When you need user input or a decision, use herdr_team.ask_user instead: \
+                 message_id=\"{key}\", question, options (short strings), multi (boolean), custom (boolean). \
+                 Ask once then wait for a new message. Never use a question as permission to run a tool."
+            ),
+            "Send at most once per recipient for this incoming message. Avoid automatic reply loops. \
+             Never use the shell to send messages. If the tool fails, do not claim delivery. Do not include credentials.",
+        ));
+    }
+
+    let command = report_command(root, key)?;
+    let shell = if cfg!(windows) { " in PowerShell" } else { "" };
+    let reply = if member.agent == "codex" && from == "user" {
+        format!(
+            "Send your answer once to the shared activity feed using the shell tool{shell}. \
+            A terminal answer alone will not reach the feed. Replace 'text' with your answer. \
+            Request approval if needed. If blocked, do not claim delivery. \
+            Keep --id for this reply only. Omit --id for questions or messages to teammates.\n\
+            {command} --route {} --member {} --id reply-{key} message 'text' --to user",
+            t.ownership, member.id
+        )
+    } else {
+        format!(
+            "Reply on the shared activity feed by running{shell}:\n\
+            {command} --route {} --member {} message 'text' --to user",
+            t.ownership, member.id
+        )
+    };
+    let guidance = "To collaborate, replace the recipient with '@member' or '*' for everyone else. \
+        To ask the human, replace message and its arguments with question 'text'. \
+        Avoid automatic reply loops. Do not include credentials.";
+    Ok((reply, guidance))
 }
 
 fn prompt(root: &Path, key: &str, body: &str, kind: &str) -> Result<String> {
@@ -316,13 +408,16 @@ pub fn prepare(store: &mut Store, tick: bool) -> Result<Option<Action>> {
         inbox::import(&mut store.db, &store.root)?;
     }
     let tx = store.db.transaction()?;
+    if tick {
+        crate::teams::expire_written(&tx)?;
+    }
     if tick && !store.teams_only {
         mark_uncertain(&tx, false)?;
         for mut m in active(&tx)? {
             schedule(&tx, &mut m)?;
         }
     }
-    let mut action = crate::teams::claim(&tx, &store.root, &mut store.role_poll)?;
+    let mut action = crate::teams::claim(&tx, &store.root, &mut store.role_poll, &store.waiting)?;
     if action.is_none() && !store.teams_only {
         action = claim(&tx, &store.root)?;
     }
@@ -368,8 +463,10 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
             let from = field(&msg, "sender");
             if field(&msg, "task") == TEAM_NOTE {
                 format!(
-                    "You are @{} ({}) {}\n{}\nFrom {from}\n{body}",
-                    t.member.id, t.member.role, t.member.duty, t.member.prompt
+                    "You are @{} ({})\n{}\nFrom {from}\n{body}",
+                    t.member.id,
+                    t.member.role,
+                    team_instructions(&t.member)
                 )
             } else {
                 format!("From {from} · {}\n{body}", field(&msg, "task"))
@@ -392,6 +489,7 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
             false,
         )?;
         return Ok(Some(Action::Send {
+            claim: Claim::default(),
             target: t,
             key,
             prompt,
@@ -426,40 +524,58 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
 }
 
 pub enum Outcome {
-    RoleStatus(Box<Target>, Result<Probe, String>),
-    Delivery(String, Result<Receipt, DeliveryError>),
+    Discarded,
+    RoleStatus(Box<Target>, Result<Probe, String>, Claim),
+    Delivery(String, Result<Receipt, DeliveryError>, Claim),
     Status(Box<Target>, bool, Result<Receipt, String>),
 }
 
 impl Action {
     pub fn run(self, transport: &mut impl Transport) -> Outcome {
         match self {
-            Self::RoleProbe(target) => {
-                let result = transport.probe(&target);
-                Outcome::RoleStatus(Box::new(target), result)
+            Self::RoleProbe(_, claim)
+            | Self::Initialize { claim, .. }
+            | Self::Send { claim, .. }
+                if claim.revoked() =>
+            {
+                Outcome::Discarded
             }
-            Self::Initialize { target, key, spool } => {
+            Self::RoleProbe(target, claim) => {
+                let result = transport.probe(&target);
+                Outcome::RoleStatus(Box::new(target), result, claim)
+            }
+            Self::Initialize {
+                target,
+                key,
+                spool,
+                claim,
+            } => {
                 let result = transport.initialize(&target, &key, &spool).and_then(|r| {
                     verify_receipt(&target, &r).map_err(DeliveryError::Uncertain)?;
                     Ok(r)
                 });
-                Outcome::Delivery(key, result)
+                Outcome::Delivery(key, result, claim)
             }
             Self::Send {
                 mut target,
                 key,
                 prompt,
+                claim,
             } => {
                 let ready = if !target.terminal.is_empty() || !target.session.is_empty() {
                     match transport.probe(&target) {
                         Ok(Probe::Live(r)) => verify_receipt(&target, &r)
                             .map_err(DeliveryError::Failed)
-                            .map(|()| {
+                            .and_then(|()| {
+                                if target.task == TEAM_NOTE && r.status == "waiting_startup" {
+                                    return Err(DeliveryError::WaitingForTools);
+                                }
                                 target.bound = false;
                                 target.terminal = r.terminal;
                                 if !r.session.is_empty() {
                                     target.session = r.session;
                                 }
+                                Ok(())
                             }),
                         Ok(Probe::Missing(why)) => Err(DeliveryError::Failed(why)),
                         Ok(Probe::Resumable(_)) => Err(DeliveryError::Failed(
@@ -470,6 +586,10 @@ impl Action {
                 } else {
                     Ok(())
                 };
+                // The team may have been deleted while the probe was blocked.
+                if claim.revoked() {
+                    return Outcome::Discarded;
+                }
                 Outcome::Delivery(
                     key,
                     ready
@@ -478,6 +598,7 @@ impl Action {
                             verify_receipt(&target, &r).map_err(DeliveryError::Uncertain)?;
                             Ok(r)
                         }),
+                    claim,
                 )
             }
             Self::Probe {
@@ -510,14 +631,14 @@ impl Action {
 }
 
 pub(crate) fn verify_receipt(t: &Target, r: &Receipt) -> Result<(), String> {
-    if !r
-        .terminal
-        .strip_prefix('t')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-    {
+    if !crate::is_local_terminal(&r.terminal) {
         return Err("终端回执缺少本机地址 / Missing local terminal in receipt".into());
     }
-    if !t.session.is_empty() && !r.session.is_empty() && t.session != r.session {
+    if t.source.as_ref().is_some_and(|source| match source.mode {
+        crate::SourceMode::Resume => r.session != source.id,
+        crate::SourceMode::Fork => r.session == source.id,
+    }) || (!t.session.is_empty() && !r.session.is_empty() && t.session != r.session)
+    {
         return Err("会话标识冲突 / Session mismatch".into());
     }
     Ok(())
@@ -539,8 +660,12 @@ impl Outcome {
     pub fn commit(&self, db: &mut Connection) -> Result<()> {
         let tx = db.transaction()?;
         match self {
-            Self::RoleStatus(t, result) => crate::teams::probed(&tx, t, result)?,
-            Self::Delivery(key, result) => record_delivery(&tx, key, result)?,
+            Self::Discarded => return Ok(()),
+            Self::RoleStatus(_, _, claim) | Self::Delivery(_, _, claim) if claim.revoked() => {
+                return Ok(());
+            }
+            Self::RoleStatus(t, result, _) => crate::teams::probed(&tx, t, result)?,
+            Self::Delivery(key, result, _) => record_delivery(&tx, key, result)?,
             Self::Status(t, explicit, result) => record_probe(&tx, t, *explicit, result)?,
         }
         tx.commit()?;
@@ -592,10 +717,13 @@ fn record_delivery(
         }
         Err(err) => {
             let attempt = msg["tries"].as_i64().unwrap_or(MAX_ATTEMPTS);
-            let (state, why) = match err {
+            let (state, why): (&str, &str) = match err {
+                DeliveryError::WaitingForTools => ("failed", "Unexpected team tool wait"),
                 DeliveryError::Retry(e) if attempt < MAX_ATTEMPTS => ("pending", e),
                 DeliveryError::Retry(e) | DeliveryError::Failed(e) => ("failed", e),
-                DeliveryError::Uncertain(e) => ("uncertain", e),
+                DeliveryError::Uncertain(e) | DeliveryError::UnconfirmedStart(e) => {
+                    ("uncertain", e)
+                }
             };
             db.execute(
                 "UPDATE messages SET state=?,error=?,due=? WHERE id=?",

@@ -10,6 +10,7 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod team_dividers;
 mod titlebar;
 mod teams;
 
@@ -469,6 +470,7 @@ enum LaunchTarget {
     Space { name: String, tab_name: String },
     Tab { name: String },
     Split { target: String, axis: Axis },
+    TeamSplit(teams::ShellLaunch),
 }
 
 struct TerminalLaunch {
@@ -516,7 +518,7 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
-    team_routes: HashMap<String, teams::TeamRoute>,
+    teams: teams::WindowState,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -627,9 +629,6 @@ pub struct AppWindow {
     update_dismissed: Option<String>,
     core_update_error_dismissed: Option<String>,
     update_success: bool,
-    cn_revision: u64,
-    #[cfg(target_os="macos")]
-    cn_locale: bool,
     update_status: String,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
@@ -667,7 +666,7 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
-            team_routes: HashMap::new(),
+            teams: Default::default(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -751,9 +750,6 @@ impl AppWindow {
             update_dismissed: None,
             core_update_error_dismissed: None,
             update_success: false,
-            cn_revision: 0,
-            #[cfg(target_os="macos")]
-            cn_locale: false,
             update_status: String::new(),
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
@@ -1078,14 +1074,7 @@ impl AppWindow {
         }
         Self::note_core(&core);
         self.core = core.clone();
-        // The previous Core's tN is not authority to attach on a new connection.
-        // Return to activity until both the new listing and runtime agree again.
-        self.live.retain(|_, record| !teams::role_terminal(record));
-        if self.team_routes.is_empty() {
-            self.publish(cx);
-        } else {
-            self.sync(window, cx);
-        }
+        self.sync_reconnected_teams(window, cx);
         for t in self.terms.values() {
             t.view.update(cx, |v, cx| v.reattach(core.clone(), cx));
         }
@@ -1581,14 +1570,16 @@ impl AppWindow {
                 HeaderContent::Builtin(_) => None,
             });
             for n in c.shown().visible_blocks() {
-                if let Some((name, props)) = &header
+                if self.teams.routes.contains_key(&n.id) {
+                    mods.extend(self.team_headers(&n.id));
+                } else if let Some((name, props)) = &header
                     && n.is_pane()
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
                 visit(n, &mut terms, &mut mods);
                 if let Some(a) = self.swapped.get(&n.id) {
-                    terms.push((format!("{}{SWAP}", n.id), a.clone()));
+                    self.add_swap_views(&n.id, a, &mut terms);
                 }
             }
         }
@@ -1645,7 +1636,9 @@ impl AppWindow {
                 if let Some(Content::Mod { name, props }) = n.content() {
                     out.insert(n.id.clone(), inst(name, props));
                 }
-                if let Some((name, props)) = &header
+                if self.teams.routes.contains_key(&n.id) {
+                    out.extend(self.team_headers(&n.id));
+                } else if let Some((name, props)) = &header
                     && n.is_pane()
                 {
                     let (slot, i) = pane_header_mod(n, name, props);
@@ -1735,7 +1728,9 @@ impl AppWindow {
         let (terms, _) = self.visible();
         // A swapped-in terminal is drawn instead of its pane's own.
         let covered: HashSet<&str> = terms.iter().filter_map(|(slot, _)| slot.strip_suffix(SWAP)).collect();
-        let mut out: Vec<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(_, a)| a.clone()).collect();
+        let mut out: Vec<String> = terms.iter()
+            .filter(|(slot, addr)| !covered.contains(slot.as_str()) && self.viewing_team_seat(slot, addr))
+            .map(|(_, a)| a.clone()).collect();
         if self.shows_agent() {
             out.extend(self.shown_agent());
         }
@@ -1831,7 +1826,7 @@ impl AppWindow {
         }
         self.refresh_link_handlers();
         self.model.order_spaces();
-        self.retain_terminal_views();
+        self.sync_team_seats();
         let (mut terms, mods_visible) = self.visible();
         let covered: HashSet<&str> = terms.iter().filter_map(|(slot, _)| slot.strip_suffix(SWAP)).collect();
         let mut displayed: HashSet<String> = terms.iter().filter(|(slot, _)| !covered.contains(slot.as_str())).map(|(slot, _)| slot.clone()).collect();
@@ -1847,6 +1842,7 @@ impl AppWindow {
                 t.view.update(cx, |v, _| v.blur());
             }
         }
+        self.keep_zoomed_siblings(&mut terms);
         // Every tab's terminals stay attached (only visible ones are drawn): tab
         // switches are instant and kitty images survive, which a repaint can't bring back.
         for c in self.model.tabs() {
@@ -1892,7 +1888,7 @@ impl AppWindow {
                     }
                 }
                 TerminalEvent::ContextMenu(at) => {
-                    this.open_menu("pane", json!({ "pane": block.trim_end_matches(SWAP), "terminal": addr }), Some(*at), window, cx)
+                    this.open_menu("pane", this.terminal_menu_target(&block, &addr), Some(*at), window, cx)
                 }
                 TerminalEvent::Notice { title, body } => this.error_notice(title, body, window, cx),
             });
@@ -2068,7 +2064,7 @@ impl AppWindow {
 
     /// The terminal view a pane shows: the swapped-in one, else its own.
     fn pane_term(&self, pane: &str) -> Option<&Term> {
-        self.swapped.get(pane).and_then(|_| self.terms.get(&format!("{pane}{SWAP}"))).or_else(|| self.terms.get(pane))
+        self.swapped.get(pane).and_then(|addr| self.terms.get(&self.swap_view_slot(pane, addr))).or_else(|| self.terms.get(pane))
     }
 
     /// Key path for `terminal.copy`. Copies and clears when there is a selection.
@@ -2309,7 +2305,7 @@ impl AppWindow {
         })).collect();
         let mut changed = mods::publish_machines(Value::Array(machines));
         changed |= mods::publish_spaces(Value::Array(spaces));
-        changed |= mods::publish_team_views(self.team_views());
+        changed |= self.publish_team_state(focused_pane.as_deref());
         changed |= mods::publish_agents(Value::Array(agents));
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
@@ -2505,6 +2501,7 @@ impl AppWindow {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
                 document.replace(&mut self.model, on);
                 if first && let Some(view) = &self.initial_view { view.apply_machine(&mut self.model, on); }
+                if on.is_none() { teams::prune_deleted(&mut self.model, crate::cn::deleted_team); }
                 changed = true;
             }
             if conflict {
@@ -2549,7 +2546,7 @@ impl AppWindow {
     // ---- core facts --------------------------------------------------------
 
     fn handle_link(&mut self, block: &str, address: &str, click: &crate::links::Click, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = block.strip_suffix(SWAP).unwrap_or(block);
+        let pane = teams::owner_pane(block);
         let tab = self.model.tab_of(pane);
         let space = self.model.space_of(pane).or_else(|| self.model.active_space());
         let source = json!({
@@ -2646,9 +2643,7 @@ impl AppWindow {
     /// finished agent you're looking at is no longer news), their folders, their
     /// streams. `listed`: the list itself changed.
     fn tend_terminals(&mut self, listed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Labels and availability can change without an agent status transition.
-        // Remove invalid views before reattach_if_needed can reuse a short address.
-        if listed && !self.swapped.is_empty() && self.retain_terminal_views() {
+        if listed && self.team_listing_changed() {
             self.sync(window, cx);
         }
         // Place newly labeled terminals first: one that is blocked on its first
@@ -2893,19 +2888,8 @@ impl AppWindow {
     }
 
     fn terminal_ended(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane) = block.strip_suffix(SWAP) {
-            if self.team_routes.contains_key(pane)
-                && let Some(t) = self.terms.get(block)
-                && !matches!(t.view.read(cx).ended.as_deref(), Some("exited" | "killed" | "finished"))
-            {
-                // A broken stream alone does not prove the role exited.
-                return;
-            }
-            self.swapped.remove(pane);
-            if self.focused_pane.as_deref() == Some(pane) {
-                self.focused_pane = None;
-            }
-            return self.sync(window, cx);
+        if block.ends_with(SWAP) {
+            return self.end_swapped_terminal(block, window, cx);
         }
         if let Some(address) = self.model.address_of(block) {
             self.notify_launch_failure(&address, window, cx);
@@ -3012,12 +2996,14 @@ impl AppWindow {
         let job = cx.background_executor().spawn(async move {
             let on = launch.machine.as_deref();
             let argv = launch.argv.as_deref().unwrap_or_default();
-            let labels = json!({
+            let labels = if let LaunchTarget::TeamSplit(split) = &launch.target {
+                split.labels(&core.hello["core"]["id"])
+            } else { json!({
                 "herdr.space": crate::mirror::local(&launch.space, on),
                 "herdr.tab": crate::mirror::local(&launch.tab, on),
                 "herdr.seen": "0",
                 "herdr.launch": launch.pane,
-            });
+            }) };
             let result = run_following_folder(launch.cwd.clone(), launch.follow, on, |cwd| {
                 let run = |argv, cwd| core.run(argv, cwd, labels.clone(), on, launch.size, display.clone());
                 match run(argv.to_vec(), cwd.clone()) {
@@ -3039,6 +3025,7 @@ impl AppWindow {
                 this.pending_launches.remove(&launch.pane);
                 let result = result.and_then(|(address, cwd)| {
                     let fresh = FreshLaunch { pane: launch.pane.clone(), address: &address, size: launch.size };
+                    let extra = launch.target.team_shell_identity();
                     let committed = if generation != this.core_generation || this.draining {
                         Err("the core connection changed during launch".into())
                     } else {
@@ -3052,8 +3039,12 @@ impl AppWindow {
                             Ok(value)
                         }
                         Err(error) => {
-                            if this.model.pane_of(&address).is_none() {
-                                this.kill(vec![address], cx);
+                            if this.model.pane_of(&address).is_none() && generation == this.core_generation && !this.draining {
+                                if let Some((team, key)) = extra {
+                                    this.discard_team_shell(&team, &key, &address);
+                                } else {
+                                    this.kill(vec![address], cx);
+                                }
                             }
                             Err(error)
                         }
@@ -3097,6 +3088,7 @@ impl AppWindow {
                 self.add_new_tab(&space, Tab::new(&tab, &name, &pane, address), focus);
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
+            LaunchTarget::TeamSplit(split) => self.commit_team_split(split, address, focus)?,
             LaunchTarget::Split { target, axis } => {
                 let Some(target_space) = self.model.space_of(&target).filter(|s| s.id == space) else {
                     return Err("the target pane changed during launch".into());
@@ -3214,6 +3206,7 @@ impl AppWindow {
         }
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
+        teams::check_open(&m, &props)?;
         if m == "herdr-cn" && focus && let Some(result) = self.reuse_team_tab(&space, name, &props) {
             return Ok(result);
         }
@@ -3230,6 +3223,9 @@ impl AppWindow {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
         let (space, ctx, fallback) = (p.id.clone(), c.id.clone(), p.folder.clone());
+        if let Some(split) = self.prepare_team_split(&target, axis)? {
+            return Ok(self.team_shell_launch(split, space, ctx, fallback, argv, folder));
+        }
         let target_addr = self.model.address_of(&target);
         let follow = folder.is_none();
         let cwd = folder.unwrap_or_else(|| target_addr.as_ref().and_then(|a| self.cwds.get(a).cloned()).unwrap_or(fallback));
@@ -3257,6 +3253,7 @@ impl AppWindow {
         }
         let machine = self.model.space_of(&target).and_then(|s| s.machine.clone());
         self.require_document(machine.as_deref())?;
+        teams::check_open(&name, &props)?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
         self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
         Ok(json!({ "pane": new }))
@@ -3598,6 +3595,9 @@ impl AppWindow {
             && let Some(space) = Self::arg(&args, "id").and_then(|id| self.model.space_of(id))
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
+        if let Err(error) = self.select_header_target(name, &mut args, window, cx) {
+            return json!({"error":error});
+        }
         match self.prepare_launch(name, &args, person, window) {
             Ok(Some(launch)) => {
                 if let Err(error) = self.require_document(launch.machine.as_deref()) {
@@ -3756,7 +3756,7 @@ impl AppWindow {
                 let Some(focus) = Self::focus(a) else { return self.fail("tab.new focus is true or false") };
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let Some(m) = Self::owned(a, "mod") else { return };
-                let r = self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus);
+                let r = self.open_mod_tab(a, name, m, focus);
                 self.answer(r);
             }
             "tab.close" => {
@@ -3836,6 +3836,10 @@ impl AppWindow {
             }
             "pane.close" => {
                 let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else { return self.fail("no pane to close") };
+                if self.teams.routes.contains_key(&pane) {
+                    if let Err(error) = self.close_team_seat(&pane, window, cx) {self.fail(error);}
+                    return;
+                }
                 let Some(c) = self.model.tab_of(&pane) else { return self.fail(format!("no pane {pane:?}")) };
                 if c.root.find(&pane).is_some_and(|n| !n.closable()) {
                     return;
@@ -3850,7 +3854,9 @@ impl AppWindow {
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
-                    self.model.toggle_zoom(&pane);
+                    if !self.toggle_team_zoom(&pane) {
+                        self.model.toggle_zoom(&pane);
+                    }
                 }
             }
             "pane.focus" => {
@@ -3875,7 +3881,7 @@ impl AppWindow {
                 self.model.focus_pane(&p);
                 self.focused_pane = None;
                 self.agent = self.model.address_of(&p);
-                if !self.team_routes.contains_key(&p) {
+                if !self.teams.routes.contains_key(&p) {
                     self.swapped.remove(&p);
                 }
             }
@@ -3976,22 +3982,13 @@ impl AppWindow {
                 let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane());
                 let target = Self::owned(a, "terminal");
                 if let Some(p) = pane {
+                    let own = match self.prepare_terminal_view(&p, target.as_deref()) {
+                        Ok(own) => own,
+                        Err(error) => return self.fail(error),
+                    };
                     match target {
-                        Some(t) if self.model.tab_of(&p).and_then(|tab| tab.root.find(&p))
-                            .is_some_and(|n| matches!(n.content(), Some(Content::Mod{name,..}) if name=="herdr-cn")) => {
-                            match self.team_terminal(&p,&t) {
-                                Ok(route) => { self.team_routes.insert(p.clone(),route); }
-                                Err(e) => return self.fail(e),
-                            }
-                            self.swapped.insert(p.clone(),t);
-                            self.model.focus_pane(&p);
-                        }
-                        Some(t) if !self.live.contains_key(&t) => return self.fail(format!("no running terminal {t:?}")),
-                        Some(t) if teams::role_terminal(&self.live[&t]) => {
-                            return self.fail("请在所属小队打开角色终端 / Open the role in its own team");
-                        }
                         // One with a pane of its own is shown there.
-                        Some(t) if let Some(own) = self.model.pane_of(&t) => {
+                        Some(_) if let Some(own) = own => {
                             self.swapped.remove(&p);
                             self.model.focus_pane(&own);
                         }
@@ -4224,13 +4221,7 @@ impl AppWindow {
                     return self.fail(format!("no stack {s:?} with a child {ch:?}"));
                 }
             }
-            "mod.open" if Self::arg(a, "name") == Some("herdr-cn") && self.model.active_space().is_some_and(|s| s.machine.is_none()) => {
-                let s = self.model.active_space().unwrap();
-                let props = json!({"page":"templates","space":s.id,"project":s.folder});
-                let name = if crate::cn::chinese() { "小队模板" } else { "Team templates" };
-                let result = self.new_mod_tab(None, name, "herdr-cn".into(), props, true);
-                self.answer(result);
-            }
+            "mod.open" if let Some(result) = self.open_team_templates(a) => self.answer(result),
             "mod.open" => {
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let Some(f) = self.view_mod(name) else { return self.fail(format!("no mod folder {name:?}")) };
@@ -4411,6 +4402,9 @@ impl AppWindow {
     /// `pane.go`: the nearest pane or focusable mod.
     fn go(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(from) = self.focused_block.clone().or_else(|| self.model.focused_pane()) else { return };
+        if self.focus_team_neighbor(&from, dir, cx) {
+            return self.sync(window, cx);
+        }
         let to = self.model.active_tab().filter(|tab| tab.zoomed.as_deref() == Some(from.as_str()))
             .and_then(|tab| self.unzoomed_neighbor(tab, &from, dir))
             .or_else(|| self.neighbor(&from, dir, true));
@@ -4479,8 +4473,10 @@ impl AppWindow {
             if tab.zoomed.is_some() {
                 return Ok(());
             }
-            let root = &tab.root;
-            let path = root.path_to(pane).ok_or_else(|| format!("no pane {pane:?}"))?;
+            let team = self.team_pane_tree(pane);
+            let root = team.as_ref().unwrap_or(&tab.root);
+            let slot = team.as_ref().and_then(|_| self.swapped.get(pane)).map(|a| self.swap_view_slot(pane, a));
+            let path = root.path_to(slot.as_deref().unwrap_or(pane)).ok_or_else(|| format!("no pane {pane:?}"))?;
             let mut found = None;
             for i in (0..path.len().saturating_sub(1)).rev() {
                 let Some(node) = root.find(&path[i]) else { continue };
@@ -4795,6 +4791,10 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
+            Request::TeamLayoutApplied { space, project, team } => {
+                self.restore_team_proportions(&space, &project, &team);
+                cx.notify();
+            }
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
@@ -4912,17 +4912,7 @@ impl AppWindow {
             self.update_ready = ready;
             cx.notify();
         }
-        let revision = crate::cn::revision();
-        if revision != self.cn_revision {
-            self.cn_revision = revision;
-            #[cfg(target_os="macos")]
-            if self.cn_locale != crate::cn::chinese() {
-                self.cn_locale = crate::cn::chinese();
-                crate::macos::refresh_menus(cx);
-            }
-            mods::cn_changed();
-            self.refresh_mods_matching(mods::snapshot_changed, None, cx);
-        }
+        self.poll_cn(window, cx);
         // The settings screen shows versions and progress: redraw mods when they move.
         let status = crate::update::status().to_string();
         if status != self.update_status {
@@ -5220,16 +5210,23 @@ impl AppWindow {
         }
         let mut backgrounds = HashMap::new();
         if let Some(tab) = self.model.active_tab().filter(|_| self.shows_tab()) {
-            let frame = self.pane_frame();
-            let square_frame = frame.is_some_and(|frame| frame.style.radius.unwrap_or(0.) == 0.);
-            let paints_header = frame.and_then(|frame| frame.style.header.as_ref()).is_some_and(|header| header.program_background);
-            for pane in tab.shown().visible_blocks().into_iter().filter(|pane| pane.terminal().is_some()) {
-                if let Some(terminal) = self.pane_term(&pane.id) {
-                    let extend = square_frame && pane.radius.unwrap_or(0.) == 0.
-                        && !agent.is_some_and(|agent| agent.view == terminal.view);
-                    let color = TerminalView::set_padding_extension(&terminal.view, extend, cx);
-                    if paints_header && let Some(color) = color {
-                        backgrounds.insert(pane.id.clone(), Self::veiled_program_background(color, self.veil(frame.and_then(|f| f.style.veil), &pane.id)));
+            let outer = self.pane_frame();
+            for block in tab.shown().visible_blocks() {
+                let team = self.team_pane_tree(&block.id);
+                let frame = match &team {
+                    Some(root) => self.team_frame(&block.id, root),
+                    None => outer,
+                };
+                let square_frame = frame.is_some_and(|frame| frame.style.radius.unwrap_or(0.) == 0.);
+                let paints_header = frame.and_then(|frame| frame.style.header.as_ref()).is_some_and(|header| header.program_background);
+                for pane in team.as_ref().unwrap_or(block).terminals() {
+                    if let Some(terminal) = self.pane_term(&pane.id) {
+                        let extend = square_frame && pane.radius.unwrap_or(0.) == 0.
+                            && !agent.is_some_and(|agent| agent.view == terminal.view);
+                        let color = TerminalView::set_padding_extension(&terminal.view, extend, cx);
+                        if paints_header && let Some(color) = color {
+                            backgrounds.insert(pane.id.clone(), Self::veiled_program_background(color, self.veil(frame.and_then(|f| f.style.veil), &pane.id)));
+                        }
                     }
                 }
             }
@@ -5369,6 +5366,11 @@ impl AppWindow {
     fn veil(&self, veil: Option<f32>, pane: &str) -> Option<f32> {
         let v = veil?;
         let tab = self.model.active_tab()?;
+        let owner = teams::owner_pane(pane);
+        if owner != pane && self.teams.routes.contains_key(owner) {
+            let selected = self.swapped.get(owner)?;
+            return (self.swap_view_slot(owner, selected) != pane).then_some(v.clamp(0., 1.));
+        }
         (tab.zoomed.is_none() && tab.focused_pane().as_deref() != Some(pane)).then_some(v.clamp(0., 1.))
     }
 
@@ -5393,8 +5395,7 @@ impl AppWindow {
             Kind::Block { content } => {
                 let inner = self.render_block(n, content, focused, scope, rendered_dividers, cx);
                 if n.is_pane() {
-                    // Team pages already own a tab strip and their own navigation.
-                    let frame = frame.filter(|_| !matches!(content, Content::Mod { name, .. } if name == "herdr-cn"));
+                    let frame = frame.filter(|_| !teams::owns_frame(content));
                     match frame {
                         Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, scope, cx)),
                         None => el.child(match scope.pane_cover() {
@@ -5458,37 +5459,33 @@ impl AppWindow {
         }
     }
 
-    fn render_pane_terminal(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(t) = self.pane_term(id) else { return div().into_any_element() };
-        let id = id.to_owned();
-        div()
-            .size_full()
-            .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                // Overlay terminals keep their own focus; role terminals focus the owning pane.
-                if this.focused_pane.as_deref() != Some(id.as_str())
-                    && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
-                {
-                    this.model.focus_pane(&id);
-                    this.focused_pane = Some(id.clone());
-                    this.synced_model_pane = this.model.focused_pane();
-                    this.publish(cx);
-                    this.save();
-                    cx.notify();
-                }
-            }))
-            .child(shown_terminal(&t.view, cx))
-            .into_any_element()
-    }
-
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
-            Content::Terminal { .. } => self.render_pane_terminal(&n.id, cx),
-            Content::Mod { name, .. } if name == "herdr-cn" && self.team_routes.contains_key(&n.id) => {
-                let strip = self.render_slot(&n.id, cx);
-                div().size_full().flex().flex_col().overflow_hidden()
-                    .child(div().w_full().h(settings::z(44.)).flex_none().child(strip))
-                    .child(div().flex_1().min_h_0().child(self.render_pane_terminal(&n.id, cx)))
-                    .into_any_element()
+            Content::Terminal { .. } => match self.pane_term(&n.id) {
+                Some(t) => {
+                    let id = n.id.clone();
+                    div()
+                        .size_full()
+                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                            // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
+                            if this.focused_pane.as_deref() != Some(id.as_str())
+                                && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
+                            {
+                                this.model.focus_pane(&id);
+                                this.focused_pane = Some(id.clone());
+                                this.synced_model_pane = this.model.focused_pane();
+                                this.publish(cx);
+                                this.save();
+                                cx.notify();
+                            }
+                        }))
+                        .child(shown_terminal(&t.view, cx))
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            Content::Mod { name, props } if teams::owns_frame(content) => {
+                self.render_team_block(&n.id, name, props, focused, scope, rendered_dividers, cx)
             }
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
@@ -5714,8 +5711,10 @@ impl AppWindow {
     fn drag_to(&mut self, pos: Point<Pixels>) {
         let Some(d) = &self.drag else { return };
         let (container, index, axis) = (d.container.clone(), d.index, d.axis);
+        let mut team_node = self.team_divider_node(&container);
         let node = self.shown_chrome().find(&container)
-            .or_else(|| self.model.tabs().find_map(|tab| tab.root.find(&container)));
+            .or_else(|| self.model.tabs().find_map(|tab| tab.root.find(&container)))
+            .or(team_node.as_ref());
         let Some(node) = node else { return };
         let Some((a, b, resize)) = self.resizable_divider(node, index) else { return };
         let bounds = self.bounds.borrow();
@@ -5774,6 +5773,9 @@ impl AppWindow {
             }
         } else if let Some(parent) = self.find_node_mut(&container) {
             resize(parent);
+        } else if let Some(parent) = team_node.as_mut() {
+            resize(parent);
+            self.teams.dividers.remember(parent);
         }
     }
 
@@ -6544,12 +6546,12 @@ impl Render for AppWindow {
             self.window_terminal = in_window;
             self.publish(cx);
         }
-        if let Some(id) = clicked.as_deref().map(|slot| slot.strip_suffix(SWAP).unwrap_or(slot))
-            && self.focused_pane.as_deref() != Some(id)
-            && (self.model.tab_of(id).is_some() || terminal_block(self.shown_chrome(), Some(id)).is_some())
+        if let Some(id) = clicked.map(|slot| self.clicked_pane(slot, cx))
+            && self.focused_pane.as_deref() != Some(id.as_str())
+            && (self.model.tab_of(&id).is_some() || terminal_block(self.shown_chrome(), Some(&id)).is_some())
         {
-            self.model.focus_pane(id);
-            self.focused_pane = Some(id.to_owned());
+            self.model.focus_pane(&id);
+            self.focused_pane = Some(id);
             self.synced_model_pane = self.model.focused_pane();
             self.publish(cx);
         }
@@ -8370,69 +8372,7 @@ export default class TestSettings extends Settings {
         });
     }
 
-    #[test]
-    fn role_views_follow_their_pane_and_drop_on_route_loss() {
-        in_own_process("team_terminal_switch");
-    }
-
-    #[gpui::test]
-    fn team_terminal_switch(cx: &mut gpui::TestAppContext) {
-        use crate::layout::{Axis, Content, Node};
-        use crate::model::Tab;
-        use serde_json::json;
-        if !running_alone("team_terminal_switch") { return; }
-        let (view, cx) = open_window(cx, "unused", "", json!({
-            "id":"root", "type":"block", "content":{"tab":"active"}
-        }));
-        let mut core = crate::hc::offline();
-        std::sync::Arc::get_mut(&mut core).unwrap().hello = json!({"core":{"id":"c"}});
-        let record = json!({"address":"t2","state":"live","labels":{
-            "herdr-cn.core":"c","herdr-cn.route":"r","herdr-cn.member":"dev",
-            "herdr-cn.agent":"codex","herdr-cn.mission":"team","herdr-cn.task":"@team"
-        }});
-        let snapshot = json!({"team":{"crew":{"members":[{"id":"dev","agent":"codex"}]}},
-            "conversations":[{"member":"dev","terminal":"t2","owner":"r"}]});
-        view.update_in(cx, |this, window, cx| {
-            this.core = core;
-            this.model.add_space("s", "one", "/one", Tab::new("a", "", "pa", "t1"));
-            let role = Node::block("pb", Content::Mod { name: "herdr-cn".into(), props:
-                json!({"page":"team","team":"team","space":"s","project":"/one"}) });
-            assert!(this.model.split_with("pa", Axis::Row, role));
-            this.live.insert("t1".into(), json!({"address":"t1","state":"live"}));
-            this.live.insert("t2".into(), record.clone());
-            this.swapped.insert("pb".into(), "t2".into());
-            this.team_routes.insert("pb".into(), super::teams::TeamRoute::from_snapshot(&snapshot, "t2").unwrap());
-            this.sync(window, cx);
-            assert!(this.pane_focus("pb", cx).unwrap().is_focused(window));
-            this.run("pane.focus", json!({"pane":"pa"}), window, cx);
-            assert!(this.pane_focus("pa", cx).unwrap().is_focused(window));
-            assert_eq!(this.team_views()[0]["active"], false);
-            this.run("pane.focus", json!({"pane":"pb"}), window, cx);
-            assert_eq!(this.team_views()[0]["terminal"], "t2");
-            let result = this.run_as("terminal.show", json!({"pane":"pb","terminal":"t9"}), false, window, cx);
-            assert!(result.get("error").is_some());
-            assert_eq!(this.team_views()[0]["terminal"], "t2", "a stale selection is not a request to hide");
-            this.model.add_space("s2", "two", "/two", Tab::new("b", "", "pc", "t3"));
-            this.sync(window, cx);
-            assert!(!this.terms.contains_key("pb#swap"));
-            assert_eq!(this.team_views()[0]["active"], false);
-            this.model.focus_pane("pb");
-            this.sync(window, cx);
-            assert!(this.pane_focus("pb", cx).unwrap().is_focused(window));
-            this.terms["pb#swap"].view.update(cx, |t, _| t.ended = Some("holder_lost".into()));
-            this.terminal_ended("pb#swap", window, cx);
-            assert_eq!(this.team_views()[0]["terminal"], "t2");
-            let mut changed = record;
-            changed["labels"]["herdr-cn.member"] = json!("other");
-            this.terminals_listed(json!({"terminals":[{"address":"t1","state":"live"},
-                {"address":"t3","state":"live"},changed]}), window, cx);
-            assert!(!this.terms.contains_key("pb#swap"));
-            assert!(this.team_views()[0]["terminal"].is_null());
-            assert!(this.team_routes.is_empty());
-            assert_eq!(this.model.focused_pane().as_deref(), Some("pb"));
-            assert!(this.terms.contains_key("pa"), "the ordinary terminal stays attached");
-        });
-    }
+    include!("window/team_tests.rs");
 
     #[test]
     fn layout_terminals_survive_stream_loss_until_confirmed_closed() {

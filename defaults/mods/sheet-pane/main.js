@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, props, run, theme, home, settings } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -40,10 +40,12 @@ export default class Pane extends View {
     const label = {"split-right":"Split right","split-down":"Split down",zoom:"Zoom pane",unzoom:"Show all panes",close:"Close pane"}[icon];
     return div()
       .id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
+      .flex_none().cursor_pointer()
       .p(3)
       .rounded(4)
       .text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .focus((s) => s.bg(t.hover).text_color(t.accent))
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run(command, args);
@@ -52,7 +54,7 @@ export default class Pane extends View {
   }
 
   render() {
-    const pane = props()?.pane;
+    const { pane, teamSeat } = props() ?? {};
     const all = panes();
     const p = all.find(p => p.pane === pane);
     if (!p) return div();
@@ -64,27 +66,38 @@ export default class Pane extends View {
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
+    // Leave room for the four native actions even in nested team splits.
+    const width = teamSeat ? (this.width ?? Infinity) / settings().zoom : Infinity;
+    const compact = width < 280;
+    const tiny = width < 160;
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
-      .px(14)
-      .gap(8)
+      .px(compact ? 6 : 14)
+      .gap(tiny ? 2 : compact ? 4 : 8)
       .items_center()
       .when(!background, el => el.bg(t.background))
       .text_size(12.5)
+      .when(teamSeat, el => el.tab_index(0).accessibility_label(name).tooltip(name)
+        .focus(s => s.bg(t.hover))
+        .on_size_change(({ width }, cx) => {
+          if (width !== this.width) { this.width = width; cx.notify(); }
+        }))
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }))
-      .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
-      .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
-      .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
+      .when(Boolean(pic) && !tiny, (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
+      .child(div().when(!teamSeat, el => el.flex_none()).when(teamSeat, el => el.min_w(0).flex_shrink(1))
+        .truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
+      .when(p.zoomed && width >= 380, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
         .bg(t.accent + "24").text_size(11).font_medium().text_color(t.accent).cursor_pointer()
-        .hover(s => s.bg(t.accent + "38")).tooltip("Show all panes")
+        .role("button").tab_index(0).accessibility_label("Show all panes").tooltip("Show all panes")
+        .hover(s => s.bg(t.accent + "38")).focus(s => s.bg(t.accent + "38"))
         .on_click((_e, cx) => { cx.stop_propagation(); run("pane.zoom", { pane }); })
         .child(svg("mods/pane/unzoom.svg").size(12))
         .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
-      .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-      .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
+      .when(st === "blocked", el => el.child(div().flex_none().px(compact ? 3 : 6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).tooltip("Needs you").child(compact ? "!" : "Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(p.focused || this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))

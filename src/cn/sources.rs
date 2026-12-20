@@ -1,0 +1,329 @@
+//! Local CLI session discovery is only requested when opening a picker. The
+//! source is checked again by the scheduler immediately before terminal.run.
+use super::{CORE, runtime};
+use crate::hc::Core;
+use herdr_cn_runtime::{SessionSource, SourceMode, is_local_terminal, native};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+fn profile(agent: &str) -> Result<(&'static str, PathBuf), String> {
+    let (key, dir) = match agent {
+        "claude" => ("CLAUDE_CONFIG_DIR", ".claude"),
+        "codex" => ("CODEX_HOME", ".codex"),
+        _ => return Err("不支持的智能体 / Unsupported agent".into()),
+    };
+    let home = std::env::var_os(key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::mods::home().join(dir));
+    if !home.is_absolute() {
+        return Err("会话目录无效 / Invalid CLI home".into());
+    }
+    Ok((key, home))
+}
+
+#[derive(Default)]
+struct Busy {
+    ids: HashSet<String>,
+    unknown: bool,
+}
+
+fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
+    let mut result = Busy::default();
+    for r in records {
+        if r["state"] == "finished" || !r["address"].as_str().is_some_and(is_local_terminal) {
+            continue;
+        }
+        let argv = |v: &Value| {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let args = argv(&r["argv"]);
+        let fg = argv(&r["foreground"]["argv"]);
+        let matches = |s: &str| {
+            Path::new(s)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|key| {
+                    key.eq_ignore_ascii_case(agent) || (agent == "claude" && key == "claude-code")
+                })
+        };
+        if r["labels"]["herdr-cn.agent"] != agent
+            && ![
+                &r["status"]["app"],
+                &r["foreground"]["name"],
+                &r["report"]["app"],
+            ]
+            .iter()
+            .any(|v| v.as_str().is_some_and(matches))
+            && !args
+                .iter()
+                .take(2)
+                .chain(fg.iter().take(2))
+                .any(|s| matches(s))
+        {
+            continue;
+        }
+        let owned = [
+            &r["labels"]["herdr-cn.session"],
+            &r["status"]["session_id"],
+            &r["report"]["session_id"],
+        ]
+        .iter()
+        .filter_map(|s| s.as_str())
+        .find_map(|s| Uuid::parse_str(s).ok());
+        if let Some(id) = owned {
+            result.ids.insert(id.to_string());
+            continue;
+        }
+        // Never treat the parent of a fork as the identity of its child.
+        let mut identified = false;
+        for cmd in [&fg, &args] {
+            if cmd.iter().any(|s| s == "fork" || s == "--fork-session") {
+                continue;
+            }
+            for i in 0..cmd.len() {
+                let (arg, value) = cmd[i]
+                    .split_once('=')
+                    .unwrap_or((&cmd[i], cmd.get(i + 1).map_or("", String::as_str)));
+                if matches!(arg, "--session-id" | "--resume" | "-r" | "resume")
+                    && let Ok(id) = Uuid::parse_str(value)
+                {
+                    result.ids.insert(id.to_string());
+                    identified = true;
+                }
+            }
+        }
+        if !identified
+            && r["cwd"]
+                .as_str()
+                .is_none_or(|s| Path::new(s).canonicalize().ok() == cwd.canonicalize().ok())
+        {
+            // Unknown same-project CLIs cannot safely be excluded. Fork stays available.
+            result.unknown = true;
+        }
+    }
+    result
+}
+
+fn query_busy(core: &Core, agent: &str, cwd: &Path) -> Result<Busy, String> {
+    let response = core
+        .call_timeout("terminal.list", json!({}), Duration::from_secs(3))
+        .map_err(|_| "无法确认会话占用 / Cannot verify active sessions")?;
+    let records = response["terminals"]
+        .as_array()
+        .ok_or("终端列表不可用 / Missing terminal list")?;
+    Ok(busy(records, agent, cwd))
+}
+
+fn list(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<native::Session>, String> {
+    native::sessions(agent, home, cwd).map_err(|_| {
+        "无法读取当前目录的会话索引 / Cannot read the session index for this directory".into()
+    })
+}
+
+struct Lookup {
+    scope: Value,
+    started: Instant,
+    result: mpsc::Receiver<Result<Value, String>>,
+}
+
+// The host bridge is synchronous. Keep potentially slow disk and Core reads
+// out of the UI thread, with one-use tickets scoped to the originating picker.
+pub(super) fn discover(req: &Value) -> Result<Value, String> {
+    static LOOKUPS: LazyLock<Mutex<HashMap<String, Lookup>>> = LazyLock::new(Default::default);
+    let mut lookups = LOOKUPS
+        .lock()
+        .map_err(|_| "会话索引不可用 / Session index unavailable")?;
+    lookups.retain(|_, item| item.started.elapsed() < Duration::from_secs(20));
+    let scope = json!({"space":req["space"],"project":req["project"],"member":req["member"]});
+    if let Some(ticket) = req["ticket"].as_str() {
+        let lookup = lookups
+            .get(ticket)
+            .filter(|item| item.scope == scope)
+            .ok_or("请重新打开会话列表 / Reopen the session list")?;
+        let result = match lookup.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(json!({"ticket":ticket})),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("会话查询中断 / Session lookup interrupted".into())
+            }
+        };
+        lookups.remove(ticket);
+        return result;
+    }
+    if lookups.len() >= 16 {
+        return Err("请稍后再试 / Too many session lookups".into());
+    }
+    let ticket = Uuid::new_v4().to_string();
+    let (tx, result) = mpsc::sync_channel(1);
+    let input = scope.clone();
+    std::thread::Builder::new()
+        .name("cn-session-index".into())
+        .spawn(move || {
+            let _ = tx.send(discover_now(&input));
+        })
+        .map_err(|_| "会话查询不可用 / Cannot start session lookup")?;
+    lookups.insert(
+        ticket.clone(),
+        Lookup {
+            scope,
+            started: Instant::now(),
+            result,
+        },
+    );
+    Ok(json!({"ticket":ticket}))
+}
+
+fn discover_now(req: &Value) -> Result<Value, String> {
+    let m = &req["member"];
+    let agent = m["agent"].as_str().unwrap_or_default();
+    let (_, home) = profile(agent)?;
+    let project = Path::new(req["project"].as_str().unwrap_or_default());
+    let cwd = [&m["worktree"], &m["cwd"]]
+        .iter()
+        .filter_map(|p| p.as_str())
+        .find(|s| !s.is_empty())
+        .map_or(project, Path::new);
+    if !cwd.is_absolute()
+        || !project.is_absolute()
+        || !cwd.canonicalize().is_ok_and(|dir| {
+            project
+                .canonicalize()
+                .is_ok_and(|root| dir.starts_with(root))
+        })
+    {
+        return Err(
+            "仅可使用当前项目下的会话 / Choose a session directory inside this project".into(),
+        );
+    }
+    let found = list(agent, &home, cwd)?;
+    let reserved = runtime()?.reserved_sessions(agent)?;
+    let core = CORE
+        .read()
+        .unwrap()
+        .clone()
+        .ok_or("本机 Core 断开 / Local Core disconnected")?;
+    let active = query_busy(&core, agent, cwd)?;
+    let entries = found
+        .into_iter()
+        .take(256)
+        .map(|item| {
+            let busy = item.busy
+                || active.unknown
+                || active.ids.contains(&item.id)
+                || reserved.contains(&item.id);
+            json!({"id":item.id,"updated":item.updated,"busy":busy})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"sources":entries,"unknown":active.unknown}))
+}
+
+pub(super) fn verify(
+    core: &Core,
+    agent: &str,
+    cwd: &Path,
+    source: &SessionSource,
+    env: &mut Value,
+) -> Result<(), String> {
+    let (var, home) = profile(agent)?;
+    verify_in(core, agent, cwd, source, &home)?;
+    // The desktop and a long-running Core can have different inherited homes.
+    env[var] = json!(home);
+    Ok(())
+}
+
+fn verify_in(
+    core: &Core,
+    agent: &str,
+    cwd: &Path,
+    source: &SessionSource,
+    home: &Path,
+) -> Result<(), String> {
+    let item = list(agent, home, cwd)?
+        .into_iter()
+        .find(|entry| entry.id == source.id)
+        .ok_or(
+            "当前目录没有对应的会话历史。未发送过消息的会话可能尚未保存，请检查会话是否已移动或归档 / No matching history in this folder. Empty sessions may not be saved. Check for moved or archived sessions.",
+        )?;
+    if source.mode == SourceMode::Resume {
+        let active = query_busy(core, agent, cwd)?;
+        if item.busy || active.unknown || active.ids.contains(&source.id) {
+            return Err("会话已占用或无法确认空闲，请退出原会话或使用分支 / Session may be active. Exit it or choose a fork".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hc::with_test_rpc;
+
+    #[test]
+    fn native_busy_uses_local_live_argv_or_labels_and_treats_unknown_identity_conservatively() {
+        let cwd = std::env::temp_dir();
+        let id = Uuid::new_v4().to_string();
+        let record = json!({"address":"t3","state":"live","cwd":cwd,
+            "argv":["codex.exe","resume",id]});
+        let check = |r: Value| busy(&[r], "codex", &cwd);
+        assert!(check(record.clone()).ids.contains(&id));
+        let mut changed = record.clone();
+        changed["state"] = json!("finished");
+        assert!(check(changed).ids.is_empty());
+        let mut changed = record.clone();
+        changed["address"] = json!("other/t3");
+        assert!(check(changed).ids.is_empty());
+        let mut changed = record;
+        changed["argv"] = json!(["codex"]);
+        assert!(check(changed.clone()).unknown);
+        changed["labels"] = json!({"herdr-cn.session":id,"herdr-cn.agent":"codex"});
+        assert!(check(changed.clone()).ids.contains(&id));
+        assert!(!check(changed).unknown);
+    }
+
+    #[test]
+    fn native_start_rechecks_the_cli_folder_and_busy_state_on_an_offline_core() {
+        let tmp = std::env::temp_dir().join(format!("hcn-source-{}", Uuid::new_v4()));
+        let dir = tmp.join("sessions/2026/10/01");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = dir.join(format!("rollout-date-{id}.jsonl"));
+        std::fs::write(
+            &path,
+            json!({"type":"session_meta","payload":{"id":id,"cwd":tmp,"source":"cli"}}).to_string(),
+        )
+        .unwrap();
+        let mut source = SessionSource {
+            mode: SourceMode::Resume,
+            id: id.clone(),
+        };
+        let free = with_test_rpc(|req| {
+            assert_eq!(req["method"], "terminal.list");
+            Some(Ok(json!({"terminals":[]})))
+        });
+        let active = with_test_rpc(move |req| {
+            assert_eq!(req["method"], "terminal.list");
+            Some(Ok(
+                json!({"terminals":[{"address":"t4","state":"live","argv":["codex","resume",id]}]}),
+            ))
+        });
+        assert!(verify_in(&free, "codex", &tmp, &source, &tmp).is_ok());
+        assert!(verify_in(&free, "codex", &dir, &source, &tmp).is_err());
+        assert!(verify_in(&active, "codex", &tmp, &source, &tmp).is_err());
+        source.mode = SourceMode::Fork;
+        assert!(verify_in(&active, "codex", &tmp, &source, &tmp).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        assert!(verify_in(&free, "codex", &tmp, &source, &tmp).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+}

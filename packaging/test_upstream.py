@@ -92,6 +92,34 @@ preview refs/tags/v1.0.0-rc1"""
         self.assertEqual(Path("defaults/mods/herdr-cn/main.js").read_text(), "custom\n")
         self.assertEqual(json.loads(Path("upstream.json").read_text())["app"]["commit"], self.tip)
 
+    def test_patch_audit_distinguishes_overlay_from_upstream_and_keeps_index(self):
+        self.checkout()
+        path = Path("defaults/mods/untouched/main.js")
+        name = path.as_posix()
+        pin = self.commit({name: "original\n"})
+        self.commit({"defaults/mods/sheet-side/extension.js": "cn only\n"})
+        Path("src/main.rs").write_bytes(b"original\r\n")
+        path.write_bytes(b"first\n")
+        sync.git("add", name)
+        index = sync.git("diff", "--cached", "--binary")
+        path.write_bytes(b"first\nsecond\n")
+        root = Path.cwd()
+        self.assertEqual(sync.cn_patches.measure(root, root, pin), {name: (2, 1)})
+        with self.assertRaisesRegex(SystemExit, "untouched/main.js"):
+            sync.cn_patches.audit(root, root, pin, root / "audit.txt")
+        self.assertEqual(sync.git("diff", "--cached", "--binary"), index)
+        self.assertEqual(path.read_bytes(), b"first\nsecond\n")
+        path.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing or replaced"):
+            sync.cn_patches.measure(root, root, pin)
+
+    def test_excess_patch_stops_trial_before_baseline_changes(self):
+        with self.assertRaisesRegex(SystemExit, "src/main.rs"):
+            self.inspect({"README.md": "updated\n"}, {"src/main.rs": "custom\n" * 175})
+        self.assertIn("src/main.rs", (sync.REPORT / "cn-patches.txt").read_text())
+        self.assertFalse((sync.REPORT / "candidate.patch").exists())
+        self.assertEqual(json.loads(Path("upstream.json").read_text())["app"]["commit"], self.base)
+
     def test_review_keeps_all_changes_in_patch_and_blocks_baseline(self):
         self.inspect_review({".github/workflows/ci.yml": "new", "packaging/release.py": "changed",
                              "README.md": "changed", "src/main.rs": "updated\n"})

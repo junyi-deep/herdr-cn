@@ -10,6 +10,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod mcp;
+
 const HELP:&str="herdr-cn-report [--spool DIR --message ID] [--route OWNER --member ID] [--id STABLE_ID] KIND [BODY] [--to MEMBER|*|user] [--artifacts REFS] [--verification EVIDENCE] [--session UUID]
   Role terminals inherit HERDR_CN_SPOOL, HERDR_CN_MESSAGE, HERDR_CN_ROUTE and HERDR_CN_MEMBER.
   received | processed                    Confirm receipt / processing of a message
@@ -20,7 +22,15 @@ const HELP:&str="herdr-cn-report [--spool DIR --message ID] [--route OWNER --mem
 Use one stable --id per distinct event and reuse it on retries. A queued report is not yet imported.";
 
 fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|s| s == "--hook") {
+        args.next();
+        let agent = args.next().filter(|_| args.next().is_none());
+        return herdr_cn_runtime::hooks::run(agent.as_deref());
+    }
+    if args.peek().is_some_and(|s| s == "--mcp") {
+        return mcp::run(args.skip(1).collect());
+    }
     let mut doc = json!({"id":Uuid::new_v4().simple().to_string()});
     let mut spool = env::var_os("HERDR_CN_SPOOL")
         .map(PathBuf::from)
@@ -73,23 +83,28 @@ fn main() -> Result<()> {
     {
         doc["codex_session"] = json!(session);
     }
+    enqueue(&spool, &doc)?;
+    println!("{}", json!({"queued":doc["id"]}));
+    Ok(())
+}
+
+fn enqueue(spool: &std::path::Path, doc: &serde_json::Value) -> Result<()> {
     ensure!(
         spool.is_absolute() && spool.is_dir(),
         "--spool requires the existing application spool directory"
     );
-    herdr_cn_runtime::validate_report(&doc)?;
+    herdr_cn_runtime::validate_report(doc)?;
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
     let name = format!("{nanos:032}-{}", Uuid::new_v4().simple());
     let tmp = spool.join(format!("{name}.writing"));
     let mut file = File::create_new(&tmp)?;
-    file.write_all(&serde_json::to_vec(&doc)?)?;
+    file.write_all(&serde_json::to_vec(doc)?)?;
     file.sync_all()?;
     drop(file);
     fs::rename(tmp, spool.join(format!("{name}.json")))?;
     #[cfg(unix)]
     File::open(spool)?.sync_all()?;
-    println!("{}", json!({"queued":doc["id"]}));
     Ok(())
 }

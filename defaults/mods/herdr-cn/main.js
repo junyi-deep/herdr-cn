@@ -4,12 +4,29 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { cn, checking, props, closeOverlay, run, theme, settings, spaces } from "herdr";
 import { language } from "./locale.js";
-import { row, column, text, label, button, fields } from "./controls.js";
+import { row, column, text, label, button, fields, dialogSurface } from "./controls.js";
 import { sessions } from "./sessions.js";
 import { forms } from "./forms.js";
 import { activity } from "./activity.js";
+import { permissions } from "./permissions.js";
+import { dialogs } from "./dialogs.js";
+import { roleActions } from "./role-actions.js";
+import { interactions } from "./interactions.js";
+import { mentions } from "./mentions.js";
+import { teamLayout } from "./team-layout.js";
 
 const zh = {
+  "Session layout":"会话布局", "Edit layout":"编辑布局", "Reset":"重置", "Tab":"标签页",
+  "Drag a card to move it. Drag a divider to resize, or double-click it to split equally.":"拖动卡片移动会话，拖动分隔线调整大小，双击分隔线恢复等分。",
+  "Resize columns":"调整左右宽度", "Resize rows":"调整上下高度",
+  "Drag or use arrow keys. Double-click to split equally.":"拖动或用方向键微调，双击恢复等分。",
+  "Rename tab":"重命名标签页", "Double-click to rename":"双击重命名", "Tab name":"标签页名称",
+  "Move into tab":"移入标签页", "New tab":"新标签页", "Default layout":"默认布局",
+  "Use at most 64 characters without control characters.":"标签页名称限 64 个字符，不能含控制字符。",
+  "Sessions":"会话", "Terminal":"终端", "Apply layout":"应用布局", "Apply":"应用",
+  "Move to a separate tab":"移到独立标签页", "Separate tab":"独立标签", "Move session":"移动会话",
+  "Move to a new tab before":"独立成页并插入到此页之前", "Select a session, then place it":"点选目标卡片边缘放置，也可聚焦目标后按方向键。",
+  "Left":"左侧", "Right":"右侧", "Above":"上方", "Below":"下方","Use at most 8 nested splits.":"分屏最多嵌套 8 层。",
   "Create a team":"创建智能小队", "Team name":"队伍名称", "Enter a team name.":"请输入队伍名称。",
   "Empty team":"空白小队", "Change template":"切换模板", "Search team templates":"搜索小队模板",
   "Role sessions":"角色会话", "Open a team in the workspace.":"从工作区选择一个小队。",
@@ -20,7 +37,7 @@ const zh = {
   "The workspace is unavailable.":"当前工作区不可用。", "Use template":"使用模板",
   "This role is not ready.":"此角色尚未就绪。", "New team":"新建小队",
   "Choose a member":"选择成员", "Back to latest":"回到最新消息",
-  "Ctrl+Enter to send":"Ctrl+Enter 发送", "⌘ Enter to send":"⌘ Enter 发送",
+  "Enter to send · Shift+Enter for a new line":"Enter 发送 · Shift+Enter 换行",
 };
 
 export default class Workbench extends View {
@@ -36,14 +53,24 @@ export default class Workbench extends View {
     this.tabs = ScrollHandle.new();
     this.offset = this.cursor = 0;
     this.hidden = new Set();
-    const {l} = this.words();
+    this.t = this.words();
+    const {l} = this.t;
+    this.dialog = this.options.overlay && ["role-edit","template-copy","role-action"].includes(this.page);
+    if (this.dialog && !checking()) {
+      if(this.page==="role-action") this.initRoleAction();
+      else this.initDialog();
+    }
+    this.layoutDialog = this.options.overlay && this.page==="layout-edit";
+    if (this.layoutDialog && !checking()) this.initLayoutEditor();
     if (this.page === "create") {
+      this.permission = "collaboration";
       this.entry = fields({query:"",name:""},[],{query:l("Search team templates"),name:l("Team name")});
       this.resultsScroll = ScrollHandle.new();
       this.entry.query.ref.on("change",(_e,cx) => {
         this.cursor=0; this.resultsScroll.scroll_to_item(0); cx.notify();
       });
       this.entry.query.ref.on("submit",(_e,cx) => { this.selectTemplate(this.results()[this.cursor] || null); cx.notify(); });
+      this.entry.name.ref.on("change",(_e,cx) => { this.review = null; cx.notify(); });
       this.entry.name.ref.on("submit",(_e,cx) => { this.create();cx.notify(); });
       // The workspace restores pane focus after mounting the mod.
       if (!checking()) cx.timer.after(60,() => {
@@ -52,6 +79,7 @@ export default class Workbench extends View {
       });
     }
     if (this.page === "team") {
+      this.initMentions(cx);
       this.chat = fields({body:""},["body"],{body:l("Message everyone or @mention a member…")});
       const ref = this.chat.body.ref;
       ref.set_auto_grow(2,6);
@@ -60,15 +88,19 @@ export default class Workbench extends View {
         cx.notify();
       });
       ref.on("submit",(event,cx) => {
-        if (!event.secondary || event.shift || !this.data.team || !this.view?.active || this.view.terminal || this.form || this.showPeople) return;
-        // Native multiline fields emit submit after inserting the line break.
+        // Listen to native submit so the IME can consume Enter for candidate selection.
+        if (event.shift || !this.data.team?.crew.members.length || !this.view?.active || this.view.terminal || this.form || this.showPeople) return;
+        // The textarea already inserted a newline. Undo just that edit before
+        // sending, keeping the draft and caret intact if delivery fails.
         const pos = ref.selected_range().end;
         const value = ref.value();
         if (pos && value[pos-1]==="\n") {
           ref.set_value(value.slice(0,pos-1)+value.slice(pos));
           ref.set_selected_range({start:pos-1,end:pos-1});
         }
-        this.sendNote();
+        const mention = this.mentionAtCaret();
+        if (mention) this.acceptMention(mention);
+        else this.sendNote();
         cx.notify();
       });
     }
@@ -82,6 +114,7 @@ export default class Workbench extends View {
   }
 
   read() {
+    if (this.dialog || this.layoutDialog) return;
     const views = cn({op:"team_views"}) || [];
     const opt = this.options;
     this.view = views.find(v => this.docked ? v.active && v.page==="team" :
@@ -99,7 +132,8 @@ export default class Workbench extends View {
       this.scope = {space:this.view?.space,project:this.view?.project};
     }
     this.current = id;
-    const key = JSON.stringify([cn({op:"revision"}),id,this.scope,this.offset]);
+    // Looking at a turn can change its indicator without changing the team database.
+    const key = JSON.stringify([cn({op:"revision",roles:true}),id,this.scope,this.offset]);
     if (key === this.cache) return;
     this.data = {crews:[]};
     try {
@@ -109,12 +143,19 @@ export default class Workbench extends View {
           if (next.team.id !== id || next.team.space !== this.scope.space || next.team.project !== this.scope.project)
             throw Error(this.t.l("The workspace is unavailable."));
           if (!this.docked && !this.showPeople && !this.form) {
-            const incoming = !this.offset && this.latest !== next.feed[0]?.id;
+            // A late receipt can remove a tall diagnostic, and a terminal
+            // prompt can appear without a new message. Follow these layout
+            // changes only if the reader was at the bottom before this update.
+            const latest = JSON.stringify([next.feed[0]?.id,next.interactions?.map(c=>c.id),
+              next.feed.filter(m=>m.error || ["uncertain","failed","cancelled"].includes(m.state)).map(m=>[m.id,m.state]),
+              next.conversations.filter(r=>["waiting_permission","waiting_input","blocked","waiting_auth","waiting_startup"].includes(r.status))
+                .map(r=>[r.owner,r.status])]);
+            const incoming = !this.offset && this.latest !== latest;
             if (this.sent || !this.cache || (incoming && this.nearBottom())) {
               this.scroll.scroll_to_item(1);
               this.unread = false;
             } else if (incoming) this.unread = true;
-            this.latest = next.feed[0]?.id;
+            this.latest = latest;
           }
           this.sent = false;
           this.data = next;
@@ -133,6 +174,7 @@ export default class Workbench extends View {
     // Keep unfinished role forms in this dock only. A draft belongs to a
     // specific workspace, project, team and membership snapshot.
     this.drafts ??= new Map();
+    this.menu = this.review = null;
     if (this.form) {
       this.form.menu = null;
       this.drafts.set(this.current,this.form);
@@ -151,7 +193,7 @@ export default class Workbench extends View {
     this.scroll.scroll_to_item(0);
   }
 
-  fail(message) { this.error = this.t.l(message); }
+  fail(message) { this.review = null; this.error = this.t.l(message); }
 
   mutate(request,done) {
     this.error = this.notice = "";
@@ -167,17 +209,25 @@ export default class Workbench extends View {
   }
 
   finishForm() {
+    if (this.dialog) return this.closeDialog();
+    this.review = null;
     this.releaseForm();
     this.error = "";
     this.scroll.scroll_to_item(0);
   }
 
   backButton(t) {
+    if (this.dialog) return button(t,"form-back",t.l("Close"),() => this.closeDialog(),"icon","x");
     return button(t,"form-back",t.l("Back"),() => this.finishForm(),"icon","chevron-left");
   }
 
   back() {
-    if (this.form?.menu) this.form.menu = null;
+    if (this.menu) this.menu = null;
+    else if (this.review) this.review = null;
+    else if (this.form?.menu) this.form.menu = null;
+    else if (this.edit?.menu) this.edit.menu = null;
+    else if (this.dialog) this.closeDialog();
+    else if (this.layoutDialog) this.closeLayout();
     else if (this.form) this.finishForm();
     else if (this.page === "create" && this.choice !== undefined) this.resetChoice();
     else if (this.options.overlay) closeOverlay(this.options.overlay);
@@ -188,6 +238,8 @@ export default class Workbench extends View {
 
   pageBody(t) {
     const {l} = t;
+    if (this.dialog && this.page==="role-action") return this.roleActionBody(t);
+    if (this.dialog) return this.dialogBody(t);
     if (this.form) return this.editor(t);
     if (this.docked) return this.data.team ? this.memberCards(t) : column().p(8).child(label(t,l("Open a team in the workspace.")))
       .child(button(t,"start",l("New team"),() => {
@@ -196,12 +248,12 @@ export default class Workbench extends View {
         else run("space.new");
       },"","team"));
     if (this.page === "create") return this.creation(t);
-    if (this.page === "templates") return column().gap(14)
-      .child(row().justify_end()
+    if (this.page === "templates") return column().gap(12)
+      .child(this.templates(t))
+      .child(row().w_full().gap(4).pt(3)
         .child(button(t,"agent-settings",l("Agent settings"),() => run("app.settings",{section:"look"}),"plain","settings"))
-        .child(button(t,"backup",l("Database backup"),() => this.mutate({op:"backup"},r => this.notice=r.path),"icon","archive"))
-        .when(!!this.options.overlay,el => el.child(button(t,"close",l("Close"),() => this.back(),"icon","x"))))
-      .child(this.templates(t));
+        .child(div().flex_1())
+        .child(button(t,"backup",l("Database backup"),() => this.mutate({op:"backup"},r => this.notice=r.path),"icon","archive")));
     if (!this.data.team) return div();
     return this.showPeople ? this.memberCards(t) : this.feed(t);
   }
@@ -210,15 +262,26 @@ export default class Workbench extends View {
     const colors = theme();
     const t = this.t = {...colors,rail:colors.canvas || colors.hover,zoom:settings().zoom || 1,...this.words()};
     if (!checking()) this.read();
+    if (this.review && !this.reviewCurrent()) this.review = null;
     const {l} = t;
-    const team = this.page==="team" && !!this.data.team && !this.form;
+    const team = this.page==="team" && !!this.data.team && (this.view?.terminal || !this.form);
     const message = this.unavailable || this.error || this.data.diagnostic || this.notice;
-    const root = v_flex().id("cn-root").size_full().min_w(0).min_h(0).bg(t.surface).text_color(t.foreground)
+    const overlay = !!this.options.overlay, fit = overlay && !this.layoutDialog;
+    const editFooter = this.dialog && this.page==="role-edit" && !!this.edit;
+    const viewport = editFooter && globalThis.window?.viewport_size?.();
+    t.shortEditor = !!viewport && viewport.height / t.zoom < 500;
+    const root = v_flex().id("cn-root").w_full().min_w(0).min_h(0).text_color(t.foreground)
+      .when(!fit, el => el.h_full()).when(fit, el => el.max_h_full())
+      .when(overlay,el=>dialogSurface(el,t,fit)).when(!overlay,el=>el.bg(t.surface))
       .track_focus(this.handle)
       .on_size_change((size,cx) => {
         const width = size.width / t.zoom;
         const wide = width >= 650, compactChat = width < 410;
-        if (wide !== this.wide || compactChat !== this.compactChat) {
+        const smallRoles = width < (t.en ? 400:340), narrowRoles = width < (t.en ? 330:280);
+        if (wide !== this.wide || compactChat !== this.compactChat ||
+            smallRoles !== this.smallRoles || narrowRoles !== this.narrowRoles) {
+          this.smallRoles = smallRoles;
+          this.narrowRoles = narrowRoles;
           this.wide = wide;
           this.compactChat = compactChat;
           cx.notify();
@@ -226,6 +289,9 @@ export default class Workbench extends View {
       })
       .when(!!this.options.overlay,el => el.on_action("overlay.close",(_e,cx) => {this.back();cx.stop_propagation();cx.notify();}))
       .on_key_down((e,cx) => {
+        if (this.chat?.body.active && !this.view?.terminal && !this.showPeople && this.data.team &&
+            ["up","down","escape"].includes(e.key) && this.mentionAtCaret())
+          return this.mentionMove(e.key,cx);
         if (e.key==="escape") this.back();
         else if (this.entry && this.choice===undefined && ["up","down"].includes(e.key)) {
           this.cursor = Math.max(0,Math.min(this.results().length,this.cursor+(e.key==="up"?-1:1)));
@@ -233,6 +299,7 @@ export default class Workbench extends View {
         } else return;
         cx.stop_propagation();cx.notify();
       });
+    if (this.layoutDialog) return root.child(this.layoutEditor(t));
     if (team) {
       root.child(this.activityTabs(t));
       if (this.view?.terminal) return root;
@@ -243,14 +310,18 @@ export default class Workbench extends View {
         .child(button(t,"dismiss",l(this.unavailable?"Refresh":"Dismiss"),() => {
           this.notice = this.error = ""; this.cache = null;
         },"icon","x"))))
-      .child(v_flex().id("cn-scroll").flex_1().min_h(0).min_w(0).items_center()
+      .child(v_flex().id("cn-scroll").w_full().min_h(0).min_w(0).items_center()
+        .when(!fit,el=>el.flex_1()).when(fit,el=>el.flex_shrink(1))
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .when(this.page==="create",el => el.child(div().flex_1().max_h(150)))
-        .child(column().items_center().max_w(team ? 950 : 780).px(this.docked ? 12 : this.wide ? 26 : 14)
-          .py(this.docked ? 12 : 18).child(this.pageBody(t)))
+        .child(column().items_center().max_w(team ? 950 : 780)
+          .px(this.docked ? 10 : overlay ? (this.compactChat ? 16 : 22) : this.wide ? 26 : 14)
+          .py(this.docked ? 9 : overlay ? 20 : 18).when(editFooter,el=>el.pt(t.shortEditor?12:20).pb(6)).child(this.pageBody(t)))
         .when(team,el => el.child(div().h(1).flex_none())))
+      .when(editFooter,el=>el.child(this.roleEditActions(t).flex_none().px(this.compactChat?16:22)
+        .pt(t.shortEditor?7:11).pb(t.shortEditor?12:20)))
       .when(team && !this.showPeople && this.data.team.crew.members.length>0,el => el.child(this.chatBox(t)));
   }
 }
 
-Object.assign(Workbench.prototype,forms,sessions,activity);
+Object.assign(Workbench.prototype,forms,sessions,activity,permissions,dialogs,mentions,interactions,teamLayout,roleActions);

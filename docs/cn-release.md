@@ -60,6 +60,16 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 ### Windows 企业证书与吊销排障
 
+清单首跳发生 Schannel 吊销状态未知或离线错误，而且尚未收到 HTTP 响应时，应用只在能确认使用同一线路的情况下进行一次 [WinHTTP 吊销检查](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)。它对同一清单发送 HEAD，禁用重定向、身份验证和 Cookie。成功后只允许原 curl 请求按相同参数再验证一次。WinHTTP 不提供更新内容，也不保证能修复缺失的吊销信息。需要手动代理凭据、无法确认代理隧道、已吊销、信任链失败、重定向和归档失败均不触发此复核。
+
+在受影响账户下，将 [diagnose-update.ps1](../scripts/diagnose-update.ps1) 保存到本地并按组织策略运行。无需管理员权限。也可以用 `-ProfileDir` 指定独立的 Herdr 数据目录。
+
+```powershell
+powershell.exe -NoProfile -File .\diagnose-update.ps1
+```
+
+脚本按已保存配置对 GitHub 清单进行一次独立的 TLS 首跳检查，不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+
 更新程序固定使用 `System32\curl.exe`，忽略用户 curl 配置、进程代理和环境 CA 覆盖。使用 [Schannel 的系统信任策略](https://curl.se/docs/sslcerts.html)，保留主机名、证书链、吊销和独立的更新签名检查。旧版自定义 CA 和关闭校验字段会被忽略。程序不把失败连接提供的证书加入信任库，也不导入新的根。
 
 `curl 35` 表示 TLS 握手失败，`HTTP 000` 表示该次请求没有收到有效 HTTP 状态码。先看错误中的清单或归档、初始连接或重定向阶段和具体 Windows 错误。[微软的证书链状态说明](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_policy_status)可用于区分以下情况。
@@ -153,6 +163,8 @@ version=$(git show HEAD:Cargo.toml | python3 -c 'import sys,tomllib; print(tomll
 ### 定制优先使用 Mods
 
 新增功能和已有功能调整先用自定义 Mods、布局、配置与公开 API。自有界面放在独立目录，例如 `defaults/mods/herdr-cn/`。持久派发、权限和恢复由独立 Rust runtime 管理。官方缺少必要扩展点时，才可增加最小宿主接入代码。在 PR 说明缺口、不能用 Mods 实现的原因、变更文件、测试和撤销条件。每次同步复查，官方能力足够后移除补丁。
+
+试合并成功后，[上游差异检查](cn-patches.md)会对完整候选工作区和新的 App 基线运行。检查使用独立临时索引，不改变试合并的暂存内容。查看 `target/upstream/cn-patches.txt`，逐项处理新增改动、超出上限及已可撤销的补丁。检查失败时不生成候选补丁或推进基线。发布前的 `--check-current` 执行相同检查。
 
 ### 定时检查与候选补丁
 

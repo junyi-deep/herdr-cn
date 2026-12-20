@@ -44,7 +44,9 @@ pub(crate) fn check_members(m: &Mission, v: &Value) -> Result<()> {
 pub fn apply(db: &Connection, v: &Value) -> Result<Value> {
     let op = required(v, "op")?;
     match op {
-        "team_create" | "team_add" | "team_retry" | "team_chat" | "team_ack" => {
+        "team_create" | "team_delete" | "team_add" | "team_layout" | "team_edit"
+        | "team_permission" | "team_retry" | "team_chat" | "team_ack" | "team_answer"
+        | "team_online" | "team_offline" | "team_close" | "team_remove" | "team_rename" => {
             return crate::teams::mutate(db, v);
         }
         "save_crew" | "copy_crew" => {
@@ -87,6 +89,8 @@ pub fn apply(db: &Connection, v: &Value) -> Result<Value> {
                     id: String::new(),
                     name: String::new(),
                     members: Vec::new(),
+                    layout: Vec::new(),
+                    tab_names: Vec::new(),
                 }
             } else {
                 selected_crew(db, v)?
@@ -291,9 +295,7 @@ pub fn apply(db: &Connection, v: &Value) -> Result<Value> {
             } else if op == "bind" {
                 let terminal = required(v, "terminal")?;
                 ensure!(
-                    terminal
-                        .strip_prefix('t')
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+                    crate::is_local_terminal(terminal),
                     "仅支持本地终端 / Local terminals only"
                 );
                 let session = field(v, "session");
@@ -374,6 +376,9 @@ pub fn route(
         }
         let owner = if !m.space.is_empty() {
             ensure!(task == TEAM_NOTE, "小队路由不匹配 / Invalid team route");
+            if to == "*" && crate::team_lifecycle::unavailable(db, m, &member.id)? {
+                continue;
+            }
             crate::teams::recipient(db, m, &member.id)?
         } else if let Some(t) = m
             .tasks

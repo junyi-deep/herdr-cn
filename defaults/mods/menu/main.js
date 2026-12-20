@@ -35,13 +35,15 @@ function items(p, git) {
       // A terminal shown outside a tab (a layout terminal block, a window) has
       // no pane to split, zoom or close: its pane is the block's id.
       const inTab = panes().some((pane) => pane.pane === tg.pane);
+      // Check the owning pane above, but address actions to the clicked seat.
+      const pane = tg.teamSeat || tg.pane;
       return [
         ...(inTab
           ? [
-              ["Rename", "pane.rename", { pane: tg.pane }],
-              ["Split right", "pane.split", { direction: "right", pane: tg.pane }],
-              ["Split down", "pane.split", { direction: "down", pane: tg.pane }],
-              ["Zoom", "pane.zoom", { pane: tg.pane }],
+              ...(tg.teamSeat ? [] : [["Rename", "pane.rename", { pane }]]),
+              ["Split right", "pane.split", { direction: "right", pane }],
+              ["Split down", "pane.split", { direction: "down", pane }],
+              ["Zoom", "pane.zoom", { pane }],
             ]
           : []),
         ...(term
@@ -52,7 +54,7 @@ function items(p, git) {
             ]
           : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
-        ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
+        ...(inTab ? [["Close pane", "pane.close", { pane }]] : []),
       ];
     }
     case "tab":

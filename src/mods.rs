@@ -17,6 +17,10 @@ use std::time::{Duration, SystemTime};
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 
+mod cn_bridge;
+pub(crate) mod team_attention;
+pub use cn_bridge::{cn_changed, publish_team_panes, publish_team_views};
+
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
@@ -549,6 +553,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 /// What mods ask of the window.
 pub enum Request {
     Run { name: String, args: Value },
+    TeamLayoutApplied { space: String, project: String, team: String },
     OpenOverlay { id: String, spec: Value },
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
@@ -745,7 +750,7 @@ pub struct Snapshot {
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
     pub panes: Value,
-    team_views: Value,
+    cn: cn_bridge::Projection,
     program_backgrounds: HashMap<String, crate::vt::Rgb>,
     pub terminals: Value,
     pub focused: Value,
@@ -758,7 +763,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), team_views: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), cn: Default::default(), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
     }
 }
 
@@ -814,8 +819,6 @@ pub fn publish_spaces(v: Value) -> bool {
 pub fn publish_agents(v: Value) -> bool {
     publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
 }
-pub fn cn_changed() { bump_revision("herdr-cn"); }
-
 pub fn panes_scrolled() {
     bump_revision("panes");
 }
@@ -860,9 +863,6 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
     changed
 }
 
-pub fn publish_team_views(v: Value) -> bool {
-    publish("team_views", |s| (std::mem::replace(&mut s.team_views, v.clone()), v))
-}
 pub fn publish_panes(v: Value) -> bool {
     publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
 }
@@ -1408,22 +1408,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let clicks = std::cell::OnceCell::new();
     let click_mod = inst.name.clone();
     let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
-    let cn_reads = reads.clone();
     let module = HostModule::new("herdr")
-        .function("cn", move |a| {
-            let req = from_host(a.value(0)?);
-            // The application-wide proxy profile (including its username) is
-            // private to the settings frame. Extensions only use its routing.
-            if !settings_frame && req["op"].as_str().is_some_and(|op| op.starts_with("proxy.")) {
-                return Err(HostError::new("network settings are settings-frame only"));
-            }
-            if req["op"] == "team_views" {
-                record(&cn_reads, "team_views");
-                return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.team_views)));
-            }
-            record(&cn_reads, "herdr-cn");
-            crate::cn::call(req, checking()).map(|value| to_host(&value)).map_err(HostError::new)
-        })
+        .function("cn", cn_bridge::handler(&inst, reads.clone()))
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
@@ -1578,7 +1564,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("spaces", reader(reads.clone(), "spaces", |s| &s.spaces))
         .function("machines", reader(reads.clone(), "machines", |s| &s.machines))
         .function("agents", reader(reads.clone(), "agents", |s| &s.agents))
-        .function("panes", reader(reads.clone(), "panes", |s| &s.panes))
+        .function("panes", cn_bridge::panes(&inst, reads.clone()))
         .function("setAgentOrder", |a| {
             AGENT_ORDER.with(|s| *s.borrow_mut() = strings(a.get(0)));
             Ok(HostValue::Null)
@@ -1812,10 +1798,7 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let policy = herdr_shell::policy::Policy::new()
         .with_application(inst.key())
-        .with_display_translator(if inst.name != "herdr-cn" && (inst.name.starts_with("frame-")
-            || shipped(&inst.name)) {
-            Some(crate::cn::tr)
-        } else { None })
+        .with_display_translator(cn_bridge::translator(inst))
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(path)

@@ -4,7 +4,8 @@ use super::{CORE, agent_path, launcher};
 use crate::hc::{self, Core};
 use herdr_cn_runtime::{
     DeliveryError::{self, *},
-    Member, Probe, Receipt, Target, Transport,
+    Member, Permission, Probe, Receipt, SourceMode, Target, Transport, check_permission_args,
+    is_local_terminal,
 };
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 pub struct Local;
 
-fn connection() -> Result<Arc<Core>, String> {
+pub(super) fn connection() -> Result<Arc<Core>, String> {
     CORE.read()
         .unwrap()
         .clone()
@@ -156,6 +157,98 @@ fn check_standby_args(member: &Member) -> Result<(), String> {
     Ok(())
 }
 
+fn reporter() -> Result<PathBuf, String> {
+    Ok(std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(if cfg!(windows) {
+            "herdr-cn-report.exe"
+        } else {
+            "herdr-cn-report"
+        }))
+}
+
+// Codex command hooks take one shell command. Use the fixed absolute sibling
+// executable only. Keep all profile, member and route data out of shell text.
+fn codex_hook(helper: &Path) -> Option<String> {
+    let path = helper.to_str()?;
+    if !helper.is_absolute() || path.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(windows)]
+    let program = {
+        // cmd.exe expands percent and delayed variables even inside quotes.
+        if path.contains(['"', '%', '!', '$', '`']) {
+            return None;
+        }
+        if path
+            .chars()
+            .all(|c| c.is_alphanumeric() || ":\\/._-".contains(c))
+        {
+            path.to_owned()
+        } else {
+            format!("\"{path}\"")
+        }
+    };
+    #[cfg(not(windows))]
+    let program = format!("'{}'", path.replace('\'', "'\\''"));
+    let command = json!(format!("{program} --hook codex"));
+    Some(format!(
+        "hooks.PermissionRequest=[{{hooks=[{{type=\"command\",command={command},timeout=105}}]}}]"
+    ))
+}
+
+fn team_tools(t: &Target, spool: &Path, args: &mut Vec<String>) -> Result<(), String> {
+    check_permission_args(&t.member, t.permission)?;
+    let helper = reporter()?;
+    let mut service = json!(["--mcp", spool, t.mission, t.ownership, t.member.id]);
+    if t.member.agent == "codex" {
+        service
+            .as_array_mut()
+            .unwrap()
+            .push(json!("--signal-ready"));
+    }
+    match t.member.agent.as_str() {
+        "codex" => {
+            // JSON string/array quoting is valid TOML for these values. Pass
+            // one config value to this process only, never edit CODEX_HOME.
+            args.extend(["-c".into(), format!(
+                "mcp_servers.herdr_team={{command={},args={service},enabled_tools=[\"send_message\",\"ask_user\"],tools={{send_message={{approval_mode=\"approve\"}},ask_user={{approval_mode=\"approve\"}}}}}}", json!(helper))]);
+            if let Some(hook) = codex_hook(&helper) {
+                // Trust review is the user's choice in /hooks. Don't disable
+                // existing hooks or set any trust or feature overrides.
+                args.extend(["-c".into(), hook]);
+            }
+            if t.permission == Permission::Full {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            }
+        }
+        "claude" => {
+            let config = json!({"mcpServers":{"herdr_team":{"type":"stdio","command":helper,"args":service}}});
+            // Claude's exec form avoids shell parsing, including on Windows.
+            let handler =
+                json!({"type":"command","command":helper,"args":["--hook","claude"],"timeout":105});
+            let settings = json!({"hooks":{
+                "PermissionRequest":[{"hooks":[handler]}],
+                "PreToolUse":[{"matcher":"^AskUserQuestion$","hooks":[handler]}]
+            }});
+            args.extend([
+                "--mcp-config".into(),
+                config.to_string(),
+                "--allowedTools".into(),
+                "mcp__herdr_team__send_message".into(),
+                "mcp__herdr_team__ask_user".into(),
+                "--settings".into(),
+                settings.to_string(),
+            ]);
+            if t.permission == Permission::Full {
+                args.push("--dangerously-skip-permissions".into());
+            }
+        }
+        _ => return Err("不支持的小队智能体 / Unsupported team agent".into()),
+    }
+    Ok(())
+}
+
 /// The prompt stays a single argument, including newlines and shell metacharacters.
 fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), String> {
     let m = &t.member;
@@ -180,9 +273,85 @@ fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), Stri
     if matches!(launch, Launch::Standby { .. }) {
         check_standby_args(m)?;
     }
+    // A ConPTY paste and Core's submit key can arrive in one burst. Codex
+    // otherwise turns that Enter into a newline, leaving a draft for the
+    // next message. Scope this to interactive Windows roles. Explicit
+    // member -c overrides come last, as with other CLI defaults.
+    if cfg!(windows) && t.task == "@team" && m.agent == "codex" {
+        args.extend(["-c".into(), "tui.disable_paste_burst=true".into()]);
+    }
     args.extend(m.args.clone());
+    if t.permission != Permission::Inherit {
+        let Launch::Standby { spool, .. } = launch else {
+            return Err("需要重新初始化小队角色 / Expected a new team terminal".into());
+        };
+        if t.task != "@team" || t.bound {
+            return Err("小队路由不匹配 / Invalid team route".into());
+        }
+        team_tools(t, spool, &mut args)?;
+    }
     let mut session = t.session.clone();
     let resume = matches!(launch, Launch::Resume);
+    if let Some(source) = &t.source {
+        if !matches!(launch, Launch::Standby { .. })
+            || t.task != "@team"
+            || t.bound
+            || !session.is_empty()
+            || !t.terminal.is_empty()
+            || !Uuid::parse_str(&source.id)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == source.id)
+            || m.args.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next().unwrap_or_default(),
+                    "--cd"
+                        | "-C"
+                        | "--remote"
+                        | "--cloud"
+                        | "--worktree"
+                        | "-w"
+                        | "--cwd"
+                        | "--from-pr"
+                        | "--teleport"
+                        | "--last"
+                        | "--env"
+                        | "--no-session-persistence"
+                ) || arg.starts_with("-C")
+                    || (m.agent == "claude" && arg.starts_with("-r"))
+            })
+        {
+            return Err(
+                "会话来源或启动参数不匹配 / Invalid session source or conflicting arguments".into(),
+            );
+        }
+        let fork = source.mode == SourceMode::Fork;
+        if !fork {
+            session.clone_from(&source.id);
+        }
+        match m.agent.as_str() {
+            "claude" => {
+                args.extend(["--resume".into(), source.id.clone()]);
+                if fork {
+                    session = Uuid::new_v4().to_string();
+                    args.extend([
+                        "--fork-session".into(),
+                        "--session-id".into(),
+                        session.clone(),
+                    ]);
+                }
+            }
+            "codex" => {
+                if !args.iter().any(|a| a == "--no-daemon") {
+                    args.push("--no-daemon".into());
+                }
+                args.extend([
+                    if fork { "fork" } else { "resume" }.into(),
+                    source.id.clone(),
+                ]);
+            }
+            _ => return Err("不支持的会话来源 / Unsupported session source".into()),
+        }
+        return Ok((args, session));
+    }
     if resume && Uuid::parse_str(&session).is_err() {
         return Err("缺少可信会话 ID / Missing session ID".into());
     }
@@ -209,24 +378,64 @@ fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), Stri
     Ok((args, session))
 }
 
-fn local(address: &str) -> bool {
-    address
-        .strip_prefix('t')
-        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-}
 fn labels(core: &Core, t: &Target, session: &str) -> Value {
     json!({"herdr-cn.route":t.ownership,"herdr-cn.mission":t.mission,"herdr-cn.task":t.task,
         "herdr-cn.member":t.member.id,"herdr-cn.agent":t.member.agent,"herdr-cn.core":core.hello["core"]["id"],
         "herdr-cn.session":session})
 }
 fn belongs(record: &Value, t: &Target, core: &Core) -> bool {
+    if t.task == "@team" && core.hello["core"]["id"].as_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    if let Some(source) = &t.source {
+        let Some(args) = record["argv"].as_array() else {
+            return false;
+        };
+        let label = record["labels"]["herdr-cn.session"]
+            .as_str()
+            .unwrap_or_default();
+        let fork = source.mode == SourceMode::Fork;
+        let flag = match t.member.agent.as_str() {
+            "claude" => "--resume",
+            "codex" if fork => "fork",
+            "codex" => "resume",
+            _ => return false,
+        };
+        if !args
+            .windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == source.id)
+            || (fork && label == source.id)
+            || (!fork && label != source.id)
+            || (t.member.agent == "claude" && args.iter().any(|s| s == "--fork-session") != fork)
+        {
+            return false;
+        }
+    }
+    // Unlike Codex, a team Claude CLI always starts with a known UUID.
+    // A saved UUID cannot stand in for a missing or altered Core label.
+    if t.task == "@team" && t.member.agent == "claude" {
+        let Some(id) = record["labels"]["herdr-cn.session"].as_str() else {
+            return false;
+        };
+        if Uuid::parse_str(id).is_err()
+            || (!t.session.is_empty() && t.session != id)
+            || !record["argv"].as_array().is_some_and(|args| {
+                args.windows(2).any(|pair| {
+                    matches!(pair[0].as_str(), Some("--session-id" | "--resume")) && pair[1] == id
+                })
+            })
+        {
+            return false;
+        }
+    }
     let expected = labels(core, t, "");
     expected
         .as_object()
         .unwrap()
         .iter()
         .all(|(k, v)| k == "herdr-cn.session" || record["labels"][k] == *v)
-        && local(record["address"].as_str().unwrap_or_default())
+        && is_local_terminal(record["address"].as_str().unwrap_or_default())
+        && (t.task != "@team" || t.terminal.is_empty() || record["address"] == t.terminal)
         && same_dir(
             record["cwd"].as_str().unwrap_or_default(),
             folder(&t.member),
@@ -242,7 +451,8 @@ fn same_dir(a: &str, b: &str) -> bool {
 fn state(record: &Value) -> String {
     let status = &record["status"];
     match (hc::status_word(status).as_str(), status["kind"].as_str()) {
-        (Some("blocked"), Some("permission" | "auth")) => "waiting_permission",
+        (Some("blocked"), Some("permission")) => "waiting_permission",
+        (Some("blocked"), Some("auth")) => "waiting_auth",
         (Some("blocked"), Some("question")) => "waiting_input",
         (Some(s), _) => s,
         _ => "running",
@@ -303,13 +513,33 @@ fn agent_matches(record: &Value, t: &Target) -> bool {
                 .as_array()
                 .is_some_and(|argv| argv.iter().take(2).filter_map(Value::as_str).any(binary)))
 }
-fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
+// A live PTY may still be at Codex's interactive hooks review. A startup
+// message (including its submit key) must never answer that review. Only
+// new launches advertise the handshake so restoring old CLIs still works.
+fn awaiting_codex_tools(t: &Target, record: &Value, spool: &Path) -> bool {
+    t.task == "@team"
+        && t.member.agent == "codex"
+        && t.permission != Permission::Inherit
+        && (record["labels"]["herdr-cn.mcp"] == "ready-v1"
+            || record["argv"].as_array().is_some_and(|args| {
+                args.iter().filter_map(Value::as_str).any(|arg| {
+                    arg.starts_with("mcp_servers.herdr_team=") && arg.contains("\"--signal-ready\"")
+                })
+            }))
+        && !herdr_cn_runtime::mcp_ready(spool, &t.ownership)
+}
+
+pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
+    let team = t.task == "@team" && !t.bound;
+    let mut query = json!({"labels":{"herdr-cn.route":t.ownership}});
+    if team {
+        // An older app may have rejected a valid address such as t1b after
+        // Core started the CLI. Include its finished record as positive proof
+        // of exit. An empty result alone never authorizes a replacement.
+        query["all"] = json!(true);
+    }
     let response = core
-        .call_timeout(
-            "terminal.list",
-            json!({"labels":{"herdr-cn.route":t.ownership}}),
-            Duration::from_secs(3),
-        )
+        .call_timeout("terminal.list", query, Duration::from_secs(3))
         .map_err(|e| format!("Core 查询中断 / Cannot query Core · {e:#}"))?;
     let list = response["terminals"]
         .as_array()
@@ -322,7 +552,11 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     let binding;
     let record = if let Some(item) = list.first() {
         item
-    } else if t.bound && local(&t.terminal) {
+    } else if team {
+        return Ok(Probe::Missing(
+            "未查到角色终端，无法确认是否已退出 / Cannot confirm role terminal exit".into(),
+        ));
+    } else if t.bound && is_local_terminal(&t.terminal) {
         let item = core
             .call("terminal.get", json!({"terminal":t.terminal}))
             .map_err(|e| e.to_string())?;
@@ -343,13 +577,10 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
             .map_err(|e| e.to_string())?;
         &binding
     } else {
-        // A team role may exit before it can report a Codex session ID.
-        // Even then, require the old local address to have disappeared before
-        // allowing the user to request a fresh initialization.
         if matches!(t.member.agent.as_str(), "claude" | "codex")
-            && (Uuid::parse_str(&t.session).is_ok() || (t.task == "@team" && local(&t.terminal)))
+            && Uuid::parse_str(&t.session).is_ok()
         {
-            if local(&t.terminal) {
+            if is_local_terminal(&t.terminal) {
                 // A lost label is not proof the old process died.
                 let live = core
                     .call("terminal.list", json!({}))
@@ -373,7 +604,7 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
             "进程已退出，未取得会话 ID，请核对历史后重试或转派 / Process exited without a resume ID".into(),
         ));
     };
-    if !belongs(record, t, core) || !agent_matches(record, t) || record["state"] != "live" {
+    if !belongs(record, t, core) || !agent_matches(record, t) {
         return Ok(Probe::Missing(
             "会话归属或 Agent 不符，已停止投递 / Session identity mismatch".into(),
         ));
@@ -382,8 +613,22 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(&t.session);
-    if !t.session.is_empty() && session != t.session {
+    if (!t.session.is_empty() && session != t.session)
+        || (team && !session.is_empty() && Uuid::parse_str(session).is_err())
+    {
         return Ok(Probe::Missing("会话标识冲突 / Session ID mismatch".into()));
+    }
+    if team && record["state"] == "finished" && record["reason"] == "exited" {
+        return Ok(Probe::Resumable(Receipt {
+            terminal: record["address"].as_str().unwrap().to_owned(),
+            session: session.into(),
+            status: "exited".into(),
+        }));
+    }
+    if record["state"] != "live" {
+        return Ok(Probe::Missing(
+            "请核对终端状态 / Check terminal state".into(),
+        ));
     }
     if let Err(e) = directory(&t.member, false) {
         return Ok(Probe::Missing(e));
@@ -391,7 +636,15 @@ fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     Ok(Probe::Live(Receipt {
         terminal: record["address"].as_str().unwrap().to_owned(),
         session: session.into(),
-        status: state(record),
+        // With opaque CLI launchers Core can verify the process but has no
+        // busy/idle signal. Do not turn a missing signal into a guessed state.
+        status: if awaiting_codex_tools(t, record, &crate::mods::app_dir().join("mission/spool")) {
+            "waiting_startup".into()
+        } else if team && record["status"].is_null() {
+            "unreported".into()
+        } else {
+            state(record)
+        },
     }))
 }
 
@@ -416,15 +669,24 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
         }
     }
     let mut env = hc::terminal_env(None).map_err(Failed)?;
+    if let Some(source) = &t.source {
+        super::sources::verify(
+            core,
+            &t.member.agent,
+            Path::new(folder(&t.member)),
+            source,
+            &mut env,
+        )
+        .map_err(Failed)?;
+    }
     directory(&t.member, new).map_err(Failed)?;
     if let Launch::Standby { key, spool } = mode {
-        let report = std::env::current_exe()
-            .map_err(|e| Failed(e.to_string()))?
-            .with_file_name(if cfg!(windows) {
-                "herdr-cn-report.exe"
-            } else {
-                "herdr-cn-report"
-            });
+        let report = reporter().map_err(Failed)?;
+        if t.permission != Permission::Inherit && !report.is_file() {
+            return Err(Failed(
+                "缺少随包小队通信程序 / Missing bundled team helper".into(),
+            ));
+        }
         // Direct terminal conversations can reply without an earlier message.
         // Never put a prompt on argv or write to the PTY at initialization.
         env["HERDR_CN_REPORT"] = json!(report);
@@ -433,8 +695,19 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
         env["HERDR_CN_ROUTE"] = json!(t.ownership);
         env["HERDR_CN_MEMBER"] = json!(t.member.id);
         env["HERDR_CN_ROLE"] = json!(t.member.role);
+        if t.permission != Permission::Inherit {
+            env["HERDR_CN_TEAM"] = json!(t.mission);
+            env["HERDR_CN_AGENT"] = json!(t.member.agent);
+        }
     }
-    let request = json!({"argv":argv,"cwd":folder(&t.member),"labels":labels(core,t,&session),
+    let mut tags = labels(core, t, &session);
+    let wait_for_tools = matches!(mode, Launch::Standby { .. })
+        && t.member.agent == "codex"
+        && t.permission != Permission::Inherit;
+    if wait_for_tools {
+        tags["herdr-cn.mcp"] = json!("ready-v1");
+    }
+    let request = json!({"argv":argv,"cwd":folder(&t.member),"labels":tags,
         "keep":false,"no_parent":true,"env":env});
     let result = core
         .call("terminal.run", request)
@@ -447,14 +720,48 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
         })?;
     let terminal = result["address"]
         .as_str()
-        .filter(|s| local(s))
+        .filter(|s| is_local_terminal(s))
         .ok_or_else(|| Uncertain("Core 未返回本机终端 / No terminal address".into()))?;
+    if t.task == "@team"
+        && (result["state"] != "live"
+            || !belongs(&result, t, core)
+            || !agent_matches(&result, t)
+            || result["labels"]["herdr-cn.session"]
+                .as_str()
+                .unwrap_or_default()
+                != session)
+    {
+        return Err(Uncertain(
+            "角色终端归属待核对 / Unconfirmed role terminal identity".into(),
+        ));
+    }
     Ok(Receipt {
         terminal: terminal.into(),
         session,
-        status: state(&result),
+        status: if wait_for_tools {
+            "waiting_startup".into()
+        } else {
+            state(&result)
+        },
     })
 }
+fn send_receipt(
+    t: &Target,
+    mut receipt: Receipt,
+    result: &Value,
+) -> Result<Receipt, DeliveryError> {
+    if result["started"] == true {
+        receipt.status = "working".into();
+    } else if cfg!(windows) && t.task == "@team" && t.member.agent == "codex" {
+        // A write might have reached the editor, or a turn may start late.
+        // Neither sending another Enter nor repeating the paste is safe.
+        return Err(UnconfirmedStart(
+            "未确认 Codex 开始处理。请打开终端，检查是否在等待 Windows 沙盒设置或目录信任，再核对输入框和回复，勿重复发送 / Codex start unconfirmed. Check Windows sandbox setup, folder trust, draft and replies in the terminal before sending again".into(),
+        ));
+    }
+    Ok(receipt)
+}
+
 impl Transport for Local {
     fn initialize(
         &mut self,
@@ -478,7 +785,7 @@ impl Transport for Local {
         if t.terminal.is_empty() {
             return launch(&core, t, Launch::Message(prompt));
         }
-        let mut receipt = match inspect(&core, t).map_err(Retry)? {
+        let receipt = match inspect(&core, t).map_err(Retry)? {
             Probe::Live(r) => r,
             Probe::Missing(e) => return Err(Failed(e)),
             Probe::Resumable(_) => {
@@ -487,9 +794,12 @@ impl Transport for Local {
                 ));
             }
         };
+        if receipt.status == "waiting_startup" {
+            return Err(WaitingForTools);
+        }
         if matches!(
             receipt.status.as_str(),
-            "blocked" | "waiting_permission" | "waiting_input" | "error"
+            "blocked" | "waiting_permission" | "waiting_input" | "waiting_auth" | "error"
         ) {
             return Err(Retry(
                 "请在终端处理授权或输入请求 / Resolve the terminal prompt first".into(),
@@ -512,10 +822,7 @@ impl Transport for Local {
                     "未收到写入回执，请核对终端 / Check terminal before retry · {e:#}"
                 )),
             })?;
-        if result["started"] == true {
-            receipt.status = "working".into();
-        }
-        Ok(receipt)
+        send_receipt(t, receipt, &result)
     }
     fn reconnect(&mut self, t: &Target) -> Result<Receipt, String> {
         let core = connection()?;
@@ -531,13 +838,20 @@ impl Transport for Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn team_core(mut rpc: impl FnMut(Value) -> Value + Send + 'static) -> Arc<Core> {
+        let mut core = hc::with_test_rpc(move |req| Some(Ok(rpc(req))));
+        Arc::get_mut(&mut core).unwrap().hello = json!({"core":{"id":"local"}});
+        core
+    }
     fn target() -> Target {
         let bin = std::env::current_exe().unwrap();
         Target {
             mission: "m".into(),
+            permission: Permission::Inherit,
             task: "a".into(),
             ownership: "route".into(),
             session: Uuid::new_v4().to_string(),
+            source: None,
             terminal: "t1".into(),
             bound: false,
             member: serde_json::from_value(json!({"id":"dev","agent":"codex",
@@ -545,6 +859,232 @@ mod tests {
             .unwrap(),
         }
     }
+    #[test]
+    fn team_access_is_scoped_to_stdio_tools_and_reviewable_hooks_until_full_consent() {
+        for agent in ["claude", "codex"] {
+            let mut t = target();
+            t.task = "@team".into();
+            t.member.agent = agent.into();
+            let path = Path::new(&t.member.cwd).join("项目 ' 测试").join("spool");
+            let launch = Launch::Standby {
+                key: "init",
+                spool: &path,
+            };
+            let (args, _) = command(&t, launch).unwrap();
+            assert!(!args.iter().any(|s| s.contains("herdr_team")));
+            assert!(
+                !args
+                    .iter()
+                    .any(|s| s.contains("PermissionRequest") || s == "--settings")
+            );
+            for permission in [Permission::Collaboration, Permission::Full] {
+                t.permission = permission;
+                let (args, _) = command(&t, launch).unwrap();
+                let full = permission == Permission::Full;
+                let mut expected = json!(["--mcp", path, t.mission, t.ownership, t.member.id]);
+                if agent == "codex" {
+                    expected
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("--signal-ready"));
+                }
+                if agent == "claude" {
+                    let config: Value = serde_json::from_str(
+                        &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1],
+                    )
+                    .unwrap();
+                    assert_eq!(config["mcpServers"]["herdr_team"]["args"], expected);
+                    assert_eq!(
+                        config["mcpServers"]["herdr_team"]["command"],
+                        json!(reporter().unwrap())
+                    );
+                    assert!(args.windows(4).any(|p| p
+                        == [
+                            "--allowedTools",
+                            "mcp__herdr_team__send_message",
+                            "mcp__herdr_team__ask_user",
+                            "--settings"
+                        ]));
+                    let settings: Value = serde_json::from_str(
+                        &args[args.iter().position(|s| s == "--settings").unwrap() + 1],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        settings["hooks"]["PreToolUse"][0]["matcher"],
+                        "^AskUserQuestion$"
+                    );
+                    for event in ["PermissionRequest", "PreToolUse"] {
+                        let hook = &settings["hooks"][event][0]["hooks"][0];
+                        assert_eq!(hook["command"], json!(reporter().unwrap()));
+                        assert_eq!(hook["args"], json!(["--hook", "claude"]));
+                        assert!(hook["timeout"].as_u64().unwrap() > 90);
+                    }
+                    assert_eq!(
+                        args.iter().any(|a| a == "--dangerously-skip-permissions"),
+                        full
+                    );
+                } else {
+                    let config = args
+                        .iter()
+                        .find(|s| s.starts_with("mcp_servers.herdr_team="))
+                        .unwrap();
+                    assert!(config.contains(&format!("args={expected},")));
+                    assert!(config.contains(r#"enabled_tools=["send_message","ask_user"]"#));
+                    assert!(config.contains(r#"send_message={approval_mode="approve"}"#));
+                    assert!(config.contains(r#"ask_user={approval_mode="approve"}"#));
+                    // A path containing e.g. Windows delayed expansion marks
+                    // intentionally leaves approvals in the native terminal.
+                    let hook = args
+                        .windows(2)
+                        .find(|p| p[0] == "-c" && p[1].starts_with("hooks.PermissionRequest="));
+                    assert_eq!(
+                        hook.map(|p| p[1].as_str()),
+                        codex_hook(&reporter().unwrap()).as_deref()
+                    );
+                    assert!(!args.iter().any(|s| s.contains("hook_trust")));
+                    assert_eq!(
+                        args.iter()
+                            .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"),
+                        full
+                    );
+                }
+                assert_eq!(
+                    args.iter()
+                        .filter(|a| a.starts_with("--dangerously-"))
+                        .count(),
+                    usize::from(full)
+                );
+                assert!(command(&t, Launch::Message("x")).is_err());
+                assert!(command(&t, Launch::Resume).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn codex_hook_quotes_only_the_absolute_helper_path() {
+        assert!(codex_hook(Path::new("herdr-cn-report")).is_none());
+        #[cfg(windows)]
+        {
+            let helper = Path::new(r"C:\Program Files\小队\herdr-cn-report.exe");
+            let hook = codex_hook(helper).unwrap();
+            assert!(
+                hook.contains(&json!(format!("\"{}\" --hook codex", helper.display())).to_string())
+            );
+            for path in [
+                r"C:\%tmp%\herdr-cn-report.exe",
+                r"C:\!var!\herdr-cn-report.exe",
+            ] {
+                assert!(codex_hook(Path::new(path)).is_none());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let helper = Path::new("/opt/a'b $tmp/herdr-cn-report");
+            let hook = codex_hook(helper).unwrap();
+            assert!(
+                hook.contains(
+                    &json!(r"'/opt/a'\''b $tmp/herdr-cn-report' --hook codex").to_string()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn template_arguments_cannot_replace_the_team_tool_or_grant_bypass() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.permission = Permission::Collaboration;
+        for (agent, args) in [
+            ("codex", vec!["--dangerously-bypass-approvals-and-sandbox"]),
+            ("codex", vec!["--sandbox=danger-full-access"]),
+            ("codex", vec!["-a", "never"]),
+            (
+                "codex",
+                vec!["--config=mcp_servers.herdr_team.command='other'"],
+            ),
+            ("codex", vec!["-c", "approval_policy='never'"]),
+            ("codex", vec!["-c", "hooks.PermissionRequest=[]"]),
+            ("codex", vec!["-c", "bypass_hook_trust=true"]),
+            ("codex", vec!["--bypass-hook-trust"]),
+            ("claude", vec!["--permission-mode", "bypassPermissions"]),
+            ("claude", vec!["--allowedTools=PowerShell"]),
+            ("claude", vec!["--mcp-config=other"]),
+            ("claude", vec!["--dangerously-skip-permissions"]),
+        ] {
+            t.member.agent = agent.into();
+            t.member.args = args.into_iter().map(String::from).collect();
+            assert!(
+                command(
+                    &t,
+                    Launch::Standby {
+                        key: "new",
+                        spool: Path::new("spool")
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn native_role_source_uses_exact_resume_or_fork_without_a_startup_prompt() {
+        for agent in ["claude", "codex"] {
+            for mode in [SourceMode::Resume, SourceMode::Fork] {
+                let mut t = target();
+                t.task = "@team".into();
+                t.terminal.clear();
+                t.session.clear();
+                t.member.agent = agent.into();
+                let id = Uuid::new_v4().to_string();
+                t.source = Some(herdr_cn_runtime::SessionSource {
+                    mode,
+                    id: id.clone(),
+                });
+                let launch = Launch::Standby {
+                    key: "native",
+                    spool: Path::new("spool"),
+                };
+                let (args, session) = command(&t, launch).unwrap();
+                let flag = if agent == "claude" {
+                    "--resume"
+                } else if mode == SourceMode::Resume {
+                    "resume"
+                } else {
+                    "fork"
+                };
+                assert!(args.windows(2).any(|pair| pair[0] == flag && pair[1] == id));
+                if mode == SourceMode::Resume {
+                    assert_eq!(session, id);
+                    assert_eq!(args.last(), Some(&id));
+                } else if agent == "claude" {
+                    assert_ne!(session, id);
+                    assert!(Uuid::parse_str(&session).is_ok());
+                    assert!(args.ends_with(&[
+                        "--fork-session".into(),
+                        "--session-id".into(),
+                        session.clone()
+                    ]));
+                } else {
+                    assert!(session.is_empty());
+                    assert_eq!(args.last(), Some(&id));
+                }
+                let core = team_core(|_| unreachable!());
+                let mut r = json!({"address":"t1","labels":labels(&core,&t,&session),"argv":args,"cwd":t.member.cwd});
+                assert!(belongs(&r, &t, &core));
+                r["labels"]["herdr-cn.session"] = json!(if mode == SourceMode::Fork {
+                    id
+                } else {
+                    Uuid::new_v4().to_string()
+                });
+                assert!(!belongs(&r, &t, &core));
+                t.member.args = vec!["--cd=elsewhere".into()];
+                assert!(command(&t, launch).is_err());
+                t.member.args.clear();
+                t.source.as_mut().unwrap().id = "--last".into();
+                assert!(command(&t, launch).is_err());
+            }
+        }
+    }
+
     #[test]
     fn team_initialization_starts_an_interactive_terminal_with_no_message() {
         for agent in ["codex", "claude"] {
@@ -556,12 +1096,14 @@ mod tests {
             t.member.args = vec!["--model".into(), "fixture".into()];
             t.member.prompt = "Never submit this on startup".into();
             let (tx, rx) = std::sync::mpsc::channel();
-            let core = hc::with_test_rpc(move |req| {
+            let core = team_core(move |req| {
                 tx.send(req.clone()).unwrap();
-                Some(Ok(match req["method"].as_str() {
+                let params = &req["params"];
+                match req["method"].as_str() {
                     Some("terminal.list") => json!({"terminals":[]}),
-                    _ => json!({"address":"t7","status":"idle"}),
-                }))
+                    _ => json!({"address":"t1b","status":"idle","state":"live",
+                        "argv":params["argv"],"cwd":params["cwd"],"labels":params["labels"]}),
+                }
             });
             let spool = Path::new(&t.member.cwd);
             let r = launch(
@@ -574,13 +1116,22 @@ mod tests {
             )
             .unwrap();
             assert_eq!(r.status, "idle");
-            assert_eq!(r.terminal, "t7");
+            assert_eq!(r.terminal, "t1b");
             let requests: Vec<_> = rx.try_iter().collect();
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[0]["method"], "terminal.list");
             assert_eq!(requests[1]["method"], "terminal.run");
             let params = &requests[1]["params"];
-            let expected = if agent == "codex" {
+            let expected = if agent == "codex" && cfg!(windows) {
+                json!([
+                    t.member.cli,
+                    "-c",
+                    "tui.disable_paste_burst=true",
+                    "--model",
+                    "fixture",
+                    "--no-daemon"
+                ])
+            } else if agent == "codex" {
                 json!([t.member.cli, "--model", "fixture", "--no-daemon"])
             } else {
                 assert!(Uuid::parse_str(&r.session).is_ok());
@@ -604,6 +1155,53 @@ mod tests {
         }
     }
     #[test]
+    fn codex_team_paste_handling_is_local_and_preserves_explicit_overrides() {
+        let mut t = target();
+        let (regular, _) = command(&t, Launch::Message("hello")).unwrap();
+        assert_eq!(regular, [t.member.cli.as_str(), "--no-daemon", "hello"]);
+        t.task = "@team".into();
+        t.member.args = vec!["-c".into(), "tui.disable_paste_burst=false".into()];
+        let (args, _) = command(&t, Launch::Resume).unwrap();
+        let overrides: Vec<_> = args
+            .iter()
+            .filter(|s| s.starts_with("tui.disable_paste_burst="))
+            .collect();
+        assert_eq!(overrides.len(), if cfg!(windows) { 2 } else { 1 });
+        assert_eq!(
+            overrides.last().unwrap().as_str(),
+            "tui.disable_paste_burst=false"
+        );
+    }
+    #[test]
+    fn codex_draft_is_not_a_confirmed_turn() {
+        let mut t = target();
+        let r = Receipt {
+            terminal: t.terminal.clone(),
+            session: t.session.clone(),
+            status: "idle".into(),
+        };
+        let written = json!({"started":false});
+        assert!(send_receipt(&t, r.clone(), &written).is_ok());
+        t.task = "@team".into();
+        let result = send_receipt(&t, r.clone(), &written);
+        assert_eq!(matches!(result, Err(UnconfirmedStart(_))), cfg!(windows));
+        assert_eq!(
+            matches!(
+                send_receipt(&t, r.clone(), &json!({})),
+                Err(UnconfirmedStart(_))
+            ),
+            cfg!(windows)
+        );
+        assert_eq!(
+            send_receipt(&t, r.clone(), &json!({"started":true}))
+                .unwrap()
+                .status,
+            "working"
+        );
+        t.member.agent = "claude".into();
+        assert!(send_receipt(&t, r, &written).is_ok());
+    }
+    #[test]
     fn initialization_never_replays_an_unconfirmed_launch() {
         let t = target();
         let core = hc::with_test_rpc(|req| {
@@ -617,27 +1215,92 @@ mod tests {
         assert!(matches!(launch(&core, &t, mode), Err(Uncertain(_))));
     }
     #[test]
-    fn team_role_without_session_id_can_restart_only_after_the_terminal_disappears() {
+    fn codex_startup_requires_tools_for_new_launches_only() {
         let mut t = target();
         t.task = "@team".into();
+        t.permission = Permission::Collaboration;
+        let spool = Path::new(&t.member.cwd).join("missing-spool");
+        let legacy = json!({"argv":["codex"],"status":"idle"});
+        assert!(!awaiting_codex_tools(&t, &legacy, &spool));
+        let mut guarded = legacy;
+        guarded["labels"] = json!({"herdr-cn.mcp":"ready-v1"});
+        assert!(awaiting_codex_tools(&t, &guarded, &spool));
+        guarded["labels"] = Value::Null;
+        guarded["argv"] = json!([
+            "codex",
+            "-c",
+            "mcp_servers.herdr_team={args=[\"--mcp\",\"--signal-ready\"]}"
+        ]);
+        assert!(awaiting_codex_tools(&t, &guarded, &spool));
+        t.permission = Permission::Inherit;
+        assert!(!awaiting_codex_tools(&t, &guarded, &spool));
+    }
+
+    #[test]
+    fn team_probe_recovers_a_letter_address_and_requires_a_verified_exit() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.terminal.clear();
         t.session.clear();
-        for present in [true, false] {
-            let core = hc::with_test_rpc(move |req| {
-                if !req["params"]["labels"].is_object() && present {
-                    Some(Ok(json!({"terminals":[{"address":"t1","state":"live"}]})))
-                } else {
-                    Some(Ok(json!({"terminals":[]})))
-                }
+        let mut record = json!({"address":"t1b","state":"live","cwd":t.member.cwd,
+            "argv":[t.member.cli],"labels":{"herdr-cn.agent":"codex","herdr-cn.member":"dev",
+            "herdr-cn.task":"@team","herdr-cn.route":"route","herdr-cn.core":"local","herdr-cn.mission":"m"}});
+        let check = |t: &Target, records: Value| {
+            let core = team_core(move |req| {
+                assert_eq!(req["method"], "terminal.list");
+                assert_eq!(req["params"]["all"], true);
+                assert_eq!(req["params"]["labels"]["herdr-cn.route"], "route");
+                json!({"terminals":records})
             });
-            let probe = inspect(&core, &t).unwrap();
-            if present {
-                assert!(matches!(probe, Probe::Missing(_)));
-            } else {
-                assert!(
-                    matches!(probe, Probe::Resumable(r) if r.status == "exited" && r.session.is_empty())
-                );
-            }
+            inspect(&core, t).unwrap()
+        };
+        assert!(matches!(check(&t, json!([record])), Probe::Live(r) if r.terminal == "t1b"));
+        record["status"] = Value::Null;
+        assert!(matches!(check(&t, json!([record])), Probe::Live(r) if r.status == "unreported"));
+        record["status"] = json!("working");
+        assert!(matches!(check(&t, json!([record])), Probe::Live(r) if r.status == "working"));
+        assert!(matches!(check(&t, json!([])), Probe::Missing(_)));
+        assert!(matches!(
+            check(&t, json!([record, record])),
+            Probe::Missing(_)
+        ));
+        record["state"] = json!("finished");
+        record["reason"] = json!("lost");
+        assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
+        record["reason"] = json!("exited");
+        assert!(matches!(check(&t, json!([record])), Probe::Resumable(r)
+            if r.terminal == "t1b" && r.status == "exited" && r.session.is_empty()));
+        for field in ["core", "member", "mission", "agent", "route", "task"] {
+            let mut changed = record.clone();
+            changed["labels"][format!("herdr-cn.{field}")] = json!("wrong");
+            assert!(matches!(check(&t, json!([changed])), Probe::Missing(_)));
         }
+        t.terminal = "t1c".into();
+        assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
+        t.terminal.clear();
+        record["address"] = json!("remote/t1b");
+        assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
+    }
+    #[test]
+    fn team_claude_cannot_recover_from_a_missing_or_conflicting_session_label() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.member.agent = "claude".into();
+        let core = team_core(|_| unreachable!());
+        let session = t.session.clone();
+        let mut record = json!({"address":t.terminal,"cwd":t.member.cwd,
+            "argv":[t.member.cli,"--session-id",session],"labels":labels(&core,&t,&session)});
+        assert!(belongs(&record, &t, &core));
+        record["labels"]["herdr-cn.session"] = Value::Null;
+        assert!(!belongs(&record, &t, &core));
+        t.session.clear();
+        assert!(!belongs(&record, &t, &core));
+        record["labels"]["herdr-cn.session"] = json!(Uuid::new_v4().to_string());
+        assert!(!belongs(&record, &t, &core));
+        record["labels"]["herdr-cn.session"] = json!(session);
+        assert!(belongs(&record, &t, &core));
+        t.session = Uuid::new_v4().to_string();
+        assert!(!belongs(&record, &t, &core));
     }
     #[test]
     fn resumed_cli_uses_the_same_proxy_environment_as_new_terminals() {
@@ -701,6 +1364,10 @@ mod tests {
         assert_eq!(
             state(&json!({"status":{"state":"blocked","kind":"question"}})),
             "waiting_input"
+        );
+        assert_eq!(
+            state(&json!({"status":{"state":"blocked","kind":"auth"}})),
+            "waiting_auth"
         );
         assert_eq!(state(&json!({"title":"Done","screen":"已完成"})), "running");
     }

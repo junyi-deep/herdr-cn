@@ -1,10 +1,11 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
+import { withTeamAgents, groupRoleRows, roleRow } from "./team-agents.js";
 
-const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
+const rank = { blocked: 4, done: 3, working: 2, idle: 1, unreported: 0.5 };
 const urgency = status => rank[status] ?? 0;
-const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
+const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle", unreported: "Activity unknown" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
 
 // Keep the same title rules as the shipped Agents list.
@@ -81,6 +82,7 @@ export class AgentList {
   constructor(cx, persist) {
     this.persist = persist;
     this.idleOpen = localStorage.getItem("idle.open") === "true";
+    this.autoIdle = localStorage.getItem("idle.open") == null;
     this.folded = new Set();
     this.pendingPins = new Map();
     this.writingPins = new Set();
@@ -89,7 +91,14 @@ export class AgentList {
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
 
-    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && (this.hasRoles || agents().length)) cx.notify(); });
+  }
+
+  source() {
+    const native = agents();
+    const list = withTeamAgents(native, spaces(), groupedBySpace());
+    this.hasRoles = list.length > native.length;
+    return list;
   }
 
   restorePins(all) {
@@ -246,10 +255,10 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
-  rows(t, rail) {
+  rows(t, rail, source = this.source()) {
     const all = terminals();
     if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+    const list = source.map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -273,7 +282,7 @@ export class AgentList {
         return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
       });
     };
-    const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
+    const helpers = new Map(list.map(a => [a.address, a.role ? [] : tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
       .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
@@ -288,15 +297,16 @@ export class AgentList {
     const rest = top.filter(item => !item.agent.pinned);
 
     const ordered = [...pinned, ...rest];
-    setAgentOrder(ordered.map(({ agent }) => agent.address));
+    const native = ordered.filter(({ agent }) => !agent.role).map(({ agent }) => agent);
+    setAgentOrder(native.map(agent => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
-    if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+    if (rail) return ordered.map(({ agent: a }, i) => a.role ? roleRow(t, a, true) : h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 
-    const titles = labelsFor(ordered.map(({ agent }) => agent));
+    const titles = labelsFor(native);
     const shown = focused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     for (const item of rest) {
@@ -308,7 +318,7 @@ export class AgentList {
     }
     return groups.flatMap(({ id, label, members, state }) => {
       const idle = state === "idle";
-      const open = idle ? this.idleOpen : !this.folded.has(id);
+      const open = idle ? this.idleOpen || (this.autoIdle && members.some(m=>m.agent.role)) : !this.folded.has(id);
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
       const header = h_flex().id(`agent-section-${id}`).role("button").tab_index(0).accessibility_label(label).tooltip(open ? "Collapse group" : "Expand group").mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
@@ -316,6 +326,7 @@ export class AgentList {
         .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
           if (idle) {
+            this.autoIdle = false;
             this.idleOpen = !open;
             if (this.persist) localStorage.setItem("idle.open", String(this.idleOpen));
           } else if (open) this.folded.add(id);
@@ -326,7 +337,10 @@ export class AgentList {
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
       const choices = helperChoices();
+      const renderRole = groupRoleRows(t, open && !byPriority ? members : [], this.folded,
+        a => age(Date.now() - this.changed[a.address].at));
       return [header, ...(open ? members.flatMap(({ agent: a }) => {
+        if (a.role) return renderRole(a);
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.

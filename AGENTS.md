@@ -12,6 +12,9 @@
 - `herdrdev/herdr-core` 仅引用官方最新正式发布的原始二进制。禁止修改、复制进仓库、打补丁或自行编译 Core 源码。跟踪官方 HEAD 和 OpenRPC，未发布的提交只做兼容性检查。同步核验两平台官方归档、版本、协议代际和 SHA-256，保持同目录固定版本，禁止运行时漂移。
 - 每次同步和发版前按[同步手册](docs/cn-release.md#同步上游)核对 App HEAD 与 Core 官方最新清单。同步规则改动同时更新脚本、离线测试和验收记录。试合并与签名发布隔离。
 
+- 按[定制边界与上游差异](docs/cn-patches.md)维护。侧栏、标签栏等扩展写入所属 Mod 的独立模块，原文件只保留入口。实例权限和敏感快照由 `src/mods/cn_bridge.rs` 校验。窗口专属逻辑放在 `src/window/` 的小队模块中。
+- 修改上游已有源文件时对照固定 App 基线运行 `just cn-audit`。基线在其他本地仓库时可传该目录。新增或扩大差异逐项记录原因、验收和撤销条件，缩小差异同步下调清单。禁止批量刷新额度来消除失败。
+
 ## 维护边界
 
 - 先读 [架构说明](docs/architecture.md)、[运行时状态机](crates/herdr-cn-runtime/README.md) 和 [发布手册](docs/cn-release.md)。变更同步更新 [验收清单](docs/cn-acceptance.md) 与真实验证记录。

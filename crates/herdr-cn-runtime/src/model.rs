@@ -1,8 +1,12 @@
-use crate::transport::Member;
+use crate::transport::{Member, Permission};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, path::Path, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::SystemTime,
+};
 
 pub fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -31,12 +35,43 @@ fn valid_id(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+// Only symbolic preset IDs and short text are persisted. No paths or URLs.
+fn valid_avatar(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    if let Some(slug) = value.strip_prefix("preset:") {
+        return (1..=32).contains(&slug.len())
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    let Some(text) = value.strip_prefix("text:") else {
+        return false;
+    };
+    // Allow emoji joiners and variation selectors, but not on their own.
+    text.chars().count() <= 8
+        && text
+            .chars()
+            .any(|c| !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}'))
+        && !text.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Crew {
     #[serde(default)]
     pub id: String,
     pub name: String,
     pub members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_names: Vec<String>,
 }
 
 impl Crew {
@@ -49,6 +84,7 @@ impl Crew {
             (1..=64).contains(&self.members.len()),
             "编队成员数量 / Crew size 1–64"
         );
+        crate::team_layout::validate_template(self)?;
         let mut ids = HashSet::new();
         for m in &self.members {
             ensure!(
@@ -57,6 +93,15 @@ impl Crew {
                 m.id
             );
             ensure!(valid_id(&m.agent), "请检查 Agent 类型 / Check agent type");
+            ensure!(
+                m.display_name.chars().count() <= 64
+                    && !m.display_name.chars().any(char::is_control),
+                "显示名称最多 64 个字符且不能包含控制字符 / Invalid display name"
+            );
+            ensure!(
+                valid_avatar(&m.avatar),
+                "角色头像无效 / Invalid role avatar"
+            );
             for p in [&m.cwd, &m.worktree, &m.cli] {
                 ensure!(
                     p.is_empty() || Path::new(p).is_absolute(),
@@ -183,11 +228,21 @@ pub struct Mission {
     /// Non-empty only for workspace teams. Older records remain separate.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub space: String,
+    #[serde(default)]
+    pub permission: Permission,
+    /// Role overrides belong to this team only, never to a reusable template.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_permissions: BTreeMap<String, Permission>,
     pub goal: String,
     pub context: String,
     pub criteria: String,
     pub project: String,
     pub layout: String,
+    /// Role tab trees. The legacy `layout` string names a mission preset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_layout: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_names: Vec<String>,
     pub limit: usize,
     pub created: i64,
     pub crew: Crew,
@@ -197,6 +252,13 @@ pub struct Mission {
 }
 
 impl Mission {
+    pub fn role_permission(&self, member: &str) -> Permission {
+        self.role_permissions
+            .get(member)
+            .copied()
+            .unwrap_or(self.permission)
+    }
+
     /// Persist zero-task sessions as paused for compatibility with schema v1.
     pub fn draft(v: &Value, crew: Crew) -> Result<Self> {
         let project = field(v, "project");
@@ -207,11 +269,15 @@ impl Mission {
         Ok(Self {
             id: id(),
             space: String::new(),
+            permission: Permission::Inherit,
+            role_permissions: BTreeMap::new(),
             goal: required(v, "goal")?.into(),
             project: project.into(),
             context: String::new(),
             criteria: String::new(),
             layout: field(v, "layout").into(),
+            team_layout: Vec::new(),
+            tab_names: Vec::new(),
             limit: 2,
             created: now(),
             crew,
@@ -305,11 +371,15 @@ impl Mission {
         Ok(Self {
             id: id(),
             space: String::new(),
+            permission: Permission::Inherit,
+            role_permissions: BTreeMap::new(),
             goal: required(v, "goal")?.into(),
             context: field(v, "context").into(),
             criteria: required(v, "criteria")?.into(),
             project: project.into(),
             layout: field(v, "layout").into(),
+            team_layout: Vec::new(),
+            tab_names: Vec::new(),
             limit,
             created: now(),
             crew,

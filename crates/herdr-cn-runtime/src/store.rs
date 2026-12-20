@@ -16,7 +16,22 @@ pub struct Store {
     pub busy: bool,
     pub diagnostic: String,
     pub teams_only: bool,
+    pub waiting: Vec<crate::bridge::Pending>,
     pub role_poll: crate::teams::RolePoll,
+}
+
+// The team transaction verifies each reviewed owner and permission against
+// its stored route. Roles already at the selected level keep their sessions.
+fn replacements(req: &Value) -> impl Iterator<Item = &Value> {
+    let roles = match req["op"].as_str() {
+        Some("team_edit") => std::slice::from_ref(req),
+        Some("team_permission") => req["roles"].as_array().map_or(&[][..], Vec::as_slice),
+        _ => &[],
+    };
+    roles.iter().filter(|role| {
+        req["confirm_replace"] == true
+            && (req["op"] == "team_edit" || role["permission"] != req["permission"])
+    })
 }
 
 impl Store {
@@ -64,6 +79,7 @@ impl Store {
             busy: false,
             diagnostic: String::new(),
             teams_only: false,
+            waiting: Vec::new(),
             role_poll: Default::default(),
         };
         if version < SCHEMA_VERSION {
@@ -91,6 +107,7 @@ impl Store {
             !self.busy,
             "正在核对会话或投递，请稍后重试 / Session operation in progress. Retry soon"
         );
+        crate::team_lifecycle::no_stops(&self.db, None)?;
         let pending:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages q JOIN missions m ON m.id=q.mission WHERE q.state IN ('delivering','written','received','uncertain') AND (?=0 OR json_extract(m.doc,'$.space') IS NOT NULL))",[self.teams_only],|r|r.get(0))?;
         ensure!(
             !pending,
@@ -110,8 +127,46 @@ impl Store {
         Ok(())
     }
 
+    pub fn live_replacements(&self, req: &Value) -> Result<Vec<(Target, &'static str)>> {
+        let m = crate::teams::scoped(&self.db, req)?;
+        if req["op"] == "team_permission" {
+            ensure!(
+                req["roles"].as_array().is_some_and(|a| a.len() <= 64),
+                "请核对角色 / Invalid role list"
+            );
+        }
+        let mut live = Vec::new();
+        for role in replacements(req) {
+            let owner = field(role, "owner");
+            let Some(status) = self.db.query_row(
+                "SELECT status FROM sessions WHERE owner=? AND status IN ('idle','done','unreported')",
+                [owner],
+                |r| r.get::<_, String>(0),
+            ).optional()? else {
+                // Already retired (including idempotent replays), failed or busy.
+                continue;
+            };
+            let reviewed = crate::teams::expected_status(role);
+            ensure!(
+                status == reviewed,
+                "角色状态已变更，请重新确认 / Role status changed. Review again."
+            );
+            let t = target(&self.db, owner)?;
+            ensure!(
+                t.ownership == owner && role["member"] == t.member.id,
+                "Session changed"
+            );
+            crate::teams::validate_route(&self.db, &m, &t)?;
+            live.push((t, reviewed));
+        }
+        Ok(live)
+    }
+
     pub fn request(&mut self, req: &Value) -> Result<Value> {
         let op = required(req, "op")?;
+        // The host's capability checks and the live probe gate match exact
+        // operation names. Never accept a trimmed alias after either gate.
+        ensure!(req["op"] == op, "操作名无效 / Invalid operation name");
         if self.teams_only {
             ensure!(
                 matches!(
@@ -120,10 +175,21 @@ impl Store {
                         | "templates"
                         | "team_snapshot"
                         | "team_create"
+                        | "team_delete"
                         | "team_add"
+                        | "team_layout"
+                        | "team_edit"
+                        | "team_permission"
                         | "team_retry"
+                        | "team_offline"
+                        | "team_close"
+                        | "team_online"
+                        | "team_remove"
+                        | "team_rename"
                         | "team_chat"
                         | "team_ack"
+                        | "team_answer"
+                        | "team_respond"
                         | "backup"
                         | "save_crew"
                         | "delete_crew"
@@ -133,8 +199,13 @@ impl Store {
             );
         }
         match op {
+            "teams" if req["roles"] == true => return crate::sidebar::teams(self, req),
             "teams" | "templates" | "team_snapshot" => {
-                return crate::teams::read(&self.db, req, &self.diagnostic);
+                let mut result = crate::teams::read(&self.db, req, &self.diagnostic)?;
+                if op == "team_snapshot" {
+                    crate::bridge::snapshot(self, &mut result);
+                }
+                return Ok(result);
             }
             "snapshot" => return snapshot(&self.db, req, &self.diagnostic),
             "attention" => {
@@ -146,6 +217,17 @@ impl Store {
                 return Ok(json!({"count":count}));
             }
             _ if self.updating => anyhow::bail!("升级中，已停止派发 / Dispatch frozen for update"),
+            "team_respond" => return crate::bridge::respond(self, req),
+            "team_offline" | "team_close" | "team_online" | "team_remove"
+                if crate::bridge::pending(self, &req["owner"]) =>
+            {
+                anyhow::bail!("请先处理当前授权或提问 / Resolve the open request first")
+            }
+            "team_edit" | "team_permission"
+                if replacements(req).any(|role| crate::bridge::pending(self, &role["owner"])) =>
+            {
+                anyhow::bail!("请先处理当前授权或提问 / Resolve the open request first")
+            }
             "backup" => return Ok(json!({"path":self.backup()?})),
             _ => {}
         }
@@ -156,6 +238,10 @@ impl Store {
         );
         let tx = self.db.transaction()?;
         let key = field(req, "operation_id");
+        ensure!(
+            !key.starts_with("team-delete-") || op == "team_delete",
+            "删除操作编号不可复用 / Reserved deletion operation ID"
+        );
         if !key.is_empty()
             && let Some((prior, result)) = tx
                 .query_row(
@@ -166,10 +252,24 @@ impl Store {
                 .optional()?
         {
             ensure!(
-                prior == raw,
+                prior == raw
+                    || (op == "team_delete" && serde_json::from_str::<Value>(&prior)? == *req),
                 "操作标识冲突 / Operation ID already used with different parameters"
             );
-            return Ok(serde_json::from_str(&result)?);
+            let mut result: Value = serde_json::from_str(&result)?;
+            ensure!(
+                result.get("stopping").is_none(),
+                "请核对终端状态 / Check terminal status"
+            );
+            if matches!(
+                op,
+                "team_offline" | "team_close" | "team_online" | "team_remove"
+            ) {
+                // Host-only side effects, such as closing an independent shell,
+                // belong to the first successful application of the operation.
+                result["replayed"] = json!(true);
+            }
+            return Ok(result);
         }
         let result = crate::commands::apply(&tx, req)?;
         if !key.is_empty() {
@@ -179,6 +279,18 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if op == "team_delete" {
+            self.role_poll.forget(field(req, "id"));
+        } else if matches!(
+            op,
+            "team_offline" | "team_close" | "team_remove" | "team_online"
+        ) {
+            self.role_poll.retire(field(req, "owner"));
+        } else if op == "team_permission" || (op == "team_edit" && result["replaced"] == true) {
+            for role in replacements(req) {
+                self.role_poll.retire(field(role, "owner"));
+            }
+        }
         Ok(result)
     }
 }
@@ -254,10 +366,12 @@ pub fn new_route(
     let t = Target {
         mission: m.id.clone(),
         task: task.into(),
+        permission: m.role_permission(member),
         member: person,
         ownership: id(),
         terminal: terminal.into(),
         session: session.into(),
+        source: None,
         bound: !terminal.is_empty(),
     };
     db.execute(

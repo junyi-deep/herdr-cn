@@ -12,6 +12,8 @@ use std::{
 };
 
 pub(crate) const MAX_RETAINED_COMPONENT_STATES: usize = 4096;
+pub(crate) const MAX_COMPONENT_ARGUMENT_DEPTH: usize = 32;
+pub(crate) const MAX_COMPONENT_ARGUMENT_NODES: usize = 10_000;
 
 #[derive(Default)]
 pub(crate) struct RetainedStateStore {
@@ -2367,13 +2369,39 @@ impl FrozenComponentRegistry {
     }
 
     pub(crate) fn javascript_module_source(&self, state_proof: &str) -> String {
+        // Without retained state the native converter can validate the original
+        // arrays directly. Otherwise avoid recursive Array.map on the JS stack.
+        // Copy in the converter's traversal order, preserving array lengths so
+        // Rust still rejects every over-budget slot, including cyclic input.
         let mut source = format!(
-            "const __stateHandles = new WeakMap();\nconst __stateProof = {state_proof:?};\n\
-             function __unwrapState(value) {{\n\
-               if (__stateHandles.has(value)) return {{ __componentStateHandle: __stateHandles.get(value), __componentStateProof: __stateProof }};\n\
-               if (Array.isArray(value)) return value.map(__unwrapState);\n\
-               return value;\n\
-             }}\n"
+            r#"const __stateHandles = new WeakMap();
+const __stateProof = {state_proof:?};
+let __hasState = false;
+function __unwrapState(args) {{
+  if (!__hasState) return args;
+  const stack = [{{ input: args, output: args, next: 0 }}];
+  let remaining = {MAX_COMPONENT_ARGUMENT_NODES};
+  while (stack.length) {{
+    const frame = stack[stack.length - 1];
+    if (frame.next === frame.output.length) {{ stack.pop(); continue; }}
+    if (stack.length - 1 > {MAX_COMPONENT_ARGUMENT_DEPTH} || remaining-- === 0) break;
+    const i = frame.next++;
+    if (!(i in frame.input)) continue;
+    const value = frame.input[i];
+    if (__stateHandles.has(value)) {{
+      frame.output[i] = {{ __componentStateHandle: __stateHandles.get(value), __componentStateProof: __stateProof }};
+    }} else if (Array.isArray(value)) {{
+      const output = [];
+      output.length = value.length;
+      frame.output[i] = output;
+      stack.push({{ input: value, output, next: 0 }});
+    }} else {{
+      frame.output[i] = value;
+    }}
+  }}
+  return args;
+}}
+"#
         );
         for state in self.states() {
             source.push_str("function ");
@@ -2384,7 +2412,7 @@ impl FrozenComponentRegistry {
             for method in state.methods() {
                 source.push_str(&format!("{:?}: (...args) => globalThis.__gpui_components[{:?}](__stateProof, handle, args),", method.name(), format!("{}.{}", state.export(), method.name())));
             }
-            source.push_str("}); __stateHandles.set(value, handle); return value; }\nexport { ");
+            source.push_str("}); __stateHandles.set(value, handle); __hasState = true; return value; }\nexport { ");
             source.push_str(state.export);
             source.push_str(" };\n");
         }
@@ -2396,7 +2424,7 @@ impl FrozenComponentRegistry {
                     "(...args) { return globalThis.__gpui.__element(globalThis.__gpui_components[",
                 );
                 source.push_str(&format!("{:?}", constructor.export));
-                source.push_str("](args.map(__unwrapState))); }\nexport { ");
+                source.push_str("](__unwrapState(args))); }\nexport { ");
                 source.push_str(constructor.export);
                 source.push_str(" };\n");
             }

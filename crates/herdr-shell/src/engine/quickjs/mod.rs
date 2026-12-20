@@ -40,6 +40,7 @@ use crate::{
     ArgumentDescriptor, ArgumentSchema, ComponentArgument, ComponentCallbackArgument,
     ComponentCallbackValue, ComponentDataValue, ComponentPayload, FrozenComponentRegistry,
     capability::is_openable_url,
+    component_registry::{MAX_COMPONENT_ARGUMENT_DEPTH, MAX_COMPONENT_ARGUMENT_NODES},
     dependencies::{GitDependencyStore, MaterializedDependency},
     entities::{EntityHandle, EntityStore},
     host_modules::HostValue,
@@ -10353,9 +10354,6 @@ impl<'js> FromJs<'js> for Arguments {
     }
 }
 
-const MAX_COMPONENT_ARGUMENT_DEPTH: usize = 32;
-const MAX_COMPONENT_ARGUMENT_NODES: usize = 10_000;
-
 #[derive(Default)]
 struct ComponentArgumentBudget {
     nodes: usize,
@@ -10774,7 +10772,7 @@ mod keystroke_tests {
 
 #[cfg(test)]
 mod module_lifecycle_tests {
-    use super::{AppModules, ShellRuntime};
+    use super::{AppModules, ShellRuntime, module_name};
     use crate::dependencies::{GitDependencyStore, MaterializedDependency};
     use std::collections::BTreeMap;
     use std::process::Command;
@@ -10820,8 +10818,8 @@ export default class Panel extends View { render() { return div(); } }
         let first = modules.register(root.clone());
         let second = modules.register(root.clone());
 
-        let first_importer = format!("{}/main.js?v={}", root.display(), first.generation());
-        let second_importer = format!("{}/main.js?v={}", root.display(), second.generation());
+        let first_importer = module_name(&root, "main.js", &first);
+        let second_importer = module_name(&root, "main.js", &second);
 
         assert_eq!(
             modules
@@ -10941,10 +10939,9 @@ export default class Panel extends View { render() { return div(); } }
         let lease = runtime
             .app_modules
             .register_with_dependencies(application.clone(), dependencies);
-        let generation = lease.generation();
         let view_type = runtime
             .load_source_with_lease(
-                &format!("{}/main.js?v={generation}", application.display()),
+                &module_name(&application, "main.js", &lease),
                 "import { label } from 'omarchy-ui'; import { tone } from 'omarchy-ui/theme.js'; export default class Panel { static label() { return `${label}:${tone}`; } }",
                 Some(lease),
                 None,
@@ -10995,17 +10992,21 @@ export default class Panel extends View { render() { return div(); } }
         let lease = runtime
             .app_modules
             .register_with_dependencies(application.clone(), dependencies);
-        let generation = lease.generation();
         let error = runtime
             .load_source_with_lease(
-                &format!("{}/main.js?v={generation}", application.display()),
+                &module_name(&application, "main.js", &lease),
                 "import 'third-party'; export default class Panel {}",
                 Some(lease),
                 None,
             )
             .expect_err("dependency traversal must be refused");
 
-        assert!(error.to_string().contains("outside"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("module `../secret.js` resolves outside the application directory"),
+            "{error:#}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

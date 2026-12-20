@@ -587,7 +587,10 @@ fn relative_error_paths(message: &str) -> String {
         return message.to_owned();
     };
     let root = current_dir.to_string_lossy();
-    message.replace(&format!("{root}/"), "")
+    let message = message.replace(&format!("{root}/"), "");
+    #[cfg(windows)]
+    let message = message.replace(&format!("{root}\\"), "");
+    message
 }
 
 fn system_monospace_font() -> &'static str {
@@ -1003,5 +1006,15 @@ mod identity_tests {
 
         let external = "/opt/runtime/internal.js:3: host error";
         assert_eq!(relative_error_paths(external), external);
+
+        #[cfg(windows)]
+        {
+            let sibling = format!(r"{}-other\src\lib.js:3", root.display());
+            let trace = format!(r"{}\src\main.js:12 at {sibling}", root.display());
+            assert_eq!(
+                relative_error_paths(&trace),
+                format!(r"src\main.js:12 at {sibling}")
+            );
+        }
     }
 }

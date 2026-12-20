@@ -1,0 +1,6 @@
+# Mod sources are embedded as text. Script fixtures also parse import lines.
+defaults/**/*.js text eol=lf
+# The API compatibility fixtures mutate exact multiline declarations.
+api/**/*.d.ts text eol=lf
+defaults/*.d.ts text eol=lf
+tests/fixtures/kitchen-sink/main.js text eol=lf

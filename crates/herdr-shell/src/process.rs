@@ -584,20 +584,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_timeout_terminates_the_job() {
+        // The child has no PATH. cmd expands __APPDIR__ to its own system directory.
         let started = Instant::now();
         let error = run_bounded(
             "cmd.exe",
             &[
                 "/D".into(),
                 "/C".into(),
-                "ping.exe -n 20 127.0.0.1 >NUL".into(),
+                "%__APPDIR__%ping.exe -n 20 127.0.0.1 >NUL".into(),
             ],
             Limits::for_test(Duration::from_millis(100), 1024),
             Cancellation::new(),
         )
         .expect_err("timeout");
 
-        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("timed out after 100 ms"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(100));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -612,7 +614,7 @@ mod tests {
             &[
                 "/D".into(),
                 "/C".into(),
-                "ping.exe -n 20 127.0.0.1 >NUL".into(),
+                "%__APPDIR__%ping.exe -n 20 127.0.0.1 >NUL".into(),
             ],
             Limits::for_test(Duration::from_secs(2), 1024),
             cancellation,
@@ -641,7 +643,7 @@ mod tests {
         std::fs::write(
             &child_script,
             format!(
-                "@ping.exe -n 3 127.0.0.1 >NUL\r\n@echo survived>\"{}\"\r\n",
+                "@\"%__APPDIR__%ping.exe\" -n 3 127.0.0.1 >NUL\r\n@echo survived>\"{}\"\r\n",
                 marker.display()
             ),
         )
@@ -649,7 +651,7 @@ mod tests {
         std::fs::write(
             &parent_script,
             format!(
-                "@start \"\" /B cmd.exe /D /C call \"{}\"\r\n@ping.exe -n 20 127.0.0.1 >NUL\r\n",
+                "@start \"\" /B \"%COMSPEC%\" /D /C call \"{}\"\r\n@\"%__APPDIR__%ping.exe\" -n 20 127.0.0.1 >NUL\r\n",
                 child_script.display()
             ),
         )

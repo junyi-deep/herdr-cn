@@ -38,7 +38,7 @@ const values: Record<string, unknown> = {
   window: () => null, shared: () => null, layout: () => null, settings: () => ({ zoom: 1 }),
   localStorage: { getItem: (key: string) => store[key] ?? null, setItem(key: string, value: string) { store[key] = value; } },
 };
-const Tabs = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(values));
+const Tabs = new Function(...Object.keys(values), source.replace(/^import .*;\r?\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(values));
 
 let now = 1_000_000;
 function wheel() {
@@ -108,7 +108,7 @@ test("each wheel notch switches one tab", () => {
   expect(commands).toEqual(["tab.next", "tab.next", "tab.prev"]);
 });
 
-const label = new Function("View", `${source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
+const label = new Function("View", `${source.replace(/^import .*;\r?\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
 
 const claude = { program: { name: "Claude Code", key: "claude", agent: true }, title: "my-task" };
 
@@ -122,7 +122,7 @@ test("opening an agent from the + menu leaves the tab label free to follow the s
       launches.push(args);
     },
   };
-  const Menu = new Function(...Object.keys(globals), menuSource.replace(/^import .*;\n/gm, "").replace("export default class NewMenu", "return class NewMenu"))(...Object.values(globals));
+  const Menu = new Function(...Object.keys(globals), menuSource.replace(/^import .*;\r?\n/gm, "").replace("export default class NewMenu", "return class NewMenu"))(...Object.values(globals));
   const menu = new Menu();
   menu.agents = [{ ...claude.program, run: ["claude"], installed: true }];
   const root: Element = menu.render();
@@ -176,9 +176,103 @@ test("a shell's title never replaces its tab's name", () => {
   expect(label({ name: "", named: false }, undefined)).toBe("Terminal");
 });
 
-const sheetSource = await readFile(new URL("../defaults/mods/sheet-tabs/main.js", import.meta.url), "utf8");
+async function paneHeader(mod: string, teamSeat = true) {
+  const script = await readFile(new URL(`../defaults/mods/${mod}/main.js`, import.meta.url), "utf8");
+  const seat = {
+    ...claude, pane: "seat-b", terminal: "t2", tab: "group", name: "开发".repeat(30),
+    cwd: "/home/test/project", focused: false, zoomed: false, status: "blocked",
+  };
+  const sent: unknown[] = [];
+  const globals = {
+    ...values, home: () => "/home/test",
+    props: () => ({ pane: seat.pane, terminal: seat.terminal, teamSeat }),
+    panes: () => [{ pane: "seat-a", tab: seat.tab, focused: !seat.focused }, seat, { pane: "other", tab: "outside" }],
+    run(command: string, args: unknown) { sent.push([command, args]); },
+  };
+  const Pane = new Function(...Object.keys(globals), script.replace(/^import .*;\r?\n/gm, "").replace("export default class ", "return class "))(...Object.values(globals));
+  const view = new Pane();
+  view.init?.();
+  const cx = { notify() {}, stop_propagation() {} };
+  const fire = (node: Element, method: string, event?: unknown) =>
+    (node.calls[method][0] as (event: unknown, cx: unknown) => void)(event, cx);
+  return { seat, sent, fire, render: (): Element => view.render(cx) };
+}
 
-function sheetTabs(tabIds: string[], hidden?: string[]) {
+for (const mod of ["sheet-pane", "pane", "terminals-pane"]) {
+  test(`${mod} routes each team action to its own seat and keeps it reachable beside long names`, async () => {
+    const { seat, sent, fire, render } = await paneHeader(mod);
+    const head = render();
+    expect(head.calls.tooltip).toEqual([seat.name]);
+    expect(head.calls.tab_index).toEqual([0]);
+    fire(head, "on_click");
+    seat.focused = true;
+    const current = render();
+    const title = current.nodes.find(node => node.calls.max_w && node.calls.truncate)!;
+    expect(title.nodes).toContain(seat.name);
+    expect(title.calls.min_w).toEqual([0]);
+    expect(title.calls.truncate).toBeDefined();
+    const prefix = mod === "terminals-pane" ? "th" : "ph";
+    for (const [key, label] of [["r", "Split right"], ["d", "Split down"], ["z", "Zoom pane"], ["x", "Close pane"]]) {
+      const button = current.findById(`${prefix}-${key}-${seat.pane}`)!;
+      expect(button.calls.role).toEqual(["button"]);
+      expect(button.calls.tooltip).toEqual([label]);
+      expect(button.calls.accessibility_label).toEqual([label]);
+      expect(button.calls.tab_index).toEqual([0]);
+      expect(button.calls.focus).toBeDefined();
+      expect(button.calls.flex_none).toBeDefined();
+      fire(button, "on_click");
+    }
+    expect(sent).toEqual([
+      ["pane.focus", { pane: "seat-b" }],
+      ["pane.split", { pane: "seat-b", direction: "right" }],
+      ["pane.split", { pane: "seat-b", direction: "down" }],
+      ["pane.zoom", { pane: "seat-b" }],
+      ["pane.close", { pane: "seat-b" }],
+    ]);
+  });
+}
+
+test("sheet headers keep the native hover behavior and a compact way out of zoom", async () => {
+  for (const team of [true, false]) {
+    const { seat, sent, fire, render } = await paneHeader("sheet-pane", team);
+    expect(render().findById("ph-r-seat-b")).toBeUndefined();
+    fire(render(), "on_hover", true);
+    expect(render().findById("ph-r-seat-b")).toBeDefined();
+    fire(render(), "on_hover", false);
+    seat.focused = seat.zoomed = true;
+    expect(render().findById("ph-zoomed-seat-b")!.nodes).toContain("Zoomed · 2 panes");
+    if (team) {
+      fire(render(), "on_size_change", { width: 150 });
+      expect(render().findById("ph-zoomed-seat-b")).toBeUndefined();
+    }
+    const restore = render().findById("ph-z-seat-b")!;
+    expect(restore.calls.tooltip).toEqual(["Show all panes"]);
+    fire(restore, "on_click");
+    expect(sent).toEqual([["pane.zoom", { pane: "seat-b" }]]);
+  }
+});
+
+test("the context menu targets the clicked seat only while its owning pane is in a tab", async () => {
+  const source = await readFile(new URL("../defaults/mods/menu/main.js", import.meta.url), "utf8");
+  const items = new Function("View", "terminals", "panes",
+    source.replace(/^import .*;\r?\n/gm, "").replace("export default class Menu", "class Menu") + "\nreturn items;")(
+    class {}, () => [{ address: "t2" }], () => [{ pane: "parent" }]);
+  const menu = (pane: string, teamSeat?: string) => items({ tab: "pane", target: { pane, teamSeat, terminal: "t2" } });
+  expect(menu("parent", "seat-b")).toEqual([
+    ["Split right", "pane.split", { direction: "right", pane: "seat-b" }],
+    ["Split down", "pane.split", { direction: "down", pane: "seat-b" }],
+    ["Zoom", "pane.zoom", { pane: "seat-b" }],
+    ["Send right-clicks to pane", "terminal.right_click", { terminal: "t2", to: "program" }],
+    ["Close pane", "pane.close", { pane: "seat-b" }],
+  ]);
+  expect(menu("parent")[0]).toEqual(["Rename", "pane.rename", { pane: "parent" }]);
+  expect(menu("outside", "seat-b")).toEqual([["Send right-clicks to pane", "terminal.right_click", { terminal: "t2", to: "program" }]]);
+});
+
+const sheetSource = await readFile(new URL("../defaults/mods/sheet-tabs/main.js", import.meta.url), "utf8");
+const panelSource = await readFile(new URL("../defaults/mods/sheet-tabs/team-panel.js", import.meta.url), "utf8");
+
+function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
   let ids = tabIds;
   const viewport = { width: 0, x: 0 };
   const scrolledTo: number[] = [];
@@ -200,8 +294,10 @@ function sheetTabs(tabIds: string[], hidden?: string[]) {
     PathBuilder: { fill: () => path }, Background: { linear_gradient() {} },
     globalThis: { window: { paint_path: element } },
     SIDEBAR: { id: "sidebar" }, findNode: () => null, rememberWidth() {}, sidebarMode: () => "rail",
+    ...bindings,
   };
-  const SheetTabs = new Function(...Object.keys(globals), sheetSource.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(globals));
+  const script = [panelSource, sheetSource].join("\n").replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
+  const SheetTabs = new Function(...Object.keys(globals), script + "\nreturn Tabs;")(...Object.values(globals));
   const view = new SheetTabs();
   const pending = new Set<() => void>();
   const cx = {
@@ -220,6 +316,66 @@ function sheetTabs(tabIds: string[], hidden?: string[]) {
     pending, cx, viewport, scroll, scrolledTo, picked, overlays,
   };
 }
+
+function panelHarness(initial = "files") {
+  let selected = "shell";
+  const nodes: Record<string, { active?: string; hidden?: boolean }> = {
+    panel: { hidden: false }, "panel-body": { active: initial }, "herdr-cn": {},
+  };
+  const changes: string[] = [];
+  const storage = { panels: '{"s1":"files","s2":"changes"}' };
+  const sheet = sheetTabs([], undefined, {
+    checking: () => false,
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: selected, active: true }] }],
+    findNode: (_root: unknown, id: string) => nodes[id],
+    cn: () => [{ tab: selected, active: selected !== "shell", page: selected === "create" ? "create" : "team" }],
+    localStorage: { getItem: () => storage.panels, setItem: (_key: string, value: string) => { storage.panels = value; } },
+    run(command: string, { child }: { child?: string }) {
+      if (command === "layout.select") nodes["panel-body"].active = child;
+      else nodes.panel.hidden = command === "layout.hide";
+      changes.push(child ?? command);
+    },
+  });
+  return {
+    storage, nodes, changes,
+    render(id = selected) { selected = id; return sheet.render(); },
+    click(root: Element, id: string) {
+      (root.findById("panel-" + id)!.calls.on_click[0] as (e: unknown, cx: unknown) => void)(null, sheet.cx);
+    },
+  };
+}
+
+test("team panels open once per tab and never replace the workspace's saved choice", () => {
+  const h = panelHarness();
+  expect(h.render().findById("panel-herdr-cn")).toBeUndefined();
+  expect(h.render("create").findById("panel-herdr-cn")).toBeUndefined();
+  const button = h.render("team-a").findById("panel-herdr-cn")!;
+  expect(button.calls.tooltip).toEqual(["Role sessions"]);
+  expect(button.calls.accessibility_label).toEqual(button.calls.tooltip);
+  expect(button.calls.tab_index).toEqual([0]);
+  expect(button.calls.focus).toBeDefined();
+  h.click(h.render(), "herdr-cn");
+  h.render();
+  expect(h.changes).toEqual(["herdr-cn", "layout.show", "layout.hide"]);
+  h.render("team-b");
+  h.click(h.render(), "changes");
+  h.render();
+  expect(h.nodes["panel-body"].active).toBe("changes");
+  expect(JSON.parse(h.storage.panels)).toEqual({ s1: "files", s2: "changes" });
+  h.render("shell");
+  expect(h.changes.slice(-2)).toEqual(["files", "layout.show"]);
+  h.click(h.render(), "changes");
+  expect(JSON.parse(h.storage.panels)).toEqual({ s1: "changes", s2: "changes" });
+});
+
+test("a restored role panel yields to the workspace and layouts without a role panel stay unchanged", () => {
+  const h = panelHarness("herdr-cn");
+  h.render();
+  expect(h.changes).toEqual(["files", "layout.show"]);
+  delete h.nodes["herdr-cn"];
+  expect(h.render("team-a").findById("panel-herdr-cn")).toBeUndefined();
+  expect(h.changes).toEqual(["files", "layout.show"]);
+});
 
 test("closing and moving tabs keeps overflow counts and popup targets tied to each tab", () => {
   const sheet = sheetTabs(["a", "b", "c", "d"]);

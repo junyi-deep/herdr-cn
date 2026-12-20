@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, hc, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { branchItems } from "./team-actions.js";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
 export function formatShortcut(keys, mac) {
@@ -51,7 +52,8 @@ export function formatShortcut(keys, mac) {
 }
 
 export function icon(name, size) {
-  return svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
+  const dir = name === "trash" ? "herdr-cn" : "workspace-chrome";
+  return svg(`mods/${dir}/${name}.svg`).size(size).flex_none();
 }
 
 const herdEnabled = () => Boolean(shared("herd.enabled"));
@@ -63,6 +65,8 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
+    this.branch = branchItems(options);
+    if (this.branch) return;
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
@@ -137,7 +141,8 @@ export class SidebarMenu {
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
-      { ...command("Close", "x", "space.close"), separated: true },
+      { ...command("Close space", "x", "space.close"), separated: true, danger:true,
+        tip:"Close this space and end its terminals. Files on disk will be kept." },
     ];
   }
 
@@ -148,39 +153,51 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.branch ?? (this.options.menu === "space" ? this.spaceItems() : this.machines());
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
-    return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+    // Arrow navigation resumes from the tab-focused row. Give focus back to
+    // the menu so Enter cannot invoke the previously focused (possibly destructive) row.
+    const handleKey = (e, cx, row, swatch = -1) => {
+      const arrow = e.key === "up" || e.key === "down" || (this.colors && (e.key === "left" || e.key === "right"));
+      if (row !== undefined && (arrow || e.key === "enter" || e.key === "space" || e.key === "escape")) {
+        this.at = row;
+        this.colorAt = swatch;
+        if (arrow || e.key === "escape") this.focus.focus();
+      }
+      if (e.key === "escape") {
+        if (this.colors) { this.colors = false; this.colorAt = -1; }
+        else closeOverlay(props().overlay);
+      } else if (e.key === "up" || e.key === "down") {
+        this.colorAt = -1;
+        this.at = (this.at + (e.key === "down" ? 1 : menu.length - 1)) % menu.length;
+        this.scroll?.scroll_to_item(this.at);
+      } else if (this.colors && (e.key === "left" || e.key === "right")) {
+        const count = PALETTE.length;
+        this.colorAt = this.colorAt < 0 ? (e.key === "right" ? 0 : count - 1)
+          : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
+      } else if (e.key === "enter" || e.key === "space") {
+        if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
+        else menu[this.at]?.action();
+      } else return;
+      cx.stop_propagation();
+      cx.notify();
+    };
+    return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).rounded(8).bg(t.popover).text_size(12.8)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") {
-          if (this.colors) { this.colors = false; this.colorAt = -1; }
-          else closeOverlay(props().overlay);
-        } else if (e.key === "up" || e.key === "down") {
-          this.colorAt = -1;
-          this.at = (this.at + (e.key === "down" ? 1 : menu.length - 1)) % menu.length;
-          this.scroll?.scroll_to_item(this.at);
-        } else if (this.colors && (e.key === "left" || e.key === "right")) {
-          const count = PALETTE.length;
-          this.colorAt = this.colorAt < 0 ? (e.key === "right" ? 0 : count - 1)
-            : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
-        } else if (e.key === "enter") {
-          if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
-          else menu[this.at]?.action();
-        } else return;
-        cx.stop_propagation();
-        cx.notify();
-      })
+      .on_key_down((e,cx)=>handleKey(e,cx))
       .children(menu.flatMap((item, i) => {
         const color = item.label === "Color";
-        const row = h_flex().id(`menu-item-${i}`).role("button").accessibility_label(item.label).tooltip(item.label).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
-          .text_color(t.foreground).when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+        const row = h_flex().id(`menu-item-${i}`).role("button").tab_index(0).accessibility_label(item.label).tooltip(item.tip || item.label)
+          .h(31).px(8).gap(9).rounded(7).items_center().flex_none()
+          .border_1().border_color("#00000000").focus(s=>s.border_color(t.accent))
+          .text_color(item.danger?t.blocked:t.foreground).when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+          .on_key_down((e,cx)=>handleKey(e,cx,i))
           .on_click((_e, cx) => {
             this.at = i;
             item.action();
             cx.notify();
           })
-          .child(icon(item.icon, 14).text_color(t.muted))
+          .child(icon(item.icon, 14).text_color(item.danger ? t.blocked : t.muted))
           .child(div().flex_1().truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
           .when(item.checked, el => el.child(icon("check", 14)))
@@ -189,8 +206,10 @@ export class SidebarMenu {
         if (!color || !this.colors) return [row];
         return [row, h_flex().h(33).px(6).gap(3).items_center().children(PALETTE.map(([token, name], j) =>
           h_flex().id(`swatch-${token}`).size(28).items_center().justify_center().rounded(5)
-            .tooltip(name).cursor_pointer().hover(s => s.bg(t.hover))
+            .role("button").tab_index(0).accessibility_label(name).tooltip(name).cursor_pointer().hover(s => s.bg(t.hover))
+            .focus(s=>s.bg(t.selected).border_1().border_color(t.accent))
             .when(j === this.colorAt, el => el.bg(t.selected))
+            .on_key_down((e,cx)=>handleKey(e,cx,i,j))
             .on_click(() => this.chooseColor(token))
             .child(h_flex().size(16).items_center().justify_center().rounded(4).bg(markFill(t, token))
               .when(token === selected, el => el.child(icon("check", 11).text_color(t.chrome))))))];

@@ -2,19 +2,74 @@ import { div } from "gpui-kit";
 import { h_flex, Input, Popup } from "gpui-base";
 import { exec, spaces, panes } from "herdr";
 import { column, text, label, button, fields, field, pathField } from "./controls.js";
+import { presetRoles, rolePrompt } from "./locale.js";
 
-const presets = ["Coordinator","Developer","Reviewer"];
-const roleColor = (t,name) => {
-  const index = presets.findIndex(key => name === t.l(key) || name === key);
-  return [t.working,t.done,t.blocked][index] ?? t.accent;
-};
-export const roleLabel = (t,name) => {
-  const color = roleColor(t,name);
-  return text(name,color,11.5).font_medium().px(6).py(2).rounded(5).bg(color.slice(0,7)+"19").truncate().tooltip(name);
-};
+export const roleLabel = (t,name) =>
+  label(t,name).max_w("40%").truncate();
 
 const defaults = (agent,prefs) => ({cli:prefs[agent] || "",args:agent === "codex" ? "--no-daemon" : ""});
-const identity = (t,id) => ({duty:id,prompt:id ? t.l("You are ")+id : ""});
+
+function uniqueName(base,taken,separator) {
+  const chars = [...base];
+  for (let i=1;;i++) {
+    const suffix = i===1 ? "" : separator+i;
+    const value = chars.slice(0,64-suffix.length).join("")+suffix;
+    if (!taken.has(value)) return value;
+  }
+}
+
+// Only new members receive automatic names. A saved profile may intentionally
+// have no display name, and its @handle must never follow a role change.
+function fillRole(t,form,m) {
+  const {input,generated} = m;
+  const role = input.role.ref.value().trim();
+  if (!role) return;
+  const fill = (key,value) => {
+    const ref = input[key].ref, before = ref.value();
+    if (before.trim() && before !== generated[key]) return;
+    generated[key] = value;
+    if (before !== value) ref.set_value(value);
+  };
+  if (m.fresh) {
+    const ids = new Set(["user","system"]), names = new Set();
+    for (const p of form.target?.crew.members ?? []) {
+      ids.add(p.id);
+      names.add(p.display_name || p.id);
+    }
+    for (const p of form.rows) {
+      if (p===m) continue;
+      const id = p.input.id.ref.value().trim();
+      ids.add(id);
+      names.add(p.input.display_name.ref.value().trim() || id);
+    }
+    const base = role.replace(/[^\p{L}\p{N}._-]+/gu,"-").replace(/^-+|-+$/g,"") || "agent";
+    fill("id",uniqueName(base,ids,"-"));
+    fill("display_name",uniqueName(role,names," "));
+  }
+  fill("prompt",rolePrompt(t,role));
+  m.lastRole = role;
+}
+
+// A typed role can also be committed directly with Save, without pressing +.
+export function commitRole(t,form,m) {
+  if (m.input.role.ref.value().trim() !== m.lastRole) fillRole(t,form,m);
+}
+
+export function initRole(view,form,m,key) {
+  const role = m.input.role, menu = key+"-roles";
+  m.generated = {};
+  m.lastRole = role.ref.value().trim();
+  if (m.fresh) fillRole(view.t,form,m);
+  role.ref.on("change",(_e,cx) => {
+    if (role.active) form.menu = menu;
+    cx.notify();
+  });
+  role.ref.on("submit",(_e,cx) => {
+    fillRole(view.t,form,m);
+    if (form.menu === menu) form.menu = null;
+    cx.notify();
+  });
+}
 
 // An inherited path is a live preference, never copy it into the stored override.
 // Keep unsaved edits per agent when switching between Claude and Codex.
@@ -45,41 +100,22 @@ export function switchAgent(m,agent,prefs) {
 }
 
 export function member(view,key,seed) {
-  const t = view.t, id = seed?.id ?? (key === 1 ? "dev" : key === 2 ? "review" : "agent"+key);
+  const t = view.t;
   const agent = seed?.agent ?? (key === 2 ? "claude" : "codex");
   const inherited = defaults(agent,view.preferences);
   const input = fields({
-    id,role:seed?.role ?? t.l(key === 2 ? "Reviewer" : "Developer"),
-    ...(seed ? {duty:seed.duty,prompt:seed.prompt} : identity(t,id)),
+    id:seed?.id,display_name:seed?.display_name,role:seed?.role ?? t.l(key === 2 ? "Reviewer" : "Developer"),
+    prompt:seed?.prompt,
     cwd:seed?.cwd,worktree:seed?.worktree,cli:seed?.cli || inherited.cli,
     args:seed?.args?.length ? seed.args.join("\n") : inherited.args,
   },["prompt","args"],{cwd:t.l("Use the project folder"),args:t.l("No extra arguments")});
-  const m = {key,agent,input,advanced:false,inherited,edits:{},
-    explicit:{cli:!!seed?.cli,args:!!seed?.args?.length},lastId:id};
-  const auto = new Set(["duty","prompt"]);
-  input.id.ref.on("change",(_e,cx) => {
-    const next = input.id.ref.value().trim();
-    const before = identity(t,m.lastId), after = identity(t,next);
-    for (const key of auto) {
-      if (input[key].ref.value() === before[key]) input[key].ref.set_value(after[key]);
-      else auto.delete(key);
-    }
-    m.lastId = next;
-    cx.notify();
-  });
+  const m = {key,agent,input,avatar:seed?.avatar || "",advanced:false,inherited,edits:{},
+    explicit:{cli:!!seed?.cli,args:!!seed?.args?.length},fresh:!seed,legacyDuty:seed?.duty};
   input.cwd.ref.on("change",(_e,cx) => {
     if (view.form?.menu === "member-"+key+"-worktree") view.form.menu = null;
     cx.notify();
   });
-  input.role.ref.on("change",(_e,cx) => {
-    if (input.role.active && view.form) view.form.menu = "member-"+key+"-roles";
-    cx.notify();
-  });
-  input.role.ref.on("submit",(_e,cx) => {
-    if (view.form?.menu === "member-"+key+"-roles") view.form.menu = null;
-    cx.notify();
-  });
-  for (const key of ["worktree","cli","args"])
+  for (const key of ["id","display_name","worktree","cli","args"])
     input[key].ref.on("change",(_e,cx) => cx.notify());
   return m;
 }
@@ -87,14 +123,14 @@ export function member(view,key,seed) {
 function roles(view,t) {
   let saved = [];
   try { saved = JSON.parse(localStorage.getItem("crew-roles") || "[]"); } catch {}
-  return [...new Set([...presets.map(t.l),...view.data.crews.flatMap(c => c.members.map(m => m.role)),
-    ...(view.form.target?.crew.members.map(m => m.role) ?? []),
+  return [...new Set([...presetRoles.map(t.l),...(view.data.crews ?? []).flatMap(c => c.members.map(m => m.role)),
+    ...((view.form?.target ?? view.data.team)?.crew.members.map(m => m.role) ?? []),
     ...(Array.isArray(saved) ? saved : [])].filter(name => typeof name === "string" && name.trim()))];
 }
 
 // Keep option lists outside the measured disclosure and the two-column row.
 // Re-measure the trigger when the sidebar or window changes size.
-function picker(form,t,id,trigger,options) {
+export function picker(form,t,id,trigger,options,popupWidth) {
   const key = id+"-width";
   // Both regions receive outside presses during capture. Only dismiss a press
   // outside both, so pressing the arrow again reaches its own toggle handler.
@@ -110,41 +146,49 @@ function picker(form,t,id,trigger,options) {
       if (form.menu === id) cx.notify();
     }
   });
-  return Popup.new("cn-popup-"+id,trigger).w_full().anchor("top_left")
-    .when(form.menu === id, el => el.content(column().id("cn-options-"+id)
-      .w(form[key] ? form[key] / (t.zoom || 1) : 220).mt(4).gap(2).p(4).rounded(10).border_1().border_color(t.border)
-      .bg(t.surface).shadow_md().on_scroll_wheel((_e,cx) => cx.stop_propagation())
-      .on_mouse_down_out(dismiss)
-      .child(options())));
+  const popup=Popup.new("cn-popup-"+id,trigger).w_full().anchor("top_left");
+  if (form.menu!==id) return popup;
+  const viewport=globalThis.window?.viewport_size?.(), zoom=t.zoom || 1;
+  const width=popupWidth ?? (form[key] ? form[key]/zoom : 220);
+  // Popup repositions at the window edges. At high zoom the menu itself
+  // can be taller than the window, including its filter and action rows.
+  return popup.content(column().id("cn-options-"+id)
+    .w(viewport?.width ? Math.min(width,Math.max(1,viewport.width/zoom-24)) : width)
+    .when(viewport?.height,el=>el.max_h(Math.max(1,viewport.height/zoom-24)).overflow_y_scrollbar().mode("hover"))
+    .mt(4).gap(2).p(5).rounded(12).border_1().border_color(t.border)
+    .bg(t.surface).shadow_md().on_scroll_wheel((_e,cx) => cx.stop_propagation())
+    .on_mouse_down_out(dismiss)
+    .child(options()));
 }
 
 const optionList = (id,count) => column().id("cn-list-"+id).gap(2)
-  .h(Math.min(194, count * 32 - 2)).overflow_y_scrollbar();
+  .h(Math.min(190, count * 32 - 2)).overflow_y_scrollbar().mode("hover");
 
 export function rolePicker(view,t,m,k) {
-  const {l} = t, f = view.form, id = k+"-roles", open = f.menu === id;
+  const {l} = t, f = view.form ?? view.edit, id = k+"-roles", open = f.menu === id;
   const {ref,active} = m.input.role, current = ref.value();
-  const choose = value => { ref.set_value(value); f.menu = null; };
+  const choose = value => { ref.set_value(value); fillRole(t,f,m); f.menu = null; };
   const add = () => {
     const name = ref.value().trim();
     if (!name) { ref.focus(); return; }
-    const custom = [name,...roles(view,t)].filter(r => !presets.map(l).includes(r));
+    const custom = [name,...roles(view,t)].filter(r => !presetRoles.map(l).includes(r));
     localStorage.setItem("crew-roles",JSON.stringify([...new Set(custom)].slice(0,64)));
     choose(name);
   };
   const items = open ? roles(view,t) : [];
-  const trigger = h_flex().items_center().gap(1).h(34).w_full().rounded(10).px(2).border_1()
+  const trigger = h_flex().items_center().gap(1).h(34).w_full().min_w(0).rounded(10).px(2).border_1().bg(t.surface)
       .border_color(active || open ? t.accent : t.input)
       .child(Input.new(ref).flex_1().min_w(0).h(30).px(8).text_size(13)
-        .text_color(roleColor(t,current)).accessibility_label(l("Role")))
-      .child(button(t,id,l("Choose role"),() => f.menu = open ? null : id,"icon","chevron-down"))
-      .child(button(t,k+"-add-role",l("Add role"),add,"icon","plus",l("Add role")+" · "+current));
+        .text_color(t.foreground).accessibility_label(l("Role")))
+      .child(button(t,id,l("Choose role"),() => f.menu = open ? null : id,"icon","chevron-down")
+        .flex_none().size(28).px(4).rounded(8).when(open,el=>el.bg(t.selected)))
+      .child(button(t,k+"-add-role",l("Add role"),add,"icon","plus",l("Add role")+" · "+current)
+        .flex_none().size(28).px(4).rounded(8));
   return column().gap(4).child(label(t,l("Role")))
     .child(picker(f,t,id,trigger,() => optionList(id,items.length)
       .children(items.map((name,i) =>
-        button(t,k+"-role-"+i,name,() => choose(name),current === name ? "on" : "plain",current === name ? "check" : null)
-          .w_full().flex_none().justify_start().text_color(roleColor(t,name))
-          .when(current === name,b => b.bg(roleColor(t,name).slice(0,7)+"16"))))));
+        button(t,k+"-role-"+i,name,() => choose(name),current === name ? "on" : "plain")
+          .aria_selected(current === name).w_full().flex_none().justify_start().rounded(8).px(8)))));
 }
 
 export function workspaceFolders() {
@@ -223,12 +267,13 @@ export function directoryPicker(view,t,m,k,tree) {
     });
   };
   const paths = open ? filteredFolders(f) : [];
-  const trigger = h_flex().w_full().gap(4).items_start()
+  const trigger = h_flex().w_full().min_w(0).gap(4).items_start()
       .child(div().flex_1().min_w(0).child(tree ? field(t,m.input,key,name) : pathField(view,t,id,m.input,key,name)))
-      .child(button(t,id+"-list",l(tree ? "Choose worktree" : "Search workspaces"),toggle,"icon",open ? "chevron-down" : "search").mt(24));
+      .child(button(t,id+"-list",l(tree ? "Choose worktree" : "Search workspaces"),toggle,"icon",open ? "chevron-down" : "search")
+        .mt(24).flex_none().when(open,el=>el.bg(t.selected)));
   return picker(f,t,id,trigger,() => column().gap(4).p(3)
       .child(field(t,f.aux,"query",l("Filter folders")))
       .child(paths.length ? optionList(id,paths.length).children(paths.map((p,i) =>
         button(t,id+"-"+i,directoryLabel(p),() => { ref.set_value(p); f.menu = null; },"plain",tree ? "branch" : "folder",p)
-          .flex_none().justify_start())) : label(t,(tree && f.treeStatus) || l("No matching folders"))));
+          .flex_none().justify_start().rounded(8).px(8))) : label(t,(tree && f.treeStatus) || l("No matching folders")).p(6)));
 }

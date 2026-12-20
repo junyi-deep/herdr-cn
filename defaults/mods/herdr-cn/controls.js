@@ -16,18 +16,23 @@ export const time = seconds => {
 };
 
 // One path for tab order, accessible names, focus ring and native, overlay-layer tips.
-export function button(t, id, name, click, kind = "", glyph, tip = name) {
-  const active = kind === "on", primary = kind === "primary";
+export function button(t, id, name, click, kind = "", glyph, tip = name, iconColor) {
+  const active = kind === "on", primary = kind === "primary" || kind === "confirm";
+  const destructive = kind === "danger";
+  const wrap = destructive || kind === "confirm";
   const iconOnly = kind === "icon";
   const agent = glyph === "codex" || glyph === "claude";
-  const local = glyph === "trash" || glyph === "play";
+  const local = ["trash","play","power","reply","corner-down-left","shield","shield-check","shield-alert","layout-grid"].includes(glyph);
   return h_flex().id("cn-" + id).role("button").tab_index(0).accessibility_label(tip).tooltip(tip)
-    .max_w_full().min_w(0).h(30).px(iconOnly ? 7 : 11).gap(6).items_center().justify_center().rounded(primary ? 15 : 9)
+    .max_w_full().min_w(0).px(iconOnly ? 7 : wrap ? 14 : 11).gap(6).items_center().justify_center()
+    .when(wrap, el => el.min_h(33).py(6)).when(!wrap, el => el.h(30))
+    .rounded(iconOnly ? 8 : 10)
     .border_1().border_color("#00000000")
     .text_size(12.5).font_medium().cursor_pointer()
-    .bg(primary ? t.solid : active ? t.selected : kind === "plain" || iconOnly ? "#00000000" : t.hover)
-    .text_color(primary ? t.solid_foreground : kind === "danger" ? t.blocked : active ? t.foreground : iconOnly ? t.muted : t.foreground)
-    .hover(s => primary ? s.opacity(0.85) : s.bg(t.selected).text_color(glyph === "trash" ? t.blocked : t.accent))
+    .bg(primary ? t.solid : destructive ? t.blocked.slice(0,7)+"16" : active ? t.selected : kind === "plain" || iconOnly ? "#00000000" : t.hover)
+    .text_color(primary ? t.solid_foreground : destructive ? t.blocked : iconOnly ? t.muted : t.foreground)
+    .hover(s => primary ? s.opacity(0.86) : destructive || glyph === "trash"
+      ? s.bg(t.blocked.slice(0,7)+"24").text_color(t.blocked) : s.bg(t.selected).text_color(t.foreground))
     .focus(s => s.border_color(t.accent))
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => {
@@ -36,11 +41,22 @@ export function button(t, id, name, click, kind = "", glyph, tip = name) {
       cx.notify();
     })
     .when(agent, el => el.child(image("icons/"+glyph+".svg").size(16).flex_none()))
-    .when(glyph && !agent, el => el.child(svg((local ? "mods/herdr-cn/" : "mods/workspace-chrome/") + glyph + ".svg").size(15).flex_none()))
-    .when(!iconOnly, el => el.child(div().min_w(0).truncate().child(name)))
+    .when(glyph && !agent, el => el.child(svg((local ? "mods/herdr-cn/" : "mods/workspace-chrome/") + glyph + ".svg")
+      .size(15).flex_none().when(!!iconColor, icon => icon.text_color(iconColor))))
+    .when(!iconOnly, el => el.child(div().min_w(0).when(kind==="option",s=>s.whitespace_normal().flex_1())
+      .when(wrap,s=>s.whitespace_normal().line_height("18px"))
+      .when(kind!=="option" && !wrap,s=>s.truncate()).child(name)))
     .when(active && agent, el => el.child(svg("mods/workspace-chrome/check.svg").size(13).flex_none()));
 }
 
+// The native overlay is deliberately bare. Paint exactly one silhouette and
+// let short dialogs take their intrinsic height, up to the host viewport cap.
+export const dialogSurface = (el,t,fit) => el.rounded(16).border_1().border_color(t.border)
+  .bg(t.surface).overflow_hidden()
+  // Keep shadow falloff inside the bare native overlay's rectangular clip.
+  .when(fit, box => box.w_auto().m(9).shadow_sm());
+
+export const actions = () => row().w_full().justify_end().items_center().gap(8).pt(5);
 export const agents = [["codex","Codex CLI"],["claude","Claude Code"]];
 export const agentName = id => agents.find(([key]) => key === id)?.[1] ?? id;
 export const agentIcon = id => agents.some(([key]) => key === id)
@@ -53,16 +69,16 @@ export function agentButtons(t, id, selected, choose) {
 }
 
 export function stateColor(t, state) {
-  return ["failed","init_failed","uncertain","interrupted","waiting_input","waiting_permission","blocked","open","permission","question","error","exited","disconnected"].includes(state) ? t.blocked
+  return ["failed","init_failed","uncertain","interrupted","waiting_input","waiting_permission","waiting_auth","blocked","open","permission","question","error","exited","disconnected"].includes(state) ? t.blocked
     : ["processed","answered","received","ready","done"].includes(state) ? t.done
-    : ["new","starting","initializing","running","working","recovering","delivering"].includes(state) ? t.working : t.muted;
+    : ["new","starting","initializing","running","working","recovering","delivering","waiting_startup"].includes(state) ? t.working : t.muted;
 }
 
 export function badge(t, state) {
   const color = stateColor(t,state);
   return h_flex().items_center().gap(5)
     .child(div().size(7).rounded_full().border_1().border_color(color).when(state !== "idle", el => el.bg(color)))
-    .child(text(t.state(state),color,11.5).font_medium());
+    .child(text(t.state(state),color,11.5).font_medium().truncate());
 }
 
 // Text state lives with the actual editor and is always allocated from an event, never render().
@@ -87,7 +103,7 @@ export function release(group) {
 
 export function field(t, group, key, name, hint) {
   const {ref, multi, active} = group[key];
-  const input = multi ? Textarea.new(ref).h(74).py(8) : Input.new(ref).h(34);
+  const input = multi ? Textarea.new(ref).h(t.shortEditor?52:74).py(t.shortEditor?5:8) : Input.new(ref).h(34);
   return column().gap(4).child(label(t, name))
     .child(input.w_full().px(11).text_size(13).text_color(t.foreground)
       .accessibility_label(name).bg(t.surface).border_1().border_color(active ? t.accent : t.input).rounded(10))

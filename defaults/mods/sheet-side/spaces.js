@@ -1,11 +1,13 @@
 // Workspace spaces adapted from Herdr's shipped spaces mod. Worktrees sit under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
-// its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder.
+// its first terminal is in now, only where unusual: branch, ahead/behind.
+// Expand a space for its tabs, teams and role sessions. Drag the space to reorder.
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { cn, spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { contextMenu } from "./teams.js";
+import { WorkspaceTree } from "./workspace-tree.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -35,24 +37,6 @@ const RAIL_CELL = 32;
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
 
-function spaceButton(t, id, label, glyph, action) {
-  return h_flex().id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
-    .size(24).flex_none().rounded(6).items_center().justify_center().cursor_pointer().text_color(t.muted)
-    .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected).text_color(t.accent))
-    .on_mouse_down("left", (_e,cx) => cx.stop_propagation())
-    .on_click((_e,cx) => { cx.stop_propagation(); action(cx); })
-    .child(svg("mods/workspace-chrome/"+glyph+".svg").size(15));
-}
-
-// Always bind the team to the space's folder. A terminal changing directories
-// only affects Git labels, never which teams are available in this space.
-function openTeam(w, team) {
-  const page = team ? "team" : "create";
-  const name = team ? team.name : cn({op:"translate",text:"New team"});
-  const props = {page, space:w.id, project:team?.project ?? w.folder ?? ""};
-  if (team) props.team = team.id;
-  run("tab.new",{space:w.id, mod:"herdr-cn", name, props});
-}
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
@@ -148,8 +132,7 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
-    this.teams = new Map();
-    try { this.foldedTeams = new Set(JSON.parse(localStorage.getItem("teams.folded") ?? "[]")); } catch { this.foldedTeams = new Set(); }
+    this.tree = new WorkspaceTree((key, value) => this.save(key, value));
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -370,18 +353,14 @@ export class SpaceList {
     });
   }
 
-  menu(w) {
-    openOverlay({ mod: "sheet-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
-  }
-
   orderingDue(now, ms) {
     return this.ordering && now - this.ordering.at >= 1000
       && this.ordering.machines.every(name => ms.some(m => m.name === name && m.layout === "ready"));
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+  ordered(sp, ms, ps = panes()) {
+    const { locations } = spaceLocations(sp, ps);
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
@@ -428,57 +407,25 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  readTeams(sp) {
-    if (checking() || typeof cn !== "function") return;
-    const revision = cn({op:"revision"});
-    const visible = new Set();
-    for (const w of sp) {
-      if (w.machine) continue;
-      visible.add(w.id);
-      const project = w.folder || "";
-      const prior = this.teams.get(w.id);
-      if (prior?.revision === revision && prior?.project === project) continue;
-      let items = [];
-      try { items = cn({op:"teams",space:w.id,project}).teams ?? []; }
-      catch { /* Keep the space usable if the local database is unavailable. */ }
-      this.teams.set(w.id,{revision,project,items});
-    }
-    for (const id of this.teams.keys()) if (!visible.has(id)) this.teams.delete(id);
-    return cn({op:"team_views"})?.find(view => view.active && view.page === "team");
-  }
-
-  teamRow(t, w, tree, team, selected) {
-    return h_flex().id("space-team-"+w.id+"-"+team.id).role("button").tab_index(0)
-      .accessibility_label(team.name).tooltip(team.name).h(27).pl(tree ? 54 : 32).pr(8).gap(7)
-      .items_center().flex_none().min_w(0).rounded(7).cursor_pointer().text_size(12.5)
-      .text_color(selected ? t.foreground : t.muted)
-      .when(selected, el => el.bg(t.selected)).when(!selected, el => el.hover(s => s.bg(t.hover)))
-      .focus(s => s.bg(t.selected).text_color(t.accent))
-      .on_click((_e,cx) => { cx.stop_propagation(); openTeam(w,team); })
-      .child(svg("mods/workspace-chrome/team.svg").size(14).flex_none().text_color(selected ? t.accent : t.dim))
-      .child(div().flex_1().min_w(0).truncate().child(team.name));
-  }
-
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors, width) {
-    const rows = this.ordered(sp, ms);
+    const ps = panes();
+    const rows = this.ordered(sp, ms, ps);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const activeTeam = !collapsed && this.readTeams(sp);
-    const draw = (list,offset) => {
+    const branches = !collapsed && this.tree.snapshot(t, sp, ps);
+    const draw = (list, offset) => {
       const items = [];
       for (const r of list) {
-        const {w,tree} = r;
-        const fill = markFill(t, colors[w.id]);
-        if (w.active) this.activeAt = offset + items.length;
-        if (collapsed) { items.push(this.compact(r,t,fill)); continue; }
-        const teams = this.teams.get(w.id)?.items ?? [];
-        const folded = this.foldedTeams.has(w.id);
-        const selected = folded || activeTeam?.space !== w.id ? -1 : teams.findIndex(team => team.id === activeTeam.id);
-        items.push(this.row(r,t,fill,fromIndex,sp,width,teams.length > 0,selected >= 0));
-        if (!folded) {
-          if (selected >= 0) this.activeAt = offset + items.length + selected;
-          items.push(...teams.map((team,i) => this.teamRow(t,w,tree,team,i === selected)));
+        const fill = markFill(t, colors[r.w.id]);
+        if (r.w.active) this.activeAt = offset + items.length;
+        if (collapsed) {
+          items.push(this.compact(r, t, fill));
+          continue;
         }
+        const { children, hasChildren, selectedAt } = branches(r);
+        items.push(this.row(r, t, fill, fromIndex, sp, width, hasChildren, selectedAt >= 0));
+        if (selectedAt >= 0) this.activeAt = offset + items.length + selectedAt;
+        for (const child of children) items.push(child);
       }
       return items;
     };
@@ -588,16 +535,15 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp, width, hasTeams, teamActive) {
-    const on = w.active && !teamActive;
-    const folded = this.foldedTeams.has(w.id);
-    const tight = !w.machine && width < (tree ? 268 : 246);
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, width, hasChildren, childActive) {
+    const on = w.active && !childActive;
+    const tight = width < (tree ? 268 : 246);
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
-    return v_flex()
+    return contextMenu(v_flex(),{menu:"space",space:w.id})
       .relative()
       .id(`space-${w.id}`)
-      .pl(hasTeams ? 2 : 8).pr(w.machine ? 8 : 3)
+      .pl(8).pr(w.machine ? 8 : 3)
       .h(tree ? 28 : 30)
       .flex_none()
       .justify_center()
@@ -634,34 +580,31 @@ export class SpaceList {
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();
       })
-      .on_mouse_down("right", () => this.menu(w))
+      .role("button").tab_index(0).accessibility_label(w.name).tooltip(w.name)
+      .focus(s=>s.bg(t.selected).text_color(t.accent))
       .child(
         h_flex()
-          .gap(tight ? 3 : 6)
+          .min_w(0)
+          .gap(tight ? 2 : 6)
           .items_center()
           .when(Boolean(tree), el => el.pl(22))
-          .when(hasTeams, el => el.child(spaceButton(t,"space-teams-toggle-"+w.id,
-            folded ? "Expand teams" : "Collapse teams", folded ? "chevron-right" : "chevron-down", cx => {
-              if (folded) this.foldedTeams.delete(w.id); else this.foldedTeams.add(w.id);
-              this.save("teams.folded",[...this.foldedTeams]);
-              cx.notify();
-            })))
-          .when(!hasTeams && tree, el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!hasTeams && !tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
-          .when(!hasTeams && !tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
-            .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(tight ? 0 : SIDE_MIN).truncate().tooltip(w.name).text_color(on ? t.foreground : t.muted)
-            .child(emoji && !tree && !hasTeams ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g && !tight ? this.gitTail(g, tree, w.name, t) : div().flex_1())
-          .when(!w.machine, el => el.child(h_flex().flex_none().items_center()
-            .child(spaceButton(t,"space-team-new-"+w.id,"New team","team",() => openTeam(w)))
-            .child(spaceButton(t,"space-tab-new-"+w.id,"New session","plus",() => run("tab.new",{space:w.id}))))),
+          // The mark belongs to the workspace. Folding its tab list must not
+          // replace it, move the name or take over the row's drag target.
+          .child(h_flex().w(18).flex_none().items_center().justify_center()
+            .when(Boolean(tree), el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
+            .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+            .when(!tree && !letters, el => el.child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
+          .child(div().when(tight, el => el.flex_1().min_w(0)).when(!tight, el => el.flex_initial().min_w(SIDE_MIN))
+            .truncate().tooltip(w.name).text_color(on ? t.foreground : t.muted)
+            .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .when(!tight, el => el.child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()))
+          .when(!w.machine || hasChildren, el => el.child(this.tree.controls(t, w, hasChildren))),
       );
   }
 
   compact({ w }, t, fill) {
     const emoji = EMOJI.exec(w.name)?.[0];
-    return railCell(h_flex()
+    return railCell(contextMenu(h_flex(),{menu:"space",space:w.id})
       .id(`space-${w.id}`)
       .relative()
       .w(RAIL_CELL)
@@ -671,8 +614,8 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .role("button").tab_index(0).accessibility_label(w.name).focus(s => s.bg(t.selected).text_color(t.accent))
       .on_click(() => run("space.select", { id: w.id }))
-      .on_mouse_down("right", () => this.menu(w))
       .tooltip(w.name)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
       .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)

@@ -11,6 +11,8 @@ use std::{
 };
 use url::Url;
 
+#[cfg(windows)]
+mod revocation;
 mod system;
 
 const KEYCHAIN: &str = "无法使用系统凭据库，请重新保存代理密码 / Cannot access system credential store; save the proxy password again";
@@ -250,12 +252,20 @@ fn auth(username: &str, password: &str) -> Result<String, String> {
     Ok(format!("proxy-user = \"{escaped}\"\n"))
 }
 
-fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
-    let e = err.to_ascii_lowercase();
-    let any = |markers: &[&str]| markers.iter().any(|m| e.contains(m));
-    // Do not collapse Schannel/CryptoAPI's different trust outcomes into
-    // CRYPT_E_NO_REVOCATION_CHECK. No failure here permits another TLS mode.
-    if any(&[
+fn unknown_revocation(e: &str) -> bool {
+    [
+        "0x80092012",
+        "crypt_e_no_revocation_check",
+        "0x80092013",
+        "crypt_e_revocation_offline",
+        "cert_trust_is_offline_revocation",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+fn revoked(e: &str) -> bool {
+    [
         "0x80092010",
         "0x800b010c",
         "crypt_e_revoked",
@@ -263,7 +273,15 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
         "cert_trust_is_revoked",
         "certificate revoked",
         "certificate was revoked",
-    ]) {
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
+    let e = err.to_ascii_lowercase();
+    let any = |markers: &[&str]| markers.iter().any(|m| e.contains(m));
+    if revoked(&e) {
         return "证书已被吊销，请停止连接并联系管理员更换证书 / Certificate revoked. Stop and contact your administrator";
     }
     if any(&[
@@ -273,7 +291,7 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
     ]) {
         return "吊销服务不可用 (0x80092013)，请管理员检查 Windows 访问 CRL/OCSP 的网络、代理和防火墙 / Revocation service offline. Check Windows CRL/OCSP access";
     }
-    if any(&["0x80092012", "crypt_e_no_revocation_check"]) {
+    if unknown_revocation(&e) {
         return "Windows 无法确认吊销状态 (0x80092012)。请管理员核对证书链各级的吊销信息及 CRL/OCSP 可达性 / Revocation status unknown. Check chain revocation information and CRL/OCSP access";
     }
     if any(&[
@@ -421,7 +439,7 @@ fn quoted(value: &str) -> Result<String, String> {
     ))
 }
 
-fn start(mut cmd: Command, config: &str) -> Result<Child, String> {
+fn start(cmd: &mut Command, config: &str) -> Result<Child, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("系统 curl 无法运行 / Cannot start system curl ({e})"))?;
@@ -482,7 +500,7 @@ pub fn start_json_post(
             config.push_str(&format!("form = {}\n", quoted(&field)?));
         }
     }
-    start(cmd, &config)
+    start(&mut cmd, &config)
 }
 
 fn transfer(
@@ -529,18 +547,30 @@ fn transfer_with_policy(
         "--output",
     ])
     .arg(out);
-    let response = start(c, &config)?.wait_with_output().map_err(io)?;
+    let mut send = || start(&mut c, &config)?.wait_with_output().map_err(io);
+    #[cfg(windows)]
+    let response = if url == crate::MANIFEST {
+        revocation::first_hop(s, &policy.https, &mut send, revocation::head)?
+    } else {
+        send()?
+    };
+    #[cfg(not(windows))]
+    let response = send()?;
+    check_output(url, proxy, &response)?;
+    if out.metadata().map_err(io)?.len() > max_size {
+        return Err(diagnose(63, "", proxy).into());
+    }
+    Ok(())
+}
+
+fn check_output(url: &str, proxy: bool, response: &std::process::Output) -> Result<(), String> {
     verify_response(
         url,
         proxy,
         response.status.code().unwrap_or(-1),
         &String::from_utf8_lossy(&response.stdout),
         &String::from_utf8_lossy(&response.stderr),
-    )?;
-    if out.metadata().map_err(io)?.len() > max_size {
-        return Err(diagnose(63, "", proxy).into());
-    }
-    Ok(())
+    )
 }
 
 // A successful proxy CONNECT or an earlier HTTP 200 cannot override an
@@ -557,8 +587,9 @@ fn verify_response(
         .next()
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or(0);
-    let status = fields.next().unwrap_or("000");
-    let tunnel = fields.next().unwrap_or("000");
+    let valid_code = |s: &&str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
+    let status = fields.next().filter(valid_code).unwrap_or("000");
+    let tunnel = fields.next().filter(valid_code).unwrap_or("000");
     if code != 0 || status != "200" {
         let reason = if status == "407" || tunnel == "407" {
             "代理认证失败 (407) / Proxy authentication failed"
@@ -578,8 +609,14 @@ fn verify_response(
             "初始连接 / Initial request".to_owned()
         };
         // Never propagate curl stderr: it may contain a signed redirect URL.
+        let route = match (proxy, tunnel) {
+            (true, "200") => " · CONNECT 200",
+            (true, "000") => " · 未观察到代理隧道 / No CONNECT",
+            (false, _) => " · 直连 / Direct",
+            _ => "",
+        };
         return Err(format!(
-            "{resource} · {phase} · {reason} (curl {code}, HTTP {status})"
+            "{resource} · {phase}{route} · {reason} (curl {code}, HTTP {status})"
         ));
     }
     Ok(())
@@ -605,7 +642,7 @@ mod tests {
     use serde_json::json;
     use std::{io::Read, net::TcpListener, thread, time::Duration};
 
-    fn serve(reply: &'static str, delay: u64) -> (String, thread::JoinHandle<String>) {
+    pub(super) fn serve(reply: &'static str, delay: u64) -> (String, thread::JoinHandle<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
         let join = thread::spawn(move || {

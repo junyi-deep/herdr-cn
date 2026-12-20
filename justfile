@@ -19,6 +19,10 @@ test:
 
 check: test
 
+# Reads the pinned App tree from this checkout or another local Git repository.
+cn-audit objects=".":
+    python3 packaging/cn_patches.py --objects "{{objects}}"
+
 notices:
     bun scripts/notices.ts
 

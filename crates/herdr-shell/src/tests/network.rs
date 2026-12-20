@@ -93,15 +93,23 @@ export default class Probe extends View {
     this.state = "pending";
     cx.spawn(async (cx) => {
       const socket = await connect("127.0.0.1", __PORT__);
-      const reading = socket.read(1).catch(() => null).then((bytes) => {
-        this.state = bytes === null ? "closed" : "unexpected data";
-        cx.notify();
-      });
+      let closing = false;
+      const read = () => socket.read(1).then(bytes => closing && bytes === null);
+      const reading = Promise.all([read(), read()]);
       this.state = "read pending";
       cx.notify();
       await cx.sleep(50);
+      closing = true;
       socket.close();
-      await reading;
+      socket.close();
+      this.state = "close returned";
+      cx.notify();
+      const reads = await reading;
+      const eof = await socket.read(1);
+      const rejected = await socket.write("after close").then(() => false, () => true);
+      this.state = reads.every(Boolean) && eof === null && rejected
+        ? "closed" : "unexpected I/O";
+      cx.notify();
     });
   }
   render() { return v_flex().child(this.state); }

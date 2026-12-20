@@ -2,14 +2,23 @@
 //!
 //! The application creates one Runtime per data directory. Multiple windows and
 //! hot-reloaded mods use clones. All external calls happen outside the SQL mutex.
+mod bridge;
 mod commands;
+pub mod hooks;
 mod inbox;
+mod questions;
+
 mod model;
+pub mod native;
 mod scheduler;
+mod sidebar;
 mod store;
+mod team_layout;
+mod team_lifecycle;
 mod teams;
 mod transport;
 
+pub use bridge::interact;
 pub use inbox::validate_report;
 pub use transport::*;
 
@@ -88,6 +97,7 @@ impl Runtime {
         let mut store = Store::open(&home).map_err(diagnostic)?;
         store.teams_only = teams_only;
         scheduler::recover(&mut store).map_err(diagnostic)?;
+        let root = store.root.clone();
         let shared = Arc::new(Shared {
             store: Mutex::new(Some(store)),
             stop: AtomicBool::new(false),
@@ -99,12 +109,19 @@ impl Runtime {
             .name("herdr-cn-mission".into())
             .spawn(move || {
                 work(&own, transport);
-                if let Ok(mut db) = own.lock() {
-                    db.take();
+                if let Ok(mut db) = own.lock()
+                    && let Some(store) = db.take()
+                    && store.teams_only
+                {
+                    // Release the endpoint while still holding the owner lock.
+                    bridge::clear(&store.root);
                 }
                 let _ = done.send(());
             })
             .map_err(|e| e.to_string())?;
+        if teams_only && bridge::start(Arc::downgrade(&shared), &root).is_err() {
+            eprintln!("herdr-cn-runtime: interaction bridge unavailable. Use the native terminal.");
+        }
         Ok(Self(Arc::new(Control {
             shared,
             worker: worker.thread().clone(),
@@ -113,7 +130,57 @@ impl Runtime {
     }
 
     pub fn request(&self, request: Value) -> Result<Value, String> {
+        self.request_with_probe(request, |_| {
+            Err("需要核对当前角色终端 / A fresh role check is required".into())
+        })
+    }
+
+    /// Recheck each live terminal before replacing its route. A user may
+    /// have started working in a native tab since the last background poll.
+    pub fn request_with_probe(
+        &self,
+        request: Value,
+        mut probe: impl FnMut(&Target) -> Result<Probe, String>,
+    ) -> Result<Value, String> {
+        if matches!(request["op"].as_str(), Some("team_offline" | "team_close")) {
+            return Err("请通过本地终端核对状态 / Use request_stop".into());
+        }
         let mut guard = self.0.shared.lock()?;
+        if matches!(
+            request["op"].as_str(),
+            Some("team_edit" | "team_permission")
+        ) && request["confirm_replace"] == true
+        {
+            let live = |store: &Store| store.live_replacements(&request).map_err(diagnostic);
+            let reviewed = live(guard.as_ref().ok_or(STOPPED)?)?;
+            if !reviewed.is_empty() {
+                drop(guard);
+                for (t, status) in &reviewed {
+                    if !matches!(probe(t)?, Probe::Live(r)
+                        if r.status == *status && r.terminal == t.terminal && r.session == t.session)
+                    {
+                        return Err(format!(
+                            "请等待 @{} 终端空闲后重试 / Role terminal is no longer idle",
+                            t.member.id
+                        ));
+                    }
+                }
+                guard = self.0.shared.lock()?;
+                // A concurrent idempotent request may already have retired
+                // these owners. Never replace a live route we did not probe.
+                for (current, _) in live(guard.as_ref().ok_or(STOPPED)?)? {
+                    if !reviewed.iter().any(|(t, _)| {
+                        t.ownership == current.ownership
+                            && t.terminal == current.terminal
+                            && t.session == current.session
+                    }) {
+                        return Err("会话已变更 / Session changed".into());
+                    }
+                }
+            }
+            // Store::request checks the current owner, profile, status and all
+            // outstanding deliveries and interactions again under this lock.
+        }
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(STOPPED.into());
         }
@@ -134,6 +201,22 @@ impl Runtime {
 
     pub fn revision(&self) -> u64 {
         self.0.shared.revision.load(Ordering::Acquire)
+    }
+
+    pub fn reserved_sessions(
+        &self,
+        agent: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let guard = self.0.shared.lock()?;
+        native::reserved(&guard.as_ref().ok_or(STOPPED)?.db, agent).map_err(diagnostic)
+    }
+
+    /// An absent team is not evidence of deletion. Only a committed delete
+    /// operation authorizes the host to discard a matching restored view.
+    pub fn deleted_team(&self, id: &str) -> Result<Option<(String, String)>, String> {
+        let guard = self.0.shared.lock()?;
+        let store = guard.as_ref().ok_or(STOPPED)?;
+        teams::deleted_team(&store.db, id).map_err(diagnostic)
     }
 
     /// Hold all new work while the app drains windows on quit. A subsequent
@@ -245,5 +328,7 @@ fn work(shared: &Shared, mut transport: impl Transport) {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod interaction_tests;
 #[cfg(test)]
 mod team_tests;
