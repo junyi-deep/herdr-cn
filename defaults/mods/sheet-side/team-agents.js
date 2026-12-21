@@ -6,26 +6,27 @@ import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, team
 export function withTeamAgents(native, sp, grouped) {
   const bySpace = readTeams(sp);
   const active = cn({op:"team_views"})?.find(v=>v.active && v.page==="team");
-  const known = new Set(native.map(a=>a.address));
+  const verified = new Map();
   const roles = [];
   for (const w of sp) {
     for (const team of bySpace.get(w.id) ?? []) {
       const current = active?.space===w.id && active.id===team.id && active.project===team.project;
       for (const role of team.roles) {
-        if (role.terminal && known.has(role.terminal)) continue;
-        // A team lives in a mod pane. Its sessions have no permanent pane,
-        // and a pending launch has no terminal address to pin or focus.
-        const address = role.terminal || "team:"+team.id+":"+role.member;
+        // A Core address can be reused. The host verifies live route labels
+        // against the runtime before a role may replace an ordinary pane.
+        if (role.verified_terminal === true) verified.set(role.terminal,w.id);
+        // Keep age, pin and helper bookkeeping separate from native terminals,
+        // including while a restart is still checking the original session.
+        const address = "team:"+JSON.stringify([w.id,team.id,role.member]);
         roles.push({space:w.id,space_name:w.name,address,seq:0,team,role,workspace:w,
           status:agentState(role.status),
           activity:current && !active.terminal,
           focused:current && !!role.terminal && active.terminal===role.terminal});
-        if (role.terminal) known.add(role.terminal);
       }
     }
   }
   if (!roles.length) return native;
-  const list = [...native,...roles];
+  const list = native.filter(a=>!a.space || verified.get(a.address)!==a.space).concat(roles);
   if (grouped) {
     const order = new Map(sp.map((w,i)=>[w.id,i]));
     list.sort((a,b)=>(order.get(a.space)??Infinity)-(order.get(b.space)??Infinity));
@@ -33,28 +34,46 @@ export function withTeamAgents(native, sp, grouped) {
   return list;
 }
 
-// Group visible roles only within the current workspace section. In the
-// priority list each role stays in the section for its own status.
-export function groupRoleRows(t, members, folded, ageFor) {
-  const teams = new Map();
-  for (const {agent} of members) {
-    if (!agent.role) continue;
-    if (!teams.has(agent.team.id)) teams.set(agent.team.id, []);
-    teams.get(agent.team.id).push(agent);
-  }
-  return agent => {
-    const roles = teams.get(agent.team.id);
-    if (roles?.length > 1) return roles[0] === agent ? teamRows(t, roles, folded, ageFor) : [];
-    return [roleRow(t, agent, false, ageFor)];
-  };
+// A role already represented under its team is not also a native helper.
+export function helperTerminals(all, list) {
+  const verified = new Set();
+  for (const a of list) if (a.role?.verified_terminal === true) verified.add(a.role.terminal);
+  if (!verified.size) return all;
+  // A retained native pane (different or unknown workspace) keeps its tree.
+  for (const a of list) if (!a.role) verified.delete(a.address);
+  return all.filter(k=>!verified.has(k.address));
 }
 
-function teamRows(t, roles, foldedTeams, ageFor) {
-  const {workspace,team,activity} = roles[0];
+// Group after native sorting, before the list is divided into sections.
+// The first member holds the team's position and highest priority. Children
+// keep their own status, age and navigation target.
+export function groupRoleRows(items, urgency) {
+  const rows = [];
+  const teams = new Map();
+  for (const item of items) {
+    const {agent} = item;
+    if (!agent.role) { rows.push(item); continue; }
+    const key = JSON.stringify([agent.space,agent.team.id]);
+    let group = teams.get(key);
+    if (!group) {
+      group = {...agent,roles:[]};
+      teams.set(key,group);
+      rows.push({...item,agent:group});
+    }
+    // Collapsed workspace sections still show the most urgent status.
+    if (urgency(agent.status)>urgency(group.status)) group.status = agent.status;
+    group.roles.push(agent);
+  }
+  return rows;
+}
+
+export function teamRows(t, agent, foldedTeams, ageFor, byPriority) {
+  const {workspace,team,activity,roles} = agent;
+  if (roles.length===1) return [roleRow(t,agent,false,ageFor)];
   const id = "agent-team-"+workspace.id+"-"+team.id;
   const folded = foldedTeams.has(id);
   const selected = activity || (folded && roles.some(a=>a.focused));
-  const status = teamStatus({roles:roles.map(a=>a.role)});
+  const status = byPriority ? agent.role.status : teamStatus(team);
   const toggle = cn({op:"translate",text:folded ? "Expand roles" : "Collapse roles"})+" · "+team.name;
   const title = [cn({op:"translate",text:"Open team activity"}),team.name,roleLabel(status)].join(" · ");
   const button = (suffix,tip,action)=>h_flex().id(id+suffix).role("button").tab_index(0)
@@ -74,16 +93,18 @@ function teamRows(t, roles, foldedTeams, ageFor) {
       .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(team.name))
       .child(div().text_size(11).text_color(t.dim).flex_none().child(String(roles.length)))
       .child(div().size(7).rounded_full().flex_none().bg(roleColor(t,status))));
-  return folded ? [parent] : [parent,...roles.map(a=>roleRow(t,a,false,ageFor,true))];
+  return folded ? [parent] : [parent,...roles.map((a,i)=>roleRow(t,a,false,ageFor,i===roles.length-1 ? "last" : "middle"))];
 }
 
-export function roleRow(t, a, rail, ageFor, nested = false) {
+export function roleRow(t, a, rail, ageFor, branch) {
   const {role,team,workspace} = a;
+  const nested = !!branch;
   const name = role.display_name || "@"+role.member;
   const tip = [workspace.name,team.name,role.display_name,"@"+role.member,roleLabel(role.status)].filter(Boolean).join(" · ");
-  return contextMenu(h_flex(),teamMenu(team,role)).id("agent-role-"+team.id+"-"+role.member).role("button").tab_index(0)
+  return contextMenu(h_flex(),teamMenu(team,role)).id("agent-role-"+workspace.id+"-"+team.id+"-"+role.member).role("button").tab_index(0)
     .accessibility_label(tip).tooltip(tip).h(30).px(rail?2:8).gap(rail?3:7).rounded(7)
-    .when(nested,el=>el.pl(32))
+    .when(nested,el=>el.pl(12).child(div().w(12).h(branch==="last"?15:30).self_start().flex_none()
+      .border_l(1.5).border_color(t.input).child(div().w_full().h(15).border_b(1.5).border_color(t.input))))
     .items_center().justify_center().min_w(0).flex_none().cursor_pointer()
     .when(a.focused,el=>el.bg(t.selected)).hover(s=>s.bg(t.hover))
     .border_1().border_color("#00000000").focus(s=>s.border_color(t.accent))

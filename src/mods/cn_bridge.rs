@@ -6,11 +6,26 @@ use super::{
 };
 use herdr_shell::{HostArguments, HostError, HostResult};
 use serde_json::{Value, json};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 const RUNTIME: &str = "herdr-cn";
 const VIEWS: &str = "team_views";
 const PANES: &str = "team_panes";
+const DRAFT: &str = "layout_draft";
+
+// An overlay has its own props (and localStorage). Keep one private, single-use
+// reply per originating VM. shared.json would expose tab names to every mod.
+thread_local! {
+    static DRAFTS: RefCell<HashMap<String, Option<Value>>> = RefCell::default();
+}
+
+struct Draft(String);
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        let _ = DRAFTS.try_with(|slots| slots.borrow_mut().remove(&self.0));
+    }
+}
 
 pub(super) struct Projection {
     views: Value,
@@ -85,6 +100,9 @@ pub(super) fn panes(
 struct Scope {
     settings: bool,
     team: bool,
+    layout_editor: bool,
+    reply_to: Option<String>,
+    pending: RefCell<Option<Draft>>,
     create_origin: Option<(String, String)>,
     rename: Option<Value>,
     delete: Option<Value>,
@@ -97,9 +115,16 @@ impl Scope {
                 .then(|| inst.props[key].clone())
                 .filter(Value::is_object)
         };
+        let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
         Self {
             settings: inst.name == "frame-settings",
             team: inst.name == RUNTIME,
+            layout_editor,
+            reply_to: inst.props["draft"]["token"]
+                .as_str()
+                .filter(|_| layout_editor && inst.props["overlay"].is_string())
+                .map(str::to_owned),
+            pending: RefCell::default(),
             create_origin: inst.props["space"]
                 .as_str()
                 .filter(|_| {
@@ -123,6 +148,9 @@ impl Scope {
 
     fn authorize(&self, req: &Value) -> Result<(), &'static str> {
         let op = req["op"].as_str().unwrap_or_default();
+        if op.starts_with("layout_draft.") && !self.team {
+            return Err("layout drafts require the team panel");
+        }
         if !self.settings && op.starts_with("proxy.") {
             return Err("network settings are settings-frame only");
         }
@@ -188,8 +216,58 @@ impl Scope {
         Ok(())
     }
 
+    fn layout_draft(&self, req: &Value, reads: &RefCell<LiveReads>) -> HostResult {
+        match req["op"].as_str() {
+            Some("layout_draft.begin") if !self.layout_editor => {
+                let token = uuid::Uuid::new_v4().to_string();
+                DRAFTS.with_borrow_mut(|slots| slots.insert(token.clone(), None));
+                self.pending.replace(Some(Draft(token.clone())));
+                record(reads, DRAFT);
+                Ok(token.into())
+            }
+            Some("layout_draft.apply") => {
+                // Only the editor's host-supplied props select the destination.
+                let applied = DRAFTS.with_borrow_mut(|slots| {
+                    let slot = slots.get_mut(self.reply_to.as_ref()?)?;
+                    if slot.is_some() || !req["tree"].is_array() || !req["names"].is_array() {
+                        return None;
+                    }
+                    *slot = Some(json!({"tree":req["tree"],"names":req["names"]}));
+                    Some(())
+                });
+                if applied.is_none() {
+                    return Err(HostError::new(
+                        "请重新打开布局编辑器 / Reopen the layout editor",
+                    ));
+                }
+                bump_revision(DRAFT);
+                request(Request::Changed);
+                Ok(to_host(&Value::Null))
+            }
+            Some("layout_draft.take") if !self.layout_editor => {
+                record(reads, DRAFT);
+                let mut pending = self.pending.borrow_mut();
+                let result = pending
+                    .as_ref()
+                    .filter(|d| req["token"] == d.0)
+                    .and_then(|d| DRAFTS.with_borrow_mut(|slots| slots.get_mut(&d.0)?.take()));
+                if result.is_some() {
+                    *pending = None;
+                }
+                Ok(to_host(result.as_ref().unwrap_or(&Value::Null)))
+            }
+            _ => Err(HostError::new("invalid layout draft request")),
+        }
+    }
+
     fn invoke(&self, req: Value, reads: &RefCell<LiveReads>) -> HostResult {
         self.authorize(&req).map_err(HostError::new)?;
+        if req["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("layout_draft."))
+        {
+            return self.layout_draft(&req, reads);
+        }
         if req["op"] == VIEWS {
             record(reads, VIEWS);
             return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.cn.views)));
@@ -285,6 +363,52 @@ mod tests {
             name: name.into(),
             props,
         })
+    }
+
+    #[test]
+    fn drafts_return_once_to_the_opening_instance_and_expire_with_it() {
+        let reads = RefCell::new(LiveReads::default());
+        let call = |s: &Scope, req| s.invoke(req, &reads).map(|value| from_host(&value));
+        let begin = |s: &Scope| call(s, json!({"op":"layout_draft.begin"})).unwrap();
+        let take = |s: &Scope, token: &Value| {
+            call(s, json!({"op":"layout_draft.take","token":token})).unwrap()
+        };
+        let editor = |token: &Value| {
+            scope(
+                RUNTIME,
+                json!({"page":"layout-edit","draft":{"token":token},"overlay":"o1"}),
+            )
+        };
+        let parent = scope(RUNTIME, json!({"page":"templates"}));
+        let other = scope(RUNTIME, json!({"page":"templates"}));
+        let old = begin(&parent);
+        let token = begin(&parent);
+        let second = begin(&other);
+        let reply =
+            json!({"op":"layout_draft.apply","tree":["a"],"names":["私有页名"],"token":second});
+        let popup = editor(&token);
+        let fake = scope(
+            "other",
+            json!({"page":"layout-edit","draft":{"token":token},"overlay":"o1"}),
+        );
+        assert!(call(&fake, reply.clone()).is_err());
+        assert!(call(&parent, reply.clone()).is_err());
+        assert!(call(&editor(&old), reply.clone()).is_err());
+        assert!(take(&parent, &token).is_null());
+        call(&popup, reply.clone()).unwrap();
+        assert!(super::super::REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r)));
+        assert!(call(&popup, reply.clone()).is_err());
+        assert!(take(&other, &token).is_null());
+        assert!(take(&other, &second).is_null());
+        assert!(take(&parent, &old).is_null());
+        assert_eq!(
+            take(&parent, &token),
+            json!({"tree":["a"],"names":["私有页名"]})
+        );
+        assert!(take(&parent, &token).is_null());
+        assert!(call(&popup, reply.clone()).is_err());
+        drop(other);
+        assert!(call(&editor(&second), reply).is_err());
     }
 
     #[test]

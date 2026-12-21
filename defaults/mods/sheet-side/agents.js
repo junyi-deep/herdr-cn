@@ -1,7 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
-import { withTeamAgents, groupRoleRows, roleRow } from "./team-agents.js";
+import { withTeamAgents, helperTerminals, groupRoleRows, teamRows, roleRow } from "./team-agents.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1, unreported: 0.5 };
 const urgency = status => rank[status] ?? 0;
@@ -95,9 +95,8 @@ export class AgentList {
   }
 
   source() {
-    const native = agents();
-    const list = withTeamAgents(native, spaces(), groupedBySpace());
-    this.hasRoles = list.length > native.length;
+    const list = withTeamAgents(agents(), spaces(), groupedBySpace());
+    this.hasRoles = list.some(a => a.role);
     return list;
   }
 
@@ -269,7 +268,7 @@ export class AgentList {
     });
     const listed = new Map(list.map(a => [a.address, a.status]));
     const families = new Map();
-    for (const k of all) {
+    for (const k of helperTerminals(all, list)) {
       if (!k.parent || k.state !== "live") continue;
       if (!families.has(k.parent)) families.set(k.parent, []);
       families.get(k.parent).push(k);
@@ -282,7 +281,7 @@ export class AgentList {
         return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
       });
     };
-    const helpers = new Map(list.map(a => [a.address, a.role ? [] : tree(a.address)]));
+    const helpers = new Map(list.map(a => [a.address, tree(a.address)]));
     const nested = new Set([...helpers.values()].flatMap(ks => ks.map(k => k.terminal.address)));
     const status = a => [a.status, ...helpers.get(a.address).map(k => k.status === "done" ? "idle" : k.status)]
       .reduce((top, next) => urgency(next) > urgency(top) ? next : top, null);
@@ -309,7 +308,7 @@ export class AgentList {
     const titles = labelsFor(native);
     const shown = focused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
-    for (const item of rest) {
+    for (const item of groupRoleRows(rest, urgency)) {
       const { agent, state } = item;
       const section = state ?? "idle";
       const id = byPriority ? `status-${section}` : `space-${agent.space}`;
@@ -337,10 +336,9 @@ export class AgentList {
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
       const choices = helperChoices();
-      const renderRole = groupRoleRows(t, open && !byPriority ? members : [], this.folded,
-        a => age(Date.now() - this.changed[a.address].at));
+      const ageFor = a => age(now - this.changed[a.address].at);
       return [header, ...(open ? members.flatMap(({ agent: a }) => {
-        if (a.role) return renderRole(a);
+        if (a.role) return teamRows(t, a, this.folded, ageFor, byPriority);
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.

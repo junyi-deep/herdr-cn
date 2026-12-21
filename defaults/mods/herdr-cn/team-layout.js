@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, ScrollHandle } from "gpui-base";
-import { cn, openOverlay, closeOverlay, shared, setShared } from "herdr";
+import { cn, openOverlay, closeOverlay } from "herdr";
 import { button, column, label, text, title, fields, release } from "./controls.js";
 import { avatar, avatarPreset } from "./portraits.js";
 
@@ -8,7 +8,6 @@ const pending="@new";
 const formId=m=>"@row-"+m.key;
 const shell=id=>id.startsWith("@shell-");
 const sides={left:["←","Left"],right:["→","Right"],top:["↑","Above"],bottom:["↓","Below"]};
-const resultKey="herdr-cn.layout-result";
 // Ratios live only in the CN draft. Do not mutate the original tree: it is
 // also used for reset and the runtime's optimistic concurrency check.
 const gutter=10;
@@ -100,23 +99,23 @@ function remap(d,map,ids=[]) {
   return draft(tree,names);
 }
 
-// The reply is local to this mod. Only a one-use wake-up token is shared with
-// other mods, never member profiles, prompts, paths or tab names.
+function validLayout(original,{tree,names}) {
+  if (!Array.isArray(tree) || !Array.isArray(names) ||
+      tree.length!==names.length || !names.every(validName)) return false;
+  const remaining=new Set(original.flatMap(leaves));
+  const valid=(node,level)=>typeof node==="string" ? remaining.delete(node) :
+    level<8 && ["row","column"].includes(node?.axis) && validRatio(node.ratio) && valid(node.a,level+1) && valid(node.b,level+1);
+  return tree.every(n=>valid(n,0)) && !remaining.size;
+}
+
+// Read before previewing and before submission, even if the form hasn't
+// rendered since Apply. Only the originating mod instance can take the reply.
 function returned(d) {
-  if (!d.token || shared(resultKey)!==d.token) return d;
-  try {
-    const {token,tree,names}=JSON.parse(localStorage.getItem(resultKey));
-    if (token!==d.token || !Array.isArray(tree) || !Array.isArray(names) ||
-        tree.length!==names.length || !names.every(validName)) return d;
-    const remaining=new Set(d.tree.flatMap(leaves));
-    const valid=(node,level)=>typeof node==="string" ? remaining.delete(node) :
-      level<8 && ["row","column"].includes(node?.axis) && validRatio(node.ratio) && valid(node.a,level+1) && valid(node.b,level+1);
-    if (tree.every(n=>valid(n,0)) && !remaining.size) {
-      d.tree=tree;
-      d.names=names;
-      d.token=null;
-    }
-  } catch {}
+  if (!d.token) return d;
+  const reply=cn({op:"layout_draft.take",token:d.token});
+  if (!reply) return d;
+  d.token=null;
+  if (validLayout(d.tree,reply)) Object.assign(d,reply,{applied:true});
   return d;
 }
 
@@ -218,7 +217,13 @@ export const teamLayout = {
       const ids=new Set(members.map(m=>m.id));
       Object.assign(f.preview,remap(returned(f.preview),id=>ids.has(id)?id:null,ids));
     }
-    return this.layoutPreview(t,f.preview,members,!f.target);
+    const preview=this.layoutPreview(t,f.preview,members,!f.target);
+    if (f.target || !f.preview.applied) return preview;
+    // The header can be offscreen after editing a long list of members.
+    return h_flex().w_full().min_w(0).gap(8).items_center()
+      .child(div().flex_1().min_w(0).child(preview))
+      .child(button(t,"layout-save-template",t.l("Save template"),()=>this.saveCrew(),"primary",
+        this.smallRoles?null:"check").flex_none());
   },
 
   layoutPreview(t,preview,members,template=false) {
@@ -226,10 +231,10 @@ export const teamLayout = {
     const openDraft=()=>{
       this.review=this.menu=null;
       if (this.form) this.form.menu=null;
-      d.token=Date.now()+"-"+Math.random().toString(36).slice(2);
-      open({draft:{token:d.token,tree:d.tree,names:d.names,members:members.map(m=>profile(t,m))}},t.zoom);
+      d.token=cn({op:"layout_draft.begin"});
+      open({draft:{token:d.token,template,tree:d.tree,names:d.names,members:members.map(m=>profile(t,m))}},t.zoom);
     };
-    const name=l(template?"Default layout":"Session layout");
+    const name=l(template ? (d.applied?"Layout draft":"Default layout") : "Session layout");
     const count=d.tree.length, thumbnails=this.narrowRoles?0:this.smallRoles?1:this.wide?5:2;
     return button(t,"layout-preview",name,openDraft,"icon","layout-grid",l("Edit layout")+" · "+name)
       .w_full().h(54).px(12).gap(8).rounded(12).border_color(t.border).bg(t.rail)
@@ -276,10 +281,9 @@ export const teamLayout = {
     const d=this.layoutEdit;
     if (!d || this.closed || !this.commitName()) return;
     if (!d.team) {
-      const {token}=this.options.draft;
+      if (!validLayout(this.options.draft.tree,d)) return this.fail("Check the layout and try again.");
       try {
-        localStorage.setItem(resultKey,JSON.stringify({token,tree:d.tree,names:d.names}));
-        setShared(resultKey,token);
+        cn({op:"layout_draft.apply",tree:d.tree,names:d.names});
       } catch(e) { this.error=String(e.message ?? e);return; }
       return this.closeLayout();
     }
@@ -411,7 +415,7 @@ export const teamLayout = {
         const {ref}=d.rename.input.name;
         return h_flex().h(34).w(this.smallRoles?150:194).flex_none().items_center().rounded(8).border_1().border_color(t.accent).bg(t.surface)
           .child(Input.new(ref).accessibility_label(l("Tab name")).h(30).px(8).min_w(0).flex_1().text_size(13).text_color(t.foreground))
-          .child(button(t,"layout-rename-ok",l("Apply"),()=>this.commitName(),"icon","check").flex_none().text_color(t.accent));
+          .child(button(t,"layout-rename-ok",l("Confirm tab name"),()=>this.commitName(),"icon","check").flex_none().text_color(t.accent));
       }
       const tip=captionText+" · "+l("Double-click to rename");
       return control(t,"tab-"+i,tip,(e)=>{
@@ -504,6 +508,7 @@ export const teamLayout = {
       dragSide ? l(dragSide==="join"?"Move into tab":sides[dragSide]?.[1] || "New tab") :
       moving ? l("Select a session, then place it") : l("Drag a card to move it. Drag a divider to resize, or double-click it to split equally.");
     const compactHint=moving ? (t.en?"Pick a target edge":"点选目标边缘") : (t.en?"Drag dividers to resize":"拖动分隔线调整大小");
+    const template=this.options.draft?.template;
     return v_flex().id("cn-layout-preview").size_full().min_w(0).min_h(0)
       .on_window_mouse_up("left",end).on_window_mouse_move(track)
       .child(h_flex().w_full().min_w(0).h(56).px(this.wide?18:10).gap(this.smallRoles?4:8).items_center()
@@ -512,7 +517,8 @@ export const teamLayout = {
         .child(title(t,l("Session layout")).text_size(this.smallRoles?15:17).line_height("24px")
           .flex_1().truncate().tooltip(l("Session layout")))
         .child(button(t,"layout-reset",l("Reset"),reset,"plain").flex_none().px(this.smallRoles?6:10))
-        .child(button(t,"layout-save",l("Apply layout"),()=>this.saveLayout(),"primary")
+        .child(button(t,"layout-save",l(template?"Apply to draft":"Apply layout"),()=>this.saveLayout(),"primary",
+          null,template?l("Apply to the draft, then save the template to keep this layout."):undefined)
           .flex_none())
         .child(close))
       .when(!!this.error,el=>el.child(column().id("cn-layout-error").max_h(62).overflow_y_scrollbar().mode("hover")

@@ -623,7 +623,7 @@ function sheetRows(letters = false) {
   const saved = new Map<string,string>(), calls: unknown[] = [], overlays: unknown[] = [];
   const spaces: any[] = [{ id:"s1", name:"Project", tabs:[] }, { id:"s2", name:"Second", tabs:[] }];
   const tabs = { teams:new Map<string,any[]>(), views:[] as any[], panes:[] as any[], revision:1, seenRevision:0, reads:[] as any[] };
-  const state = {native:[] as any[], orders:[] as string[][], grouped:false,renames:[] as any[],closed:[] as string[]};
+  const state = {native:[] as any[], terminals:[] as any[], orders:[] as string[][], grouped:false,renames:[] as any[],closed:[] as string[]};
   let checking = true;
   let options: any;
   const { SpaceList, AgentList, SheetSide } = new Function(
@@ -653,7 +653,7 @@ function sheetRows(letters = false) {
     },
     (overlay:unknown) => overlays.push(overlay),
     element, () => tabs.panes,
-    () => state.native, () => [], () => null,
+    () => state.native, () => state.terminals, () => null,
     (key:string) => key === "agents.sort" && state.grouped ? "grouped" : null,
     (order:string[]) => state.orders.push(order), class {},
     ()=>options,(id:string)=>state.closed.push(id),()=>[],()=>({platform:"windows"}),
@@ -996,6 +996,102 @@ test("ordinary and remote tabs still switch by ID with no matching team data", (
   expect(calls).toEqual([{op:"tab.select",id:"remote/t1"},{op:"tab.select",id:"stale"}]);
 });
 
+test("four idle roles form one team beside a separate native agent and its own three helpers",()=>{
+  const roles=["开发者","审阅者","定位调试","leader"].map((display_name,i)=>({
+    member:["dev","qa","debug","lead"][i],display_name,role:display_name,agent:"codex",avatar:"",
+    terminal:"t"+(i+1),owner:"route-"+i,status:"idle",closed:false,verified_terminal:true,
+  }));
+  const team={id:"a",name:"联调",space:"s1",project:"/repo",roles};
+  for(const grouped of [false,true]){
+    // Reconstruct a brand new sidebar and cache from the same saved runtime identities.
+    const {side,state,spaces,tabs,theme,calls,cx,overlays}=sheetRows();
+    state.grouped=grouped;
+    spaces[0].folder=team.project;
+    tabs.teams.set(team.space,[structuredClone(team)]);
+    const native=(address:string)=>({address,space:"s1",space_name:"Project",tab:"tab-"+address,pane:"p-"+address,
+      title:"开发者",status:"idle",seq:1,program:{name:"Codex",agent:true,icon:"codex.svg"}});
+    state.native.push(native("t9"));
+    state.terminals.push(...["t5","t6","t7"].map(address=>({address,state:"live",parent:"t9",status:"idle",name:"开发者"})));
+    const rows=()=>side.agentList(theme,false).childrenList[1].childrenList;
+    const ids=()=>rows().map((r:any)=>r.id);
+    const head=grouped?"agent-section-space-s1":"agent-section-status-idle";
+    const family=["agent-t9","helper-t9-t5","helper-t9-t6","helper-t9-t7"];
+    const parent="agent-team-s1-a";
+    const children=roles.map(r=>"agent-role-s1-a-"+r.member);
+    expect(ids()).toEqual([head,...family,parent,...children]);
+    // A matching ordinary pane or helper must not displace or repeat the role.
+    state.native.push(...roles.map(r=>native(r.terminal)));
+    state.terminals.push({address:"t2",state:"live",parent:"t9",status:"idle"});
+    expect(ids()).toEqual([head,...family,parent,...children]);
+    expect(side.agents.source()).toHaveLength(5);
+    expect(side.agents.hasRoles).toBeTrue();
+    expect(state.orders.at(-1)).toEqual(["t9"]);
+    const row=(id:string)=>rows().find((r:any)=>r.id===id);
+    expect(row(parent).childrenList[1].childrenList[2].childrenList).toEqual(["4"]);
+    for(const [i,id] of children.entries()){
+      const child=row(id);
+      expect(child.pl).toBeGreaterThan(8);
+      expect(child.childrenList[0].border_l).toBeGreaterThan(0);
+      expect(child.childrenList[0].h).toBe(i===3?15:30);
+      child.on_click({},cx);
+      const {member,owner,terminal}=roles[i];
+      expect(calls.at(-1)).toMatchObject({op:"tab.new",space:"s1",mod:"herdr-cn",
+        props:{page:"team",space:"s1",project:"/repo",team:"a",team_target:{member,owner,terminal}}});
+    }
+    row(children[0]).on_mouse_down_right({},cx);
+    expect(overlays.at(-1)).toMatchObject({props:{menu:"role",member:"dev",owner:"route-0",target:{id:"a",space:"s1"}}});
+    row(parent).childrenList[0].on_click({},cx);
+    expect(ids()).toEqual([head,...family,parent]);
+    row("agent-t9").on_click({},cx);
+    expect(calls.at(-1)).toEqual({op:"pane.focus",pane:"p-t9"});
+    row(parent).childrenList[0].on_click({},cx);
+    tabs.teams.set("s1",[{...structuredClone(team),name:"改名后"}]);
+    tabs.revision++;
+    expect(ids()).toEqual([head,...family,parent,...children]);
+    expect(row(parent).childrenList[1].tooltip).toContain("改名后");
+  }
+});
+
+test("team ownership survives a route refresh without swallowing another workspace or remote address",()=>{
+  const {side,state,spaces,tabs,theme,calls,cx}=sheetRows();
+  for(const w of spaces) Object.assign(w,{folder:"/same",name:"相同"});
+  spaces.push({id:"host/s1",machine:"host",folder:"/same",name:"相同",tabs:[]});
+  const native=(address:string,space?:string)=>({address,space,space_name:"相同",tab:"tab-"+address,pane:"p-"+address,
+    title:"开发",status:"idle",seq:1,program:{name:"Codex",agent:true,icon:"codex.svg"}});
+  state.native.push(native("t1","s2"),native("host/t1","host/s1"),native("t9"));
+  for(const space of ["s1","s2"]){
+    const roles=["dev","qa"].map((member,i)=>({member,agent:"codex",display_name:"开发",owner:space+"-"+member,
+      status:"idle",terminal:"t"+((space==="s1"?1:3)+i),verified_terminal:true}));
+    tabs.teams.set(space,[{id:"a",name:"联调",space,project:"/same",roles}]);
+  }
+  const rows=()=>side.agents.rows(theme,false);
+  const ids=()=>rows().map((r:any)=>r.id);
+  const row=(id:string)=>rows().find((r:any)=>r.id===id);
+  expect(ids()).toEqual(["agent-section-status-idle","agent-t1","agent-host/t1","agent-t9",
+    "agent-team-s1-a","agent-role-s1-a-dev","agent-role-s1-a-qa",
+    "agent-team-s2-a","agent-role-s2-a-dev","agent-role-s2-a-qa"]);
+  row("agent-team-s2-a").childrenList[0].on_click({},cx);
+  expect(ids()).not.toContain("agent-role-s2-a-dev");
+  const dev=tabs.teams.get("s1")![0].roles[0];
+  Object.assign(dev,{terminal:"",status:"initializing",verified_terminal:false});
+  tabs.revision++;
+  row("agent-role-s1-a-dev").on_click({},cx);
+  expect(calls.at(-1)).toMatchObject({op:"tab.new",props:{space:"s1",team:"a",team_target:"feed"}});
+  Object.assign(dev,{terminal:"t1b",status:"working",verified_terminal:true,owner:"new-route"});
+  tabs.revision++;
+  row("agent-role-s1-a-dev").on_click({},cx);
+  expect(calls.at(-1)).toMatchObject({op:"tab.new",props:{space:"s1",team:"a",
+    team_target:{member:"dev",owner:"new-route",terminal:"t1b"}}});
+  expect(ids()).not.toContain("agent-role-s2-a-dev");
+  row("agent-host/t1").on_click({},cx);
+  expect(calls.at(-1)).toEqual({op:"pane.focus",pane:"p-host/t1"});
+  // Keep the hierarchy of a native pane that belongs to another workspace.
+  state.native.push(native("t6","s1"));
+  state.terminals.push({address:"t3",parent:"t6",state:"live",status:"idle"});
+  state.native.push(native("t3","s1"));
+  expect(ids()).toContain("helper-t6-t3");
+});
+
 test("sidebar agents include team-only sessions, route clicks, and count visible roles without native reports", () => {
   const {side,state,spaces,tabs,theme,calls,cx} = sheetRows();
   spaces[0].folder = "/repo";
@@ -1007,32 +1103,32 @@ test("sidebar agents include team-only sessions, route clicks, and count visible
   tabs.views.push({active:true,page:"team",id:"a",space:"s1",project:"/repo",terminal:"t2"});
   const agents = side.agents;
   const snapshot = agents.source();
-  expect(snapshot.map((a:any) => [a.address,a.status,a.focused])).toEqual([
-    ["t2","idle",true],["team:a:qa","blocked",false],
+  expect(snapshot.map((a:any) => [a.role.member,a.role.terminal,a.status,a.focused])).toEqual([
+    ["dev","t2","idle",true],["qa",null,"blocked",false],
   ]);
   const panel = side.agentList(theme,false);
   expect(panel.childrenList).toHaveLength(2); // Heading + list, no empty-state message
   expect(panel.childrenList[0].childrenList[0].childrenList[1].childrenList).toEqual(["2"]);
   const rows = panel.childrenList[1].childrenList;
   expect(rows.map((r:any) => r.id)).toEqual([
-    "agent-section-status-blocked","agent-role-a-qa","agent-section-status-idle","agent-role-a-dev",
+    "agent-section-status-blocked","agent-team-s1-a","agent-role-s1-a-qa","agent-role-s1-a-dev",
   ]);
   expectSheetButton(rows[3],"Project · 联调 · 开发 · @dev · "+tr("Idle"));
   expect(rows[3].bg).toBe("selected");
-  expect(rows[3].childrenList[0].path).toBe("mods/herdr-cn/avatars/fox.svg");
+  expect(rows[3].childrenList[1].path).toBe("mods/herdr-cn/avatars/fox.svg");
   expect(rows[3].childrenList.at(-1).bg).toBe("idle");
   rows[3].on_click({},cx);
-  rows[1].on_click({},cx);
+  rows[2].on_click({},cx);
   const target = {op:"tab.new",space:"s1",mod:"herdr-cn",name:"联调",
     props:{page:"team",space:"s1",team:"a",project:"/repo"}};
   expect(calls).toEqual([
     {...target,props:{...target.props,team_target:{member:"dev",terminal:"t2",owner:"owner-2"}}},
     {...target,props:{...target.props,team_target:"feed"}},
   ]);
-  rows[2].on_click({},cx);
-  expect(agents.rows(theme,false)).toHaveLength(3);
+  rows[0].on_click({},cx);
+  expect(agents.rows(theme,false)).toHaveLength(1);
   const rail = agents.rows(theme,true);
-  expect(rail.map((r:any) => r.id)).toEqual(["agent-role-a-qa","agent-role-a-dev"]);
+  expect(rail.map((r:any) => r.id)).toEqual(["agent-role-s1-a-qa","agent-role-s1-a-dev"]);
   expect(rail[1].childrenList).toHaveLength(2); // Avatar and status light
   expectSheetButton(rail[1],rows[3].accessibility_label);
   rail[1].on_click({},cx);
@@ -1078,7 +1174,7 @@ test("a seen change alone updates workspace, team and agent indicators even with
   expect(dev.status).toBe("done");
 });
 
-test("grouped agents preserve native navigation, deduplicate terminal addresses and group roles by workspace", () => {
+test("an unverified recycled address keeps its native pane even in the same workspace", () => {
   const {side,state,spaces,tabs,theme,calls,cx} = sheetRows();
   state.grouped = true;
   state.native.push({address:"t1",space:"s2",space_name:"Second",tab:"tab1",pane:"p1",status:"working",seq:1,
@@ -1092,23 +1188,25 @@ test("grouped agents preserve native navigation, deduplicate terminal addresses 
     {member:"lead",terminal:"t1",owner:"owner-1",status:"done"},
     {member:"dev",terminal:"t5",owner:"owner-5",status:"working"}]}]);
   const agents = side.agents;
-  expect(agents.source().map((a:any) => a.address)).toEqual(["t3","t4","t1","t5"]);
+  const source=agents.source();
+  expect(source.map((a:any) => a.role?.terminal ?? a.address)).toEqual(["t3","t4","t1","t1","t5"]);
+  expect(new Set(source.map((a:any)=>a.address)).size).toBe(source.length);
   const rows = agents.rows(theme,false);
   expect(rows.map((r:any) => r.id)).toEqual([
-    "agent-section-space-s1","agent-team-s1-a","agent-role-a-dev","agent-role-a-qa",
-    "agent-section-space-s2","agent-t1","agent-role-b-dev",
+    "agent-section-space-s1","agent-team-s1-a","agent-role-s1-a-dev","agent-role-s1-a-qa",
+    "agent-section-space-s2","agent-t1","agent-team-s2-b","agent-role-s2-b-lead","agent-role-s2-b-dev",
   ]);
   expect(rows[3].childrenList.at(-1).bg).toBe("blocked");
   expect(state.orders.at(-1)).toEqual(["t1"]);
   rows[5].on_click({},cx);
-  rows[6].on_click({},cx);
+  rows[8].on_click({},cx);
   expect(calls[0]).toEqual({op:"pane.focus",pane:"p1"});
   expect(calls[1]).toMatchObject({op:"tab.new",space:"s2",props:{team_target:{member:"dev",terminal:"t5",owner:"owner-5"}}});
   rows[0].on_click({},cx);
   expect(agents.rows(theme,false).map((r:any) => r.id)).toEqual([
-    "agent-section-space-s1","agent-section-space-s2","agent-t1","agent-role-b-dev",
+    "agent-section-space-s1","agent-section-space-s2","agent-t1","agent-team-s2-b","agent-role-s2-b-lead","agent-role-s2-b-dev",
   ]);
-  expect(agents.rows(theme,true)).toHaveLength(4);
+  expect(agents.rows(theme,true)).toHaveLength(5);
   state.grouped = false;
   expect(agents.rows(theme,false)[0].id).toBe("agent-section-status-blocked");
 });
@@ -1125,8 +1223,12 @@ test("workspace agent teams fold independently and open activity or the selected
   const rows=()=>side.agents.rows(theme,false);
   const ids=()=>rows().map((r:any)=>r.id);
   const [section,parent,dev,qa,second]=rows();
-  expect(ids()).toEqual(["agent-section-space-s1","agent-team-s1-a","agent-role-a-dev","agent-role-a-qa",
-    "agent-team-s1-b","agent-role-b-dev","agent-role-b-qa"]);
+  expect(ids()).toEqual(["agent-section-space-s1","agent-team-s1-a","agent-role-s1-a-dev","agent-role-s1-a-qa",
+    "agent-team-s1-b","agent-role-s1-b-dev","agent-role-s1-b-qa"]);
+  section.on_click({},cx);
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].childrenList.at(-2).bg).toBe(theme.blocked+"26");
+  rows()[0].on_click({},cx);
   const [toggle,feed]=parent.childrenList;
   expectSheetButton(toggle,tr("Collapse roles")+" · 联调");
   expectSheetButton(feed,tr("Open team activity")+" · 联调 · "+tr("Needs approval"));
@@ -1141,7 +1243,7 @@ test("workspace agent teams fold independently and open activity or the selected
   expect(second.childrenList[1].aria_selected).toBeFalse();
   toggle.on_click({},cx);
   expect(calls).toEqual([]);
-  expect(ids()).toEqual([section.id,parent.id,second.id,"agent-role-b-dev","agent-role-b-qa"]);
+  expect(ids()).toEqual([section.id,parent.id,second.id,"agent-role-s1-b-dev","agent-role-s1-b-qa"]);
   const [expand,foldedFeed]=rows()[1].childrenList;
   expectSheetButton(expand,tr("Expand roles")+" · 联调");
   expect(foldedFeed.aria_selected).toBeTrue();
@@ -1164,6 +1266,6 @@ test("workspace agent teams fold independently and open activity or the selected
   expect(side.agents.source().every((a:any)=>!a.parent)).toBeTrue();
   expect(state.orders.flat()).toEqual([]);
   state.grouped=false;
-  expect(ids()).toEqual(["agent-section-status-blocked","agent-role-a-qa","agent-role-b-qa",
-    "agent-section-status-working","agent-role-a-dev","agent-role-b-dev"]);
+  expect(ids()).toEqual(["agent-section-status-blocked",parent.id,"agent-role-s1-a-qa","agent-role-s1-a-dev",
+    second.id,"agent-role-s1-b-qa","agent-role-s1-b-dev"]);
 });

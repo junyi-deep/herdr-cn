@@ -1,5 +1,5 @@
-//! Team terminals need not have a pane of their own, so agents() cannot
-//! supply their native done/idle indicator. Keep this projection read-only.
+//! Team terminals need not have a pane of their own. Match live routes for
+//! sidebar deduplication and native done/idle indicators, never for control.
 use super::{LiveReads, REVISIONS, SNAPSHOT, publish_changed, record};
 use crate::model::Model;
 use serde_json::Value;
@@ -14,7 +14,7 @@ pub(super) struct Role {
     member: String,
     owner: String,
     agent: String,
-    status: &'static str,
+    indicator: Option<&'static str>,
 }
 
 fn role(model: &Model, address: &str, rec: &Value, core: &Value) -> Option<Role> {
@@ -25,10 +25,6 @@ fn role(model: &Model, address: &str, rec: &Value, core: &Value) -> Option<Role>
         || !core.as_str().is_some_and(|s| !s.is_empty())
         || labels["herdr-cn.core"] != *core
     {
-        return None;
-    }
-    let status = model.status(address)?;
-    if !matches!(status, "done" | "idle") {
         return None;
     }
     let label = |key: &str| {
@@ -42,7 +38,11 @@ fn role(model: &Model, address: &str, rec: &Value, core: &Value) -> Option<Role>
         member: label("herdr-cn.member")?,
         owner: label("herdr-cn.route")?,
         agent: label("herdr-cn.agent")?,
-        status,
+        // A route exists even before its first status report. Changes between
+        // busy states do not affect this projection or invalidate its readers.
+        indicator: model
+            .status(address)
+            .filter(|s| matches!(*s, "done" | "idle")),
     })
 }
 
@@ -68,11 +68,8 @@ pub(super) fn revision(reads: &RefCell<LiveReads>) -> u64 {
     crate::cn::revision().wrapping_add(seen)
 }
 
-fn apply(roles: &Roles, team: &Value, rows: &mut Value) {
+fn apply(roles: &Roles, team: &Value, rows: &mut Value, sidebar: bool) {
     for row in rows.as_array_mut().into_iter().flatten() {
-        if !matches!(row["status"].as_str(), Some("done" | "idle")) {
-            continue;
-        }
         let Some(entry) = row["terminal"].as_str().and_then(|addr| roles.get(addr)) else {
             continue;
         };
@@ -87,9 +84,19 @@ fn apply(roles: &Roles, team: &Value, rows: &mut Value) {
                 .find(|m| m["id"] == entry.member)?["agent"]
                 .as_str()
         });
-        if agent == Some(entry.agent.as_str()) {
+        if agent != Some(entry.agent.as_str()) {
+            continue;
+        }
+        // The runtime scopes the team by workspace/project and only supplies
+        // checked terminal addresses. A short address alone may have been reused.
+        if sidebar {
+            row["verified_terminal"] = Value::Bool(true);
+        }
+        if let Some(status) = entry.indicator
+            && matches!(row["status"].as_str(), Some("done" | "idle"))
+        {
             // Never feed a read indicator back into expected_status.
-            row["display_status"] = Value::from(entry.status);
+            row["display_status"] = Value::from(status);
         }
     }
 }
@@ -100,12 +107,12 @@ pub(super) fn annotate(reads: &RefCell<LiveReads>, value: &mut Value) {
         if let Some(teams) = value.get_mut("teams").and_then(Value::as_array_mut) {
             for team in teams {
                 let mut roles = team["roles"].take();
-                apply(&s.cn.attention, team, &mut roles);
+                apply(&s.cn.attention, team, &mut roles, true);
                 team["roles"] = roles;
             }
         } else if value["conversations"].is_array() {
             let mut rows = value["conversations"].take();
-            apply(&s.cn.attention, &value["team"], &mut rows);
+            apply(&s.cn.attention, &value["team"], &mut rows, false);
             value["conversations"] = rows;
         }
     });
@@ -146,6 +153,8 @@ mod tests {
                 let mut side = json!({"teams":[{"id":"m","roles":[{"member":"dev","owner":"r","agent":"codex","terminal":"t3","status":raw}]}]});
                 annotate(&reads, &mut page);
                 annotate(&reads, &mut side);
+                assert!(page["conversations"][0].get("verified_terminal").is_none());
+                assert_eq!(side["teams"][0]["roles"][0]["verified_terminal"], true);
                 for row in [&page["conversations"][0], &side["teams"][0]["roles"][0]] {
                     assert_eq!(row["display_status"], expected);
                     assert_eq!(row["status"], raw);
@@ -156,6 +165,47 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_verifies_live_routes_independently_of_attention_and_rejects_reused_addresses() {
+        let reads = RefCell::new(LiveReads::default());
+        let mut model = Model::default();
+        let mut live = HashMap::from([("t3".to_owned(), terminal())]);
+        let core = json!("c");
+        let check = |owner: &str, address: &str, verified: bool| {
+            let mut side = json!({"teams":[{"id":"m","space":"s","project":"/project","roles":[
+                {"member":"dev","owner":owner,"agent":"codex","terminal":address,"status":"waiting_permission"}
+            ]}]});
+            annotate(&reads, &mut side);
+            let role = &side["teams"][0]["roles"][0];
+            assert_eq!(
+                role["verified_terminal"].as_bool(),
+                verified.then_some(true)
+            );
+            assert_eq!(role["status"], "waiting_permission");
+            assert!(role.get("display_status").is_none());
+        };
+        assert!(publish(&model, &live, &core));
+        check("r", "t3", true);
+        check("r", "", false); // A restart clears checked until the runtime probes the role.
+        let revision_before = revision(&reads);
+        for word in ["working", "blocked", "error"] {
+            model.set_word("t3", Some(word.into()), None, false);
+            assert!(!publish(&model, &live, &core));
+            check("r", "t3", true);
+        }
+        assert_eq!(revision(&reads), revision_before);
+        live.get_mut("t3").unwrap()["labels"]["herdr-cn.route"] = json!("new");
+        assert!(publish(&model, &live, &core));
+        assert_ne!(revision(&reads), revision_before);
+        check("r", "t3", false);
+        check("new", "t3", true);
+        assert!(publish(&model, &live, &json!("another-core")));
+        check("new", "t3", false);
+        live.get_mut("t3").unwrap()["state"] = json!("exited");
+        assert!(!publish(&model, &live, &core));
+        check("new", "t3", false);
+    }
+
+    #[test]
     fn protects_route_identity_and_non_idle_states() {
         let mut model = Model::default();
         model.set_word("t3", Some("done".into()), None, false);
@@ -163,19 +213,22 @@ mod tests {
         let rec = terminal();
         assert!(role(&model, "remote/t3", &rec, &core).is_none());
         assert!(role(&model, "t3", &rec, &json!("other")).is_none());
+        let mut ordinary = rec.clone();
+        ordinary["labels"]["herdr-cn.task"] = json!("other");
+        assert!(role(&model, "t3", &ordinary, &core).is_none());
         let roles = HashMap::from([("t3".into(), role(&model, "t3", &rec, &core).unwrap())]);
         let row =
             json!({"member":"dev","agent":"codex","owner":"r","terminal":"t3","status":"done"});
-        let check_unchanged = |id: &str, r: Value| {
+        let check_unchanged = |id: &str, r: Value, sidebar: bool| {
             let mut rows = json!([r]);
-            apply(&roles, &json!({"id":id}), &mut rows);
+            apply(&roles, &json!({"id":id}), &mut rows, sidebar);
             assert_eq!(rows[0], r);
         };
-        check_unchanged("other", row.clone());
+        check_unchanged("other", row.clone(), true);
         for key in ["agent", "member", "owner", "terminal"] {
             let mut other = row.clone();
             other[key] = json!("other");
-            check_unchanged("m", other);
+            check_unchanged("m", other, true);
         }
         for status in [
             "working",
@@ -191,7 +244,7 @@ mod tests {
         ] {
             let mut busy = row.clone();
             busy["status"] = json!(status);
-            check_unchanged("m", busy);
+            check_unchanged("m", busy, false);
         }
     }
 }

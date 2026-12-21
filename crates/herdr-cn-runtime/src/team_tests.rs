@@ -255,6 +255,48 @@ fn deletion(scope: &Value) -> Value {
 }
 
 #[test]
+fn saved_template_layout_survives_reopen_and_only_applies_to_new_teams_by_id() {
+    let dir = TempDir::new().unwrap();
+    let mut s = open(dir.path());
+    let old_scope = create(&mut s);
+    let before = s.request(&old_scope).unwrap();
+    let original = &before["crews"][0];
+
+    // A second template has the same name and roles, but its own default layout.
+    let mut other = original.clone();
+    other["id"] = json!("another-pair");
+    other["layout"] = json!(["后端", "前端"]);
+    other["tab_names"] = json!(["审阅", "开发"]);
+    s.request(&json!({"op":"save_crew","crew":other})).unwrap();
+
+    let mut edited = original.clone();
+    edited["layout"] = json!([{"axis":"column","a":"后端","b":"前端","ratio":37}]);
+    edited["tab_names"] = json!(["联合验收"]);
+    s.request(&json!({"op":"save_crew","crew":edited})).unwrap();
+    drop(s);
+
+    let mut s = open(dir.path());
+    let templates = s.request(&json!({"op":"templates"})).unwrap();
+    let crews = templates["crews"].as_array().unwrap();
+    let by_id = |id: &Value| crews.iter().find(|c| c["id"] == *id).unwrap();
+    assert_eq!(by_id(&other["id"]), &other);
+    let saved = by_id(&original["id"]);
+    assert_eq!(saved, &edited);
+
+    let mut request = json!({"op":"team_create","name":"新联调","space":"s1","project":s.root,
+        "origin":"create-pane","template":original});
+    assert!(s.request(&request).is_err());
+    request["template"] = saved.clone();
+    let mut new_scope = old_scope.clone();
+    new_scope["id"] = s.request(&request).unwrap()["id"].clone();
+    let after = s.request(&new_scope).unwrap();
+    assert_eq!(after["team"]["layout"], edited["layout"]);
+    assert_eq!(after["team"]["tab_names"], edited["tab_names"]);
+    assert_eq!(s.request(&old_scope).unwrap()["team"], before["team"]);
+    assert_eq!(after["crews"], templates["crews"]);
+}
+
+#[test]
 fn named_team_tabs_and_templates_validate_shell_slots_and_remove_only_the_target_role() {
     let dir = TempDir::new().unwrap();
     let mut s = open(dir.path());

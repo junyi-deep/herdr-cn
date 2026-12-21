@@ -40,6 +40,8 @@ let options:any, views:any[], workspaces:any[];
 const scope={space:"s1",project:"/tmp/demo"};
 const calls:any[] = [];
 const cache = new Map<string,string>();
+const drafts=new Map<string,{owner:object,reply?:any}>();
+let nextDraft=0;
 let revision = 1;
 let seenRevision = 0;
 let prefs:any;
@@ -51,6 +53,24 @@ function bridge(req:any) {
   // initial request in the trace.
   calls.push(req.op==="team_sources" ? structuredClone(req) : req);
   switch(req.op) {
+    case "layout_draft.begin": {
+      for (const [key,d] of drafts) if (d.owner===options) drafts.delete(key);
+      const key="draft-"+(++nextDraft);
+      drafts.set(key,{owner:options});
+      return key;
+    }
+    case "layout_draft.apply": {
+      const draft=drafts.get(options.draft.token);
+      if (!draft || draft.reply) throw Error("Expired draft");
+      draft.reply=structuredClone({tree:req.tree,names:req.names});
+      return null;
+    }
+    case "layout_draft.take": {
+      const draft=drafts.get(req.token);
+      if (draft?.owner!==options || !draft?.reply) return null;
+      drafts.delete(req.token);
+      return draft.reply;
+    }
     case "revision": return req.roles ? revision+seenRevision : revision;
     case "preferences": return {...prefs};
     case "preferences.save": return {...prefs,...req};
@@ -85,7 +105,12 @@ mock.module("gpui-base",()=>({
   Popup:{new:(id:string,trigger:Node)=>element().id(id).child(trigger)},
   ScrollHandle:{new:()=>({scroll_to_item(){},offset:()=>({y:0}),viewport_size:()=>({height:500}),content_size:()=>({height:500})})},
 }));
-Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:(k:string)=>cache.get(k),setItem:(k:string,v:string)=>cache.set(k,v)}});
+// mod_store_path separates copies of the same mod when their props differ.
+const storageKey=(key:string)=>JSON.stringify([options,key]);
+Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+  getItem:(k:string)=>cache.get(storageKey(k)) ?? null,
+  setItem:(k:string,v:string)=>cache.set(storageKey(k),v),
+}});
 const {default:Workbench} = await import("../defaults/mods/herdr-cn/main.js");
 const {WorkspaceTree} = await import("../defaults/mods/sheet-side/workspace-tree.js");
 const {DeleteTeam} = await import("../defaults/mods/sheet-side/delete-team.js");
@@ -111,6 +136,7 @@ beforeEach(()=>{
   seenRevision=0;
   workspaces=[{id:"s1",name:"测试工作区",active:true,folder:"/tmp/demo",tabs:[]}];
   cache.clear();
+  drafts.clear();
   calls.length=0;
   prefs={locale:"zh-CN",claude:"",codex:"/usr/bin/codex"};
   proxy={address:"http://localhost:7890",mode:"http",username:"",system_supported:true};
@@ -676,6 +702,47 @@ test("template layouts retain edits by stable row, survive a renamed ID, and ini
   click("layout-cell-qa");click("layout-separate");
   cancel("layout-back");click("create");
   expect(sent("team_create")[0]).toMatchObject({layout:saved.layout,tab_names:["验证"]});
+});
+
+test("Apply updates only the template draft, cancel preserves it, and the nearby save commits it once",()=>{
+  data.crews=[crew,{...crew,id:"crew2"}];
+  click("edit-crew1");
+  const apply=layoutDialog();
+  expect(draw().labels).toContain("应用到草稿");
+  click("layout-source-@row-2");click("layout-cell-@row-1");
+  click("layout-rename");
+  view.layoutEdit.rename.input.name.ref.set_value("联调");
+  apply();
+  expect(draw().labels).toContain("布局草稿");
+  expect(draw().labels).toContain("1 页");
+  expect(sent("save_crew")).toHaveLength(0);
+  expect([...cache.entries()].flat().join(" ")).not.toContain("联调");
+  const cancel=layoutDialog();
+  expect(view.layoutEdit.names).toEqual(["联调"]);
+  click("layout-cell-@row-2");click("layout-separate");
+  expect(view.layoutEdit.tree).toHaveLength(2);
+  cancel("layout-back");
+  expect(draw().labels).toContain("1 页");
+  expect(sent("save_crew")).toHaveLength(0);
+  click("layout-save-template");
+  expect(sent("save_crew")).toHaveLength(1);
+  expect(sent("save_crew")[0].crew).toMatchObject({id:"crew1",tab_names:["联调"],
+    layout:[{axis:"row",a:"dev",b:"qa"}]});
+  click("edit-crew2");
+  expect(draw().labels).toContain("2 页");
+  expect(draw().buttons.has("cn-layout-save-template")).toBeFalse();
+});
+
+test("back from a template after applying a layout discards the whole unsaved draft",()=>{
+  data.crews=[crew];click("edit-crew1");
+  const apply=layoutDialog();
+  click("layout-source-@row-2");click("layout-cell-@row-1");apply();
+  expect(draw().labels).toContain("1 页");
+  view.back();
+  click("edit-crew1");
+  expect(draw().labels).toContain("2 页");
+  expect(sent("save_crew")).toHaveLength(0);
+  expect(sent("team_layout")).toHaveLength(0);
 });
 
 test("template copies strip live shell seats, keep role splits and omit shell-only tab names",()=>{
@@ -1862,7 +1929,7 @@ test("recipient resize follows a window drag, respects the pane, and retains pre
   grip().on_key_down({key:"left"},cx);
   expect(list().h).toBe(6*36-2);
   expect(popup().calls.w).toBe(396);
-  expect(JSON.parse(cache.get("recipient-picker-size")!)).toEqual({width:396,height:214});
+  expect(JSON.parse(localStorage.getItem("recipient-picker-size")!)).toEqual({width:396,height:214});
   team();width(205);click("recipients");
   expect(popup().calls.w).toBeLessThanOrEqual(205);
   expect(list().h).toBe(2*36-2);

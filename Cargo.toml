@@ -10,7 +10,7 @@ publish = false
 
 [package]
 name = "herdr-app"
-version = "0.3.2"
+version = "0.3.4"
 default-run = "herdr-app"
 edition.workspace = true
 license.workspace = true
