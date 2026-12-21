@@ -4,11 +4,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from package import TARGETS, sha
+from package import TARGETS, dmg_size, sha
 from release import build_manifest
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_dmg_reserves_space_beyond_logical_app_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dmg"
+            app = source / "Herdr CN.app" / "Contents" / "MacOS"
+            app.mkdir(parents=True)
+            with (app / "Herdr").open("wb") as binary:
+                binary.truncate(96 * 1024 * 1024)
+            (app / "hc").write_bytes(b"x")
+            self.assertEqual(dmg_size(source), "161m")
+
     def test_dual_platform_release_gates_and_verify(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

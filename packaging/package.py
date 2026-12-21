@@ -122,12 +122,22 @@ def mac_bundle(app: Path, bin_dir: Path):
     run("bash", "packaging/mac-sign.sh", app)
 
 
+def dmg_size(source: Path) -> str:
+    # hdiutil's automatic -srcfolder estimate can run out of space inside
+    # the mounted volume. Count logical bytes and leave room for filesystem
+    # metadata and alignment. Never follow the /Applications shortcut.
+    mib = 1024 * 1024
+    payload = sum(p.stat().st_size for p in source.rglob("*")
+                  if not p.is_symlink() and p.is_file())
+    return f"{(payload + mib - 1) // mib + 64}m"
+
+
 def mac_dmg(app: Path, installer: Path, signed: bool):
     source = WORK / "dmg"
     source.mkdir()
     run("ditto", app, source / app.name)
     (source / "Applications").symlink_to("/Applications")
-    run("hdiutil", "create", "-volname", "Herdr CN", "-srcfolder", source,
+    run("hdiutil", "create", "-size", dmg_size(source), "-volname", "Herdr CN", "-srcfolder", source,
         "-format", "UDZO", "-ov", installer)
     if signed:
         run("bash", "packaging/mac-sign.sh", installer)
