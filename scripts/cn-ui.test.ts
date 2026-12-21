@@ -2,6 +2,19 @@
 // Run independently from other Bun files that replace the same native modules.
 import { beforeEach, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import "./cn-search.test.ts";
+
+test("both platforms open enhanced search and keep a separate command palette binding", () => {
+  const read = (path:string) => JSON.parse(readFileSync(new URL("../defaults/"+path,import.meta.url),"utf8"));
+  for (const [file,shortcut] of [["keys.json","ctrl-shift-r"],["keys.macos.json","cmd-shift-p"]]) {
+    const keys = read(file).global;
+    expect(keys["ctrl-shift-p"]).toBe("mod.open:cn-search");
+    expect(keys[shortcut]).toBe("app.palette");
+  }
+  expect(read("mods/cn-search/mod.json").palette).toContainEqual(expect.objectContaining({
+    command:"mod.open", args:{name:"cn-search"}
+  }));
+});
 
 const kit = readFileSync(new URL("../api/gpui-kit.d.ts",import.meta.url),"utf8");
 const methods = new Set([...kit.matchAll(/^\s+(\w+)(?:<[^\n]+?>)?\(/gm)].map(m => m[1]));
@@ -75,6 +88,7 @@ function bridge(req:any) {
     case "preferences": return {...prefs};
     case "preferences.save": return {...prefs,...req};
     case "team_views": return views;
+    case "workspace_folders": return data.previous ?? {};
     case "team_shell": if(failure) throw Error(failure);return {terminal:"t9"};
     case "team_sources": if(req.peek) {
       if (failure) throw Error(failure);
@@ -102,6 +116,7 @@ mock.module("herdr",()=>({
   nextCommand:()=>new Promise(()=>{}),shared:(key:string)=>cache.get("shared."+key) ?? "main",
   setShared:(key:string,value:string)=>cache.set("shared."+key,value),
   spaces:()=>workspaces,panes:()=>data.panes ?? [{terminal:"t3",cwd:"/tmp/demo"}],
+  terminals:()=>data.terminals ?? [],
   layout:()=>null,window:()=>({platform:"windows"}),
   run:(op:string,args:any)=>calls.push({op,...args}),closeOverlay(id:string){calls.push({op:"closeOverlay",id})},
   openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles(){},pickFolder:async()=>data.pickedFolder,
@@ -182,6 +197,65 @@ function click(id:string) {
   fn({},cx);
 }
 const sent = (op:string) => calls.filter(r=>r.op===op);
+
+async function openSearch() {
+  const {default:Search}=await import("../defaults/mods/cn-search/main.js");
+  options={overlay:"quick"};
+  views=[];
+  view=new Search();
+  view.init({},cx);
+}
+
+test("enhanced search focuses the selected pane across workspaces with identical names",async()=>{
+  workspaces.push({...workspaces[0],active:false,id:"s2",folder:"/other",tabs:[{id:"other",name:"shell"}]});
+  data.panes=["pa","pb"].map(pane=>({tab:"other",pane,terminal:"t-"+pane,name:"构建"}));
+  await openSearch();
+  draw().buttons.get("jump-kind-session")!({},cx);
+  view.input.set_value("构建");
+  view.input.listeners.get("change")({},cx);
+  draw().actions.get("search_cn_down")!({},cx);
+  draw();
+  view.input.listeners.get("submit")({},cx);
+  expect(sent("pane.focus")).toEqual([{op:"pane.focus",pane:"pb"}]);
+  expect(sent("closeOverlay")).toEqual([{op:"closeOverlay",id:"quick"}]);
+});
+
+test("an old search click and a repeated Enter never jump to a replacement role",async()=>{
+  const role={member:"dev",display_name:"开发者",owner:"first",terminal:"t1",verified_terminal:true,status:"idle"};
+  data.terminals=["t1","t2"].map(address=>({address,state:"live"}));
+  data.teams=[{...scope,id:"tm",name:"开发小队",roles:[role]}];
+  await openSearch();
+  draw().buttons.get("jump-kind-role")!({},cx);
+  const clickOld=draw().buttons.get("jump-result-0")!;
+  role.owner="second";
+  role.terminal="t2";
+  clickOld({},cx);
+  const fresh=draw();
+  view.input.listeners.get("submit")({},cx);
+  expect(sent("tab.new")).toHaveLength(0);
+  expect(sent("closeOverlay")).toHaveLength(0);
+  fresh.buttons.get("jump-result-0")!({},cx);
+  expect(sent("tab.new")).toMatchObject([{space:"s1",props:{team:"tm",team_target:{
+    member:"dev",owner:"second",terminal:"t2"
+  }}}]);
+});
+
+test("search only reopens previous workspace projects still registered by the host",async()=>{
+  data.teams=["/previous","/foreign"].map(project=>({...scope,project,id:project,name:"同名小队",roles:[]}));
+  data.previous={s1:["/previous"]};
+  await openSearch();
+  draw().buttons.get("jump-kind-team")!({},cx);
+  const results=draw().buttons;
+  expect(results.has("jump-result-1")).toBeFalse();
+  results.get("jump-result-0")!({},cx);
+  expect(sent("tab.new")).toMatchObject([{space:"s1",props:{team:"/previous",project:"/previous"}}]);
+});
+
+test("enhanced search allows switching directly to commands without choosing a target",async()=>{
+  await openSearch();
+  draw().buttons.get("jump-commands")!({},cx);
+  expect(calls.slice(-2)).toEqual([{op:"closeOverlay",id:"quick"},{op:"app.palette"}]);
+});
 
 test("only a live request can show approval controls and a changed route revokes them",()=>{
   team();

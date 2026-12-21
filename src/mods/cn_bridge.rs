@@ -109,7 +109,7 @@ pub(super) fn panes(
 // Scope comes from the loaded instance, never from the JS request body.
 struct Scope {
     settings: bool,
-    sidebar: bool,
+    reads_workspace_folders: bool,
     category_menu: Option<Value>,
     category_dialog: Option<String>,
     folder_menu: Option<(String, String)>,
@@ -132,7 +132,8 @@ impl Scope {
         let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
         Self {
             settings: inst.name == "frame-settings",
-            sidebar: inst.name == "sheet-side",
+            reads_workspace_folders: inst.name == "sheet-side"
+                || (inst.name == "cn-search" && inst.props["overlay"].is_string()),
             category_menu: (inst.name == "sheet-side"
                 && inst.props["overlay"].is_string()
                 && inst.props["menu"] == "category"
@@ -193,8 +194,8 @@ impl Scope {
         {
             return Err("category removal requires its menu and confirmation dialog");
         }
-        if op == FOLDERS && !self.sidebar {
-            return Err("workspace history requires the workspace sidebar");
+        if op == FOLDERS && !self.reads_workspace_folders {
+            return Err("workspace history requires the workspace sidebar or search popup");
         }
         // Only the menu bound to the original local workspace can ask the
         // window to show a picker. JS cannot supply the new directory.
@@ -542,6 +543,12 @@ mod tests {
         let other = scope("other", props);
         assert!(other.authorize(&req).is_err());
         assert!(other.authorize(&json!({"op":FOLDERS})).is_err());
+        let search = scope("cn-search", json!({"overlay":"popup"}));
+        assert!(search.authorize(&json!({"op":FOLDERS})).is_ok());
+        assert!(search.authorize(&req).is_err());
+        assert!(scope("cn-search", Value::Null).authorize(&json!({"op":FOLDERS})).is_err());
+        assert!(scope("clone", json!({"overlay":"popup","name":"cn-search"}))
+            .authorize(&json!({"op":FOLDERS})).is_err());
         assert!(scope("sheet-side", Value::Null).authorize(&req).is_err());
         for spaces in [
             json!([]),

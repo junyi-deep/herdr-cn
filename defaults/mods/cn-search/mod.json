@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "Quick search",
+  "overlay": { "kind": "popup", "at": "top", "offset": 48, "width": 646, "height": 0.84 },
+  "palette": [
+    {
+      "title": "Search workspaces, teams, roles and sessions…",
+      "command": "mod.open",
+      "args": { "name": "cn-search" },
+      "group": "Space",
+      "words": "增强搜索 快速跳转 定位 查找 工作区 小队 角色 会话 workspace team role session search"
+    }
+  ]
+}
