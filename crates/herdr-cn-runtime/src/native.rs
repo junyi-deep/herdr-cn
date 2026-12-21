@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -37,6 +37,8 @@ pub(crate) fn reserved(db: &Connection, agent: &str) -> Result<HashSet<String>> 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
+    /// Display metadata only. Never used for ownership, lookup or CLI arguments.
+    pub name: String,
     pub updated: u64,
     pub busy: bool,
 }
@@ -71,8 +73,8 @@ fn files(dir: &Path, folders: bool) -> Vec<PathBuf> {
     found
 }
 
-// JSONL may contain arbitrary message content. Deserialize only the fields
-// needed to match native identity. Stop after the first project-scoped record.
+// JSONL may contain arbitrary message content. Deserialize only explicit
+// identity and title fields, never a prompt, a message or a tool result.
 #[derive(Deserialize)]
 struct Header {
     #[serde(rename = "sessionId")]
@@ -91,7 +93,116 @@ struct Meta {
     source: Option<String>,
 }
 
-fn read_metadata(path: &Path, project: &Path, claude: bool) -> Option<Session> {
+fn display_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty() && s.len() <= 16 * 1024).then(|| {
+        s.replace(
+            |c: char| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            },
+            " ",
+        )
+    })
+}
+
+// Keep only complete lines. A cut through a transcript or a tool's output
+// must not turn a nested JSON object into a standalone title record.
+fn jsonl_window(mut file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    let offset = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut data = Vec::new();
+    file.take(end - offset).read_to_end(&mut data)?;
+    if start != 0 {
+        let cut = data
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(data.len(), |i| i + 1);
+        data.drain(..cut);
+    }
+    if end < size {
+        let cut = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        data.truncate(cut);
+    }
+    Ok(data)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeTitle {
+    #[serde(rename = "type")]
+    kind: String,
+    session_id: Option<String>,
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+}
+
+fn claude_name(file: &File, id: &str) -> Option<String> {
+    // Claude appends renamed titles. Scan bounded head and tail windows,
+    // preferring a custom title even when a later AI title exists.
+    const WINDOW: u64 = 64 * 1024;
+    let size = file.metadata().ok()?.len();
+    let mut custom = None;
+    let mut ai = None;
+    let head = if size > WINDOW * 2 { WINDOW } else { size };
+    for (start, end) in [(0, head), (size.saturating_sub(WINDOW).max(head), size)] {
+        if start >= end {
+            break;
+        }
+        let data = jsonl_window(file, start, end).ok()?;
+        for line in data.split(|&b| b == b'\n') {
+            if !std::str::from_utf8(line).is_ok_and(|s| s.contains("Title\"")) {
+                continue;
+            }
+            let Ok(title) = serde_json::from_slice::<ClaudeTitle>(line) else {
+                continue;
+            };
+            if title
+                .session_id
+                .as_ref()
+                .is_some_and(|v| !v.eq_ignore_ascii_case(id))
+            {
+                continue;
+            }
+            match title.kind.as_str() {
+                "custom-title" => custom = title.custom_title.as_deref().and_then(display_name),
+                "ai-title" => ai = title.ai_title.as_deref().and_then(display_name),
+                _ => {}
+            }
+        }
+    }
+    custom.or(ai)
+}
+
+#[derive(Deserialize)]
+struct CodexTitle {
+    id: String,
+    thread_name: String,
+}
+
+fn codex_renames(home: &Path) -> HashMap<String, String> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let path = home.join("session_index.jsonl");
+    let mut names = HashMap::new();
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.is_file()
+        && let Ok(f) = File::open(path)
+        && let Ok(data) = jsonl_window(&f, meta.len().saturating_sub(LIMIT), meta.len())
+    {
+        for line in data.split(|&b| b == b'\n') {
+            if let Ok(row) = serde_json::from_slice::<CodexTitle>(line)
+                && let Some(id) = valid_id(&row.id)
+                && let Some(name) = display_name(&row.thread_name)
+            {
+                // Append-only index. A rename never creates an eligible row.
+                names.insert(id, name);
+            }
+        }
+    }
+    names
+}
+
+fn read_metadata(path: &Path, project: &Path, claude: bool, names: bool) -> Option<Session> {
     let stem = path.file_stem()?.to_str()?;
     let id = if claude {
         valid_id(stem)?
@@ -108,7 +219,7 @@ fn read_metadata(path: &Path, project: &Path, claude: bool) -> Option<Session> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs();
-    for line in BufReader::new(f.take(512 * 1024)).split(b'\n').take(48) {
+    for line in BufReader::new((&f).take(512 * 1024)).split(b'\n').take(48) {
         let Ok(data) = serde_json::from_slice::<Header>(&line.ok()?) else {
             continue;
         };
@@ -130,7 +241,15 @@ fn read_metadata(path: &Path, project: &Path, claude: bool) -> Option<Session> {
             }
             (meta.id?, meta.cwd?)
         };
-        return (actual.eq_ignore_ascii_case(&id) && same_dir(&cwd, project)).then_some(Session {
+        if !actual.eq_ignore_ascii_case(&id) || !same_dir(&cwd, project) {
+            return None;
+        }
+        return Some(Session {
+            name: if claude && names {
+                claude_name(&f, &id).unwrap_or_default()
+            } else {
+                String::new()
+            },
             id,
             updated,
             busy: false,
@@ -139,13 +258,51 @@ fn read_metadata(path: &Path, project: &Path, claude: bool) -> Option<Session> {
     None
 }
 
-fn codex_index(db: &Path, project: &Path) -> Result<Vec<Session>> {
+fn codex_index(
+    db: &Path,
+    project: &Path,
+    renames: &HashMap<String, String>,
+    names: bool,
+) -> Result<Vec<Session>> {
     let db = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.pragma_update(None, "trusted_schema", false)?;
-    let mut stmt=db.prepare("SELECT id,cwd,updated_at FROM threads WHERE archived=0 AND source='cli' ORDER BY updated_at DESC LIMIT 8192")?;
+    // Older stores only have title. Current ones can also store a distinct
+    // explicit name and millisecond timestamps. Only interpolate fixed tokens.
+    let schema = db.prepare("SELECT * FROM threads LIMIT 0")?;
+    let columns = schema.column_names().collect::<Vec<_>>();
+    let name = if names && columns.contains(&"name") {
+        "name"
+    } else {
+        "NULL"
+    };
+    let title = if !names || !columns.contains(&"title") {
+        "NULL"
+    } else if columns.contains(&"first_user_message") {
+        "NULLIF(title, first_user_message)"
+    } else {
+        "title"
+    };
+    let updated = match (
+        columns.contains(&"updated_at_ms"),
+        columns.contains(&"updated_at"),
+    ) {
+        (true, true) => "COALESCE(updated_at_ms, updated_at * 1000, 0)",
+        (true, false) => "COALESCE(updated_at_ms, 0)",
+        (_, true) => "COALESCE(updated_at * 1000, 0)",
+        _ => "CAST(0 AS INTEGER)",
+    };
+    let archived = if columns.contains(&"archived") {
+        "archived=0"
+    } else {
+        "archived_at IS NULL"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,cwd,{updated},{name},{title} FROM threads WHERE {archived} AND source='cli'
+         ORDER BY {updated} DESC, id LIMIT 8192"
+    ))?;
     let mut rows = stmt.query([])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -153,9 +310,20 @@ fn codex_index(db: &Path, project: &Path) -> Result<Vec<Session>> {
             continue;
         };
         if same_dir(&row.get::<_, String>(1)?, project) {
+            let timestamp = row.get::<_, i64>(2)?.max(0) as u64;
+            let label = |i: usize| {
+                row.get::<_, String>(i)
+                    .ok()
+                    .as_deref()
+                    .and_then(display_name)
+            };
             result.push(Session {
+                name: label(3)
+                    .or_else(|| renames.get(&id).cloned())
+                    .or_else(|| label(4))
+                    .unwrap_or_default(),
                 id,
-                updated: row.get::<_, i64>(2)?.max(0) as u64,
+                updated: timestamp / 1000,
                 busy: false,
             });
         }
@@ -192,12 +360,24 @@ fn codex_busy(home: &Path, id: &str) -> bool {
 
 /// A source is only usable in the same CLI home and canonical working directory.
 pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
+    scan(agent, home, cwd, true)
+}
+
+/// Startup checks identity and availability only, without reading display titles.
+pub fn check_session(agent: &str, home: &Path, cwd: &Path, id: &str) -> Result<Option<Session>> {
+    Ok(scan(agent, home, cwd, false)?
+        .into_iter()
+        .find(|s| s.id == id))
+}
+
+fn scan(agent: &str, home: &Path, cwd: &Path, names: bool) -> Result<Vec<Session>> {
     ensure!(
         home.is_absolute() && cwd.is_absolute() && cwd.is_dir(),
         "Invalid session directory"
     );
     let project = cwd.canonicalize()?;
     let mut indexed: HashMap<String, Session> = HashMap::new();
+    let mut renames = HashMap::new();
     let claude = agent == "claude";
     let paths = if claude {
         let slug = cwd
@@ -209,6 +389,9 @@ pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
         files(&home.join("projects").join(slug), false)
     } else {
         ensure!(agent == "codex", "Unknown agent");
+        if names {
+            renames = codex_renames(home);
+        }
         // Paginated Codex builds may no longer have a JSONL for each thread.
         // Prefer the official local index when its schema is recognized.
         let state = files(home, false)
@@ -227,7 +410,7 @@ pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
             })
             .max_by_key(|(v, _)| *v);
         if let Some((_, db)) = state
-            && let Ok(mut found) = codex_index(&db, &project)
+            && let Ok(mut found) = codex_index(&db, &project, &renames, names)
         {
             for item in &mut found {
                 item.busy = codex_busy(home, &item.id);
@@ -249,8 +432,11 @@ pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
     };
     for path in paths {
         if path.extension().is_some_and(|v| v == "jsonl")
-            && let Some(item) = read_metadata(&path, &project, claude)
+            && let Some(mut item) = read_metadata(&path, &project, claude, names)
         {
+            if let Some(name) = renames.remove(&item.id) {
+                item.name = name;
+            }
             indexed.insert(item.id.clone(), item);
         }
     }
@@ -266,7 +452,7 @@ pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
         }
     }
     let mut list = indexed.into_values().collect::<Vec<_>>();
-    list.sort_unstable_by_key(|s| std::cmp::Reverse(s.updated));
+    list.sort_unstable_by(|a, b| b.updated.cmp(&a.updated).then(a.id.cmp(&b.id)));
     Ok(list)
 }
 
@@ -392,6 +578,107 @@ mod tests {
     }
 
     #[test]
+    fn title_windows_exclude_partial_lines_and_keep_exact_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("titles.jsonl");
+        fs::write(&path, "xx{}\n123\n{}xx").unwrap();
+        let file = File::open(path).unwrap();
+        assert_eq!(jsonl_window(&file, 2, 11).unwrap(), b"123\n");
+        assert_eq!(jsonl_window(&file, 5, 9).unwrap(), b"123\n");
+        assert_eq!(jsonl_window(&file, 5, 13).unwrap(), b"123\n{}xx");
+    }
+
+    #[test]
+    fn claude_titles_prefer_matching_renames_without_echoing_messages() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().canonicalize().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = tmp.path().join(format!("{id}.jsonl"));
+        let header =
+            json!({"cwd":project, "sessionId":id, "type":"user", "message":{"content":"private"}});
+        let read = || read_metadata(&path, &project, true, true).unwrap().name;
+        fs::write(&path, header.to_string()).unwrap();
+        assert!(read().is_empty());
+        let generated = json!({"type":"ai-title","aiTitle":"自动命名","sessionId":id});
+        fs::write(&path, format!("{header}\n{generated}")).unwrap();
+        assert_eq!(read(), "自动命名");
+        let first = json!({"type":"custom-title","customTitle":"旧名称","sessionId":id});
+        let title = "中文长标题".repeat(128);
+        let last = json!({"type":"custom-title","customTitle":title,"sessionId":id});
+        let other = json!({"type":"custom-title","customTitle":"wrong","sessionId":Uuid::new_v4().to_string()});
+        let unrelated = json!({"type":"message","customTitle":"untrusted","sessionId":id});
+        let large = "x".repeat(1024 * 1024);
+        fs::write(
+            &path,
+            format!("{header}\n{first}\n{large}\n{last}\n{generated}\n{other}\n{unrelated}"),
+        )
+        .unwrap();
+        assert_eq!(read(), title);
+    }
+
+    #[test]
+    fn codex_names_never_match_a_different_id_or_make_an_ineligible_session_visible() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path().join("project");
+        fs::create_dir(&cwd).unwrap();
+        let db = Connection::open(tmp.path().join("state_7.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT, cwd TEXT, updated_at_ms INTEGER,
+            archived_at INTEGER, source TEXT, name TEXT, title TEXT, first_user_message TEXT);",
+        )
+        .unwrap();
+        let mut ids = vec![];
+        for (folder, name, title) in [
+            (&cwd as &Path, Some("同名"), Some("old")),
+            (&cwd, None, Some("stale")),
+            (&cwd, None, Some("自动命名")),
+            (&cwd, None, None),
+            (tmp.path(), None, Some("wrong project")),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            db.execute(
+                "INSERT INTO threads VALUES(?,?,10500,NULL,'cli',?,?,'private')",
+                rusqlite::params![id, folder.to_str(), name, title],
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        let index = [(0, "stale"), (1, "old"), (1, "同名"), (4, "跨项目")]
+            .iter()
+            .map(|&(i, name)| json!({"id":ids[i],"thread_name":name}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(tmp.path().join("session_index.jsonl"), index).unwrap();
+        let list = sessions("codex", tmp.path(), &cwd).unwrap();
+        assert_eq!(list.len(), 4);
+        for (id, expected) in ids.iter().zip(["同名", "同名", "自动命名", ""]) {
+            let session = list.iter().find(|s| s.id == *id).unwrap();
+            assert_eq!(session.name, expected);
+            assert_eq!(session.updated, 10);
+        }
+        assert!(
+            check_session("codex", tmp.path(), &cwd, &ids[4])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            check_session("codex", tmp.path(), &cwd, &ids[1])
+                .unwrap()
+                .unwrap()
+                .name
+                .is_empty()
+        );
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN updated_at INTEGER;
+            UPDATE threads SET updated_at_ms=NULL, updated_at=25, title=first_user_message;",
+        )
+        .unwrap();
+        let list = sessions("codex", tmp.path(), &cwd).unwrap();
+        assert_eq!(list.len(), 4);
+        assert!(list.iter().all(|s| s.updated == 25 && s.name != "private"));
+    }
+
+    #[test]
     fn codex_rollout_and_read_only_index_exclude_other_workspaces_and_desktop_sessions() {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("project");
@@ -406,6 +693,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sessions("codex", tmp.path(), &project).unwrap()[0].id, id);
+        fs::write(
+            tmp.path().join("session_index.jsonl"),
+            json!({"id":id,"thread_name":"本地改名"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            sessions("codex", tmp.path(), &project).unwrap()[0].name,
+            "本地改名"
+        );
         let locks = tmp.path().join("thread-writer-locks");
         fs::create_dir_all(&locks).unwrap();
         let file = File::create(locks.join(format!("{id}.lock"))).unwrap();

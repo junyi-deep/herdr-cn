@@ -36,7 +36,7 @@ const cx = {focus_handle:()=>({focus(){},is_focused:()=>true}),spawn(){},notify(
   bind_keys:(bindings:any[])=>calls.push({op:"bind_keys",bindings})};
 const colors = Object.fromEntries("surface blocked muted done working foreground accent solid solid_foreground background input border hover selected dim".split(" ").map(name=>[name,"#667788"]));
 Object.assign(colors,{done:"#23853c",working:"#2563eb",blocked:"#b91c1c"});
-let options:any, views:any[];
+let options:any, views:any[], workspaces:any[];
 const scope={space:"s1",project:"/tmp/demo"};
 const calls:any[] = [];
 const cache = new Map<string,string>();
@@ -47,14 +47,17 @@ let data:any;
 let proxy:any;
 let failure = "";
 function bridge(req:any) {
-  calls.push(req);
+  // The host receives a snapshot. Later ticket polls must not mutate the
+  // initial request in the trace.
+  calls.push(req.op==="team_sources" ? structuredClone(req) : req);
   switch(req.op) {
     case "revision": return req.roles ? revision+seenRevision : revision;
     case "preferences": return {...prefs};
     case "preferences.save": return {...prefs,...req};
     case "team_views": return views;
     case "team_shell": if(failure) throw Error(failure);return {terminal:"t9"};
-    case "team_sources": return data.slow && !req.ticket ? {ticket:"lookup"} : {sources:data.sources ?? []};
+    case "team_sources": return data.slow && !req.ticket ? {ticket:"lookup"} :
+      {sources:data.sources ?? [],truncated:!!data.truncated};
     case "teams": return {teams:data.teams ?? []};
     case "templates":case "team_snapshot": return structuredClone(data);
     case "team_edit": if(failure) throw Error(failure);return {id:"m1",replaced:!!req.confirm_replace};
@@ -71,7 +74,7 @@ mock.module("herdr",()=>({
   exec:async()=>({code:0,stdout:""}),cn:bridge, settings:()=>({zoom:1}), theme:()=>colors,checking:()=>false,props:()=>options,focused:()=>({cwd:"/tmp/demo"}),
   nextCommand:()=>new Promise(()=>{}),shared:(key:string)=>cache.get("shared."+key) ?? "main",
   setShared:(key:string,value:string)=>cache.set("shared."+key,value),
-  spaces:()=>[{id:"s1",name:"测试工作区",active:true,folder:"/tmp/demo",tabs:[]}],panes:()=>[{terminal:"t3",cwd:"/tmp/demo"}],
+  spaces:()=>workspaces,panes:()=>[{terminal:"t3",cwd:"/tmp/demo"}],
   layout:()=>null,window:()=>({platform:"windows"}),
   run:(op:string,args:any)=>calls.push({op,...args}),closeOverlay(id:string){calls.push({op:"closeOverlay",id})},
   openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles(){},pickFolder(){},
@@ -84,6 +87,7 @@ mock.module("gpui-base",()=>({
 }));
 Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{getItem:(k:string)=>cache.get(k),setItem:(k:string,v:string)=>cache.set(k,v)}});
 const {default:Workbench} = await import("../defaults/mods/herdr-cn/main.js");
+const {WorkspaceTree} = await import("../defaults/mods/sheet-side/workspace-tree.js");
 const {DeleteTeam} = await import("../defaults/mods/sheet-side/delete-team.js");
 const {cnPage} = await import("../defaults/frame/settings/pages/cn.js");
 const {ui} = await import("../defaults/frame/settings/ui.js");
@@ -105,6 +109,7 @@ function team(page="team") {
 }
 beforeEach(()=>{
   seenRevision=0;
+  workspaces=[{id:"s1",name:"测试工作区",active:true,folder:"/tmp/demo",tabs:[]}];
   cache.clear();
   calls.length=0;
   prefs={locale:"zh-CN",claude:"",codex:"/usr/bin/codex"};
@@ -1894,4 +1899,165 @@ test("unknown addresses survive a reset, and choosing recipients alone never sen
   expect(draw().slots.has("cn-mentions")).toBeFalse();
   click("recipients");click("mention-qa");
   expect(ref.value()).toBe("正文 @qa ");
+});
+
+function findControl(node:Node|string,id:string):any {
+  if (typeof node==="string") return;
+  if (node.calls.id===id) return node.calls;
+  for (const child of node.nodes) {
+    const found=findControl(child,id);
+    if (found) return found;
+  }
+}
+
+const keyInSearch=(key:string)=>draw().actions.get("herdr_search_"+key)!({},cx);
+const acceptSearch=(shift=false)=>view.filter.ref.listeners.get("submit")({shift},cx);
+const destination={id:"s2",name:"测试工作区",active:false,folder:"/tmp/bravo/demo",tabs:[]};
+const namedSource={id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",name:"同名会话",updated:1700000000};
+
+test("the real inactive sidebar row opens its own create form even for duplicate names",()=>{
+  workspaces.push(destination);
+  const row=new WorkspaceTree(()=>{}).controls(colors,destination,true);
+  findControl(row,"space-team-new-s2").on_click({},cx);
+  const open=sent("tab.new")[0];
+  expect(open).toMatchObject({space:"s2",props:{page:"create",space:"s2",project:destination.folder}});
+  options=open.props;
+  workspaces=workspaces.map(s=>({...s,active:s.id===open.space}));
+  views=[{...options,active:true,pane:"p2",tab:"t2"}];
+  data.crews=[{...crew,members:[{...crew.members[0],cwd:scope.project,worktree:scope.project+"/old"}]}];
+  view=new Workbench();view.init({},cx);
+  expect(draw().labels).toContain(destination.folder);
+  click("choose-crew1");click("source-0");
+  expect(sent("team_sources")[0]).toMatchObject({origin:"p2",space:"s2",project:destination.folder,
+    member:{agent:"codex",cwd:"",worktree:""}});
+  keyInSearch("escape");click("create");
+  expect(sent("team_create")[0]).toMatchObject({origin:"p2",space:"s2",project:destination.folder,
+    template:data.crews[0]});
+  expect(sent("tab.new")[1].props).toMatchObject({origin:"p2",space:"s2",project:destination.folder});
+});
+
+test("a searchable local destination replaces source IDs, approval and target without moving the draft",()=>{
+  data.crews=[crew]; data.sources=[namedSource];
+  workspaces.push(destination,{...destination,id:"vm",machine:"remote",folder:"/remote"});
+  start("create");click("choose-crew1");view.entry.name.ref.set_value("新队");
+  click("source-0");acceptSearch();
+  click("permission");click("permission-full");click("create");
+  const old=draw().buttons.get("cn-full-confirm")!;
+  click("workspace");
+  expect(draw().labels).not.toContain("/remote");
+  view.filter.ref.set_value("BRAVO");
+  expect(draw().buttons.has("cn-workspace-0")).toBeFalse();
+  acceptSearch();
+  expect(view.scope).toEqual({space:"s2",project:destination.folder});
+  expect(view.entry.name.ref.value()).toBe("新队");
+  expect(view.sourceChoices).toBeNull();
+  old({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  click("source-0");
+  expect(sent("team_sources").at(-1)).toMatchObject({origin:"p1",space:"s2",project:destination.folder});
+  keyInSearch("escape");click("create");click("full-confirm");
+  const created=sent("team_create")[0];
+  expect(created).toMatchObject({space:"s2",project:destination.folder,origin:"p1",confirm_full:true});
+  expect(created).not.toHaveProperty("sources");
+  expect(sent("tab.new")[0]).toMatchObject({space:"s2",props:{space:"s2",project:destination.folder}});
+  expect(sent("tab.new")[0].props).not.toHaveProperty("origin");
+  expect(view.scope).toEqual(scope);
+  click("choose-crew1");click("create");
+  expect(sent("team_create")[1]).toMatchObject(scope);
+});
+
+test("a removed or redirected target and an old session lookup cannot affect the new workspace",()=>{
+  workspaces.push(destination);
+  data.crews=[crew];data.sources=[namedSource];data.slow=true;
+  start("create");click("choose-crew1");
+  let late:Function;
+  draw().buttons.get("cn-source-0")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  click("workspace");keyInSearch("down");acceptSearch();
+  late!(cx);
+  expect(sent("team_sources")).toHaveLength(1);
+  expect(view.scope.space).toBe("s2");
+  workspaces[1]={...destination,folder:"/tmp/moved"};
+  click("create");click("source-0");
+  workspaces.pop();click("create");
+  expect(sent("team_sources")).toHaveLength(1);
+  expect(sent("team_create")).toHaveLength(0);
+});
+
+test("reopening New Team resets only a cross-workspace destination, normal focus preserves it",()=>{
+  workspaces.push(destination);
+  data.crews=[crew];data.sources=[namedSource];
+  start("create");click("choose-crew1");view.entry.name.ref.set_value("草稿");
+  click("workspace");click("workspace-1");click("source-0");acceptSearch();
+  views[0].active=false;draw();views[0].active=true;draw();
+  expect(view.scope.space).toBe("s2");
+  expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
+  views[0].create_entry=1;
+  view.entry.name.ref.listeners.get("submit")({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  draw();
+  expect(view.scope).toEqual(scope);
+  expect(view.sourceChoices).toBeNull();
+  expect(view.entry.name.ref.value()).toBe("草稿");
+});
+
+test("name and ID filters keep distinct native sources through keyboard selection, scrolling and busy states",()=>{
+  data.crews=[crew];
+  data.sources=Array.from({length:60},(_,i)=>({...namedSource,
+    id:"99b7271d-e8e7-49f7-b9b1-"+String(i).padStart(12,"0"),busy:i===0}));
+  data.sources[58].name="测试".repeat(120)+"末尾";
+  start("create");click("choose-crew1");
+  view.render().calls.on_size_change({width:250},cx);
+  click("source-0");
+  const pop=draw().slots.get("cn-popup-source-0")!;
+  expect(pop.calls.w).toBeLessThanOrEqual(270);
+  const list=findControl(pop,"cn-source-0-items");
+  expect(list.h).toBeLessThanOrEqual(200);
+  expect(list.track_scroll).toBe(view.filterScroll);
+  expect("overflow_y_scrollbar" in list).toBeTrue();
+  expect(draw().labels).toContain("同名会话");
+  acceptSearch();
+  expect(view.menu).toBe("source-0");
+  keyInSearch("down");acceptSearch();
+  expect(view.sourceChoices.get(0).id).toBe(data.sources[1].id);
+  click("source-1");click("source-1-next");
+  expect(draw().buttons.has("cn-source-1-resume-24")).toBeTrue();
+  click("source-1-detail-26");acceptSearch(true);
+  expect(view.sourceChoices.get(1)).toMatchObject({mode:"fork",id:data.sources[26].id});
+  click("source-1");
+  view.filter.ref.set_value("末尾");
+  expect(draw().labels).toContain(data.sources[58].name);
+  click("source-1-detail-58");
+  expect(draw().labels).toContain(data.sources[58].id);
+  const details=findControl(view.render(),"cn-session-details");
+  expect(details.h).toBeLessThan(100);
+  expect("overflow_y_scrollbar" in details).toBeTrue();
+  click("session-details-close");
+  acceptSearch(true);
+  expect(view.sourceChoices.get(1)).toMatchObject({mode:"fork",id:data.sources[58].id});
+  click("source-1");view.filter.ref.set_value(data.sources[42].id);
+  acceptSearch(true);click("create");
+  expect(sent("team_create")[0].sources).toEqual({
+    dev:{id:data.sources[1].id,mode:"resume"},qa:{id:data.sources[42].id,mode:"fork"}});
+});
+
+test("typing in a truncated source list gets a fresh ticket and ignores obsolete replies",()=>{
+  data.crews=[crew];data.sources=[namedSource];data.truncated=true;data.slow=true;
+  start("create");click("choose-crew1");
+  const later:Function[]=[];
+  const schedule=cx.timer.after;
+  try {
+    (cx.timer as any).after=(_:number,fn:Function)=>later.push(fn);
+    click("source-0");
+    later.shift()!(cx);
+    view.filter.ref.set_value("First");
+    view.filter.ref.set_value("SECOND");
+    data.sources=[{...namedSource,name:"Second",id:"deb7271d-e8e7-49f7-b9b1-7c10652d6ab6"}];
+    for (const read of later) read(cx);
+  } finally {cx.timer.after=schedule;}
+  expect(sent("team_sources")).toHaveLength(4);
+  expect(sent("team_sources")[2]).toMatchObject({...scope,origin:"p1",query:"second"});
+  expect(sent("team_sources")[2]).not.toHaveProperty("ticket");
+  expect(sent("team_sources")[3]).toMatchObject({query:"second",ticket:"lookup"});
+  acceptSearch();click("create");
+  expect(sent("team_create")[0].sources.dev.id).toBe(data.sources[0].id);
 });

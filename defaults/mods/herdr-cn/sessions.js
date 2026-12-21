@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, Input } from "gpui-base";
-import { cn, run, pickFolder, spaces } from "herdr";
+import { run } from "herdr";
+import { workspacePicker, creationOrigin } from "./workspaces.js";
 import { row, column, text, title, label, button } from "./controls.js";
 import { sourceArgs, sourcePickers } from "./session-sources.js";
 
@@ -15,8 +16,9 @@ export const sessions = {
     this.error = "";
     this.review = null;
     this.menu = null;
+    this.created = null;
     this.choice = crew;
-    this.sourceChoices = this.sourceList = null;
+    this.sourceChoices = this.search = null;
     this.creationLayout = this.initPreview(crew);
     const name = this.entry.name.ref;
     const initial = this.draftName ?? crew?.name ?? "";
@@ -32,19 +34,27 @@ export const sessions = {
     if (!name) return this.fail("Enter a team name.");
     if (!this.scope.project) return this.fail("Choose a working directory first.");
     // A pending input event can outlive the workspace or the originating pane.
-    const pane = this.view?.pane;
-    const local = spaces().find(s => s.id===this.scope.space && s.active && !s.machine);
-    if (!pane || !local || (local.folder && local.folder!==this.scope.project) ||
-        !cn({op:"team_views"}).some(v => v.active && v.page==="create" &&
-          v.space===local.id && v.pane===pane && (!v.project || v.project===this.scope.project)))
-      return this.fail("The workspace is unavailable.");
+    const pane = creationOrigin(this);
+    if (!pane) return this.fail("The workspace is unavailable.");
     const template = this.choice || undefined;
     const sources = sourceArgs(this,this,template?.members || []);
     if (!sources) return;
-    this.launch({op:"team_create",...this.scope,name,template,...sources,...this.creationLayoutArgs(),permission:this.permission},review,({id}) => {
+    const scope = this.scope;
+    this.launch({op:"team_create",...scope,origin:pane,name,template,...sources,
+      ...this.creationLayoutArgs(),permission:this.permission},review,({id}) => {
       this.created = id;
-      run("tab.new",{space:this.scope.space,name,mod:"herdr-cn",
-        props:{page:"team",team:id,...this.scope,origin:pane}});
+      const same = this.options.space===scope.space;
+      if (!same) {
+        // Keep the original tab usable. It must never submit the previous
+        // destination or a previous role's session when the user returns.
+        this.scope = {space:this.options.space,project:this.options.project || ""};
+        this.choice = this.draftName = undefined;
+        this.sourceChoices = this.search = this.creationLayout = null;
+        this.permission = "collaboration";
+        this.entry.query.ref.set_value("");
+      }
+      run("tab.new",{space:scope.space,name,mod:"herdr-cn",
+        props:{page:"team",team:id,...scope,...(same?{origin:pane}:{})}});
     });
   },
 
@@ -52,8 +62,6 @@ export const sessions = {
     const {l} = t, naming = this.choice !== undefined, crew = this.choice;
     const input = naming ? this.entry.name : this.entry.query;
     const prompt = l(naming ? "Team name" : "Search team templates");
-    const project = this.scope.project;
-    const folder = project?.split(/[\\/]/).filter(Boolean).pop() || project;
     const options = this.results();
     const rowHeight = 46, gap = 2;
     const resultHeight = Math.min(options.length+1,5)*(rowHeight+gap)-gap;
@@ -85,15 +93,10 @@ export const sessions = {
           .child(Input.new(input.ref).flex_1().h(36).min_w(0).text_size(14).text_color(t.foreground).accessibility_label(prompt))
           .when(naming,el => el.child(button(t,"create",l("Create team"),() => this.create(),"primary",
             this.smallRoles?null:"check").flex_none())))
-        .child(h_flex().gap(6).px(5).items_center().min_w(0)
-          .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(t.muted))
-          .child(label(t,folder || l("Choose a working directory first.")).truncate().flex_1().tooltip(project || l("Project")))
-          .when(!project,el => el.child(button(t,"folder",l("Choose folder"),cx => cx.spawn(async cx => {
-            this.review = null;
-            try { this.scope.project = await pickFolder({prompt:l("Choose folder")}) || ""; }
-            catch(e) { this.error = String(e.message ?? e); }
-            cx.notify();
-          }),"plain").flex_none()))))
+        .child(workspacePicker(this,t))
+        .when(crew?.members.some(m=>m.cwd || m.worktree),el=>el.child(label(t,t.en?
+          "Roles will start in this workspace. Saved template paths stay unchanged.":
+          "角色将在所选工作区启动，原模板中的目录和工作树保持不变。").whitespace_normal())))
       .when(naming,el => el.child(this.permissionPicker(t)))
       .when(crew?.members.length,el=>el.child(sourcePickers(this,t,this,crew.members)))
       .when(crew?.members.length,el => el.child(this.layoutPreview(t,this.creationLayout,crew.members)))

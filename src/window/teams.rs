@@ -16,6 +16,9 @@ pub(super) use team_panes::ShellLaunch;
 #[derive(Default)]
 pub(super) struct WindowState {
     pub(super) routes: HashMap<String, TeamRoute>,
+    // Explicitly opening New Team can reuse a draft that targets another
+    // workspace. Distinguish that action from simply switching tabs.
+    create_entries: HashMap<String, u64>,
     pub(super) dividers: super::team_dividers::TeamDividers,
     zoom: HashMap<String, String>,
     watches: HashMap<String, Vec<team_panes::SeatWatch>>,
@@ -246,6 +249,9 @@ impl AppWindow {
         } else {
             return None;
         };
+        if page == "create" {
+            *self.teams.create_entries.entry(pane.clone()).or_default() += 1;
+        }
         self.model.focus_pane(&pane);
         Some(json!({"space":space,"tab":tab,"pane":pane}))
     }
@@ -316,6 +322,7 @@ impl AppWindow {
                         continue;
                     }
                     views.push(json!({"space":s.id,"tab":tab.id,"pane":n.id,"page":props["page"],
+                        "create_entry":self.teams.create_entries.get(&n.id),
                         "id":props["team"],"project":props["project"],"terminal":self.swapped.get(&n.id),
                         "shells":self.team_shells(props),
                         "active":self.model.active.as_ref()==Some(&s.id) && s.active.as_ref()==Some(&tab.id)
@@ -386,6 +393,7 @@ impl AppWindow {
         self.teams
             .dividers
             .retain(|pane| model.tab_of(pane).is_some());
+        self.teams.create_entries.retain(|pane, _| model.tab_of(pane).is_some());
         self.teams.zoom.retain(|pane, addr| {
             self.swapped.get(pane) == Some(addr)
                 && self.teams.routes.get(pane).is_some_and(|r| r.split.is_some())

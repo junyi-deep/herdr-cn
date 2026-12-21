@@ -85,6 +85,7 @@ pub(super) fn panes(
 struct Scope {
     settings: bool,
     team: bool,
+    create_origin: Option<(String, String)>,
     rename: Option<Value>,
     delete: Option<Value>,
 }
@@ -99,6 +100,22 @@ impl Scope {
         Self {
             settings: inst.name == "frame-settings",
             team: inst.name == RUNTIME,
+            create_origin: inst.props["space"]
+                .as_str()
+                .filter(|_| {
+                    inst.name == RUNTIME
+                        && inst.props["page"] == "create"
+                        && inst.props["overlay"].is_null()
+                })
+                .map(|space| {
+                    (
+                        space.to_owned(),
+                        inst.props["project"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                }),
             rename: dialog("renameTeam"),
             delete: dialog("deleteTeam"),
         }
@@ -133,7 +150,18 @@ impl Scope {
         {
             return Err("role updates and decisions require the team panel");
         }
-        if (op == "team_sources" || sources)
+        // A create form stays in its original pane while its destination
+        // can change. Recheck both sides on each lookup, poll and submit.
+        if matches!(op, "team_create" | "team_sources")
+            && (self.create_origin.is_some() || req.get("origin").is_some())
+        {
+            let valid = self.create_origin.as_ref().is_some_and(|(space, project)| {
+                SNAPSHOT.with_borrow(|s| create_target(&s.cn.views, &s.spaces, space, project, req))
+            });
+            if !valid {
+                return Err("工作区已变更，请重新选择 / Workspace changed. Select it again.");
+            }
+        } else if (op == "team_sources" || sources)
             && !SNAPSHOT.with_borrow(|s| active_project(&s.cn.views, req))
         {
             return Err("session sources require the active local project");
@@ -194,6 +222,39 @@ impl Scope {
         }
         Ok(to_host(&value))
     }
+}
+
+fn create_target(views: &Value, spaces: &Value, space: &str, folder: &str, req: &Value) -> bool {
+    let (Some(origin), Some(project), Some(spaces)) = (
+        req["origin"].as_str(),
+        req["project"].as_str(),
+        spaces.as_array(),
+    ) else {
+        return false;
+    };
+    !origin.is_empty()
+        && !project.trim().is_empty()
+        && views.as_array().is_some_and(|views| {
+            views.iter().any(|v| {
+                v["active"] == true
+                    && v["page"] == "create"
+                    && v["pane"] == origin
+                    && v["space"] == space
+                    && v["project"].as_str().unwrap_or_default() == folder
+            })
+        })
+        && spaces.iter().any(|s| {
+            s["machine"].is_null()
+                && s["id"] == space
+                && s["active"] == true
+                && s["folder"] == folder
+        })
+        && spaces.iter().any(|s| {
+            s["machine"].is_null()
+                && s["id"].is_string()
+                && s["id"] == req["space"]
+                && (s["folder"] == project || s["folder"] == "")
+        })
 }
 
 fn active_project(views: &Value, req: &Value) -> bool {
@@ -279,6 +340,74 @@ mod tests {
         req["expected_name"] = json!("old");
         assert!(rename.authorize(&req).is_ok());
         assert!(delete.authorize(&req).is_err());
+    }
+
+    #[test]
+    fn creation_binds_the_active_form_and_the_selected_local_workspace_by_id() {
+        let panel = scope(
+            "herdr-cn",
+            json!({"page":"create","space":"a","project":"/a"}),
+        );
+        let stale = scope(
+            "herdr-cn",
+            json!({"page":"create","space":"b","project":"/b"}),
+        );
+        let moved = scope(
+            "herdr-cn",
+            json!({"page":"create","space":"a","project":"/moved"}),
+        );
+        let team = scope(
+            "herdr-cn",
+            json!({"page":"team","space":"a","project":"/a"}),
+        );
+        let (views, spaces) = SNAPSHOT.with_borrow_mut(|s| {
+            (
+                std::mem::replace(
+                    &mut s.cn.views,
+                    json!([
+                        {"active":true,"space":"a","pane":"p1","project":"/a","page":"create"},
+                        {"active":false,"space":"b","pane":"p2","project":"/b","page":"create"}
+                    ]),
+                ),
+                std::mem::replace(
+                    &mut s.spaces,
+                    json!([
+                        {"id":"a","name":"same","active":true,"folder":"/a"},
+                        {"id":"b","name":"same","active":false,"folder":"/b"},
+                        {"id":"c","name":"same","active":false,"folder":""},
+                        {"id":"remote","machine":"other","folder":"/b"}
+                    ]),
+                ),
+            )
+        });
+        for op in ["team_sources", "team_create"] {
+            let req = json!({"op":op,"space":"b","project":"/b","origin":"p1"});
+            assert!(panel.authorize(&req).is_ok());
+            assert!(stale.authorize(&req).is_err());
+            assert!(moved.authorize(&req).is_err());
+            assert!(team.authorize(&req).is_err());
+            for (key, value) in [
+                ("space", "remote"),
+                ("space", "gone"),
+                ("space", "a"),
+                ("project", "/a"),
+                ("project", ""),
+                ("origin", "p2"),
+            ] {
+                let mut wrong = req.clone();
+                wrong[key] = json!(value);
+                assert!(panel.authorize(&wrong).is_err(), "{key} = {value}");
+            }
+            let mut manual = req;
+            manual["space"] = json!("c");
+            assert!(panel.authorize(&manual).is_ok());
+            manual.as_object_mut().unwrap().remove("origin");
+            assert!(panel.authorize(&manual).is_err());
+        }
+        SNAPSHOT.with_borrow_mut(|s| {
+            s.cn.views = views;
+            s.spaces = spaces;
+        });
     }
 
     #[test]

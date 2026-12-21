@@ -125,10 +125,13 @@ fn query_busy(core: &Core, agent: &str, cwd: &Path) -> Result<Busy, String> {
     Ok(busy(records, agent, cwd))
 }
 
-fn list(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<native::Session>, String> {
-    native::sessions(agent, home, cwd).map_err(|_| {
-        "无法读取当前目录的会话索引 / Cannot read the session index for this directory".into()
-    })
+fn index_error(_: impl std::fmt::Display) -> String {
+    "无法读取当前目录的会话索引 / Cannot read the session index for this directory".into()
+}
+
+fn lookup_scope(req: &Value) -> Value {
+    json!({"space":req["space"],"project":req["project"],"member":req["member"],
+        "origin": req["origin"], "query":req["query"]})
 }
 
 struct Lookup {
@@ -145,7 +148,7 @@ pub(super) fn discover(req: &Value) -> Result<Value, String> {
         .lock()
         .map_err(|_| "会话索引不可用 / Session index unavailable")?;
     lookups.retain(|_, item| item.started.elapsed() < Duration::from_secs(20));
-    let scope = json!({"space":req["space"],"project":req["project"],"member":req["member"]});
+    let scope = lookup_scope(req);
     if let Some(ticket) = req["ticket"].as_str() {
         let lookup = lookups
             .get(ticket)
@@ -184,16 +187,20 @@ pub(super) fn discover(req: &Value) -> Result<Value, String> {
     Ok(json!({"ticket":ticket}))
 }
 
-fn discover_now(req: &Value) -> Result<Value, String> {
+fn source_dir(req: &Value) -> Result<&Path, String> {
     let m = &req["member"];
-    let agent = m["agent"].as_str().unwrap_or_default();
-    let (_, home) = profile(agent)?;
     let project = Path::new(req["project"].as_str().unwrap_or_default());
-    let cwd = [&m["worktree"], &m["cwd"]]
-        .iter()
-        .filter_map(|p| p.as_str())
-        .find(|s| !s.is_empty())
-        .map_or(project, Path::new);
+    // Creation uses the selected project's working directory. An existing
+    // team's Add Role form can still explicitly select a subdirectory.
+    let cwd = if req["origin"].is_string() {
+        project
+    } else {
+        [&m["worktree"], &m["cwd"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.is_empty())
+            .map_or(project, Path::new)
+    };
     if !cwd.is_absolute()
         || !project.is_absolute()
         || !cwd.canonicalize().is_ok_and(|dir| {
@@ -206,7 +213,14 @@ fn discover_now(req: &Value) -> Result<Value, String> {
             "仅可使用当前项目下的会话 / Choose a session directory inside this project".into(),
         );
     }
-    let found = list(agent, &home, cwd)?;
+    Ok(cwd)
+}
+
+fn discover_now(req: &Value) -> Result<Value, String> {
+    let agent = req["member"]["agent"].as_str().unwrap_or_default();
+    let (_, home) = profile(agent)?;
+    let cwd = source_dir(req)?;
+    let found = native::sessions(agent, &home, cwd).map_err(index_error)?;
     let reserved = runtime()?.reserved_sessions(agent)?;
     let core = CORE
         .read()
@@ -214,18 +228,36 @@ fn discover_now(req: &Value) -> Result<Value, String> {
         .clone()
         .ok_or("本机 Core 断开 / Local Core disconnected")?;
     let active = query_busy(&core, agent, cwd)?;
-    let entries = found
-        .into_iter()
+    Ok(source_page(
+        found,
+        req["query"].as_str().unwrap_or_default(),
+        &active,
+        &reserved,
+    ))
+}
+
+fn source_page(
+    found: Vec<native::Session>,
+    query: &str,
+    active: &Busy,
+    reserved: &HashSet<String>,
+) -> Value {
+    let query = query.trim().to_lowercase();
+    let mut matches = found.into_iter().filter(|s| {
+        query.is_empty() || s.id.contains(&query) || s.name.to_lowercase().contains(&query)
+    });
+    let entries = matches
+        .by_ref()
         .take(256)
         .map(|item| {
             let busy = item.busy
                 || active.unknown
                 || active.ids.contains(&item.id)
                 || reserved.contains(&item.id);
-            json!({"id":item.id,"updated":item.updated,"busy":busy})
+            json!({"id":item.id,"name":item.name,"updated":item.updated,"busy":busy})
         })
         .collect::<Vec<_>>();
-    Ok(json!({"sources":entries,"unknown":active.unknown}))
+    json!({"sources":entries,"unknown":active.unknown,"truncated":matches.next().is_some()})
 }
 
 pub(super) fn verify(
@@ -249,9 +281,8 @@ fn verify_in(
     source: &SessionSource,
     home: &Path,
 ) -> Result<(), String> {
-    let item = list(agent, home, cwd)?
-        .into_iter()
-        .find(|entry| entry.id == source.id)
+    let item = native::check_session(agent, home, cwd, &source.id)
+        .map_err(index_error)?
         .ok_or(
             "当前目录没有对应的会话历史。未发送过消息的会话可能尚未保存，请检查会话是否已移动或归档 / No matching history in this folder. Empty sessions may not be saved. Check for moved or archived sessions.",
         )?;
@@ -268,6 +299,57 @@ fn verify_in(
 mod tests {
     use super::*;
     use crate::hc::with_test_rpc;
+
+    #[test]
+    fn creation_source_lookup_uses_its_selected_project_and_scopes_the_ticket() {
+        let tmp = std::env::temp_dir().join(format!("hcn-picker-{}", Uuid::new_v4()));
+        let old = tmp.join("old").join("app");
+        let selected = tmp.join("selected").join("app");
+        for dir in [&old, &selected] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut req = json!({"space":"s2","project":selected,"origin":"p1","member":{
+            "agent":"codex","cwd":old,"worktree":old.join("tree")}});
+        assert_eq!(source_dir(&req).unwrap(), selected);
+        let key = lookup_scope(&req);
+        for field in ["space", "project", "origin", "query"] {
+            let mut changed = req.clone();
+            changed[field] = json!("other");
+            assert_ne!(key, lookup_scope(&changed));
+        }
+        req.as_object_mut().unwrap().remove("origin");
+        assert!(source_dir(&req).is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn picker_filters_before_limiting_and_preserves_each_busy_id_for_duplicate_names() {
+        let all = || {
+            (0..300)
+                .map(|i| native::Session {
+                    id: Uuid::from_u128(i + 1).to_string(),
+                    name: if i >= 298 { "同名 Chat" } else { "Other" }.into(),
+                    updated: 0,
+                    busy: i == 298,
+                })
+                .collect()
+        };
+        let query = |s| source_page(all(), s, &Busy::default(), &HashSet::new());
+        let initial = query("");
+        assert_eq!(initial["sources"].as_array().unwrap().len(), 256);
+        assert_eq!(initial["truncated"], true);
+        let result = query(" 同名 CHAT ");
+        assert_eq!(result["truncated"], false);
+        let items = result["sources"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0]["id"], items[1]["id"]);
+        assert_eq!(items[0]["busy"], true);
+        assert_eq!(items[1]["busy"], false);
+        assert_eq!(
+            query(&Uuid::from_u128(300).to_string().to_uppercase())["sources"],
+            json!([items[1]])
+        );
+    }
 
     #[test]
     fn native_busy_uses_local_live_argv_or_labels_and_treats_unknown_identity_conservatively() {

@@ -45,13 +45,15 @@ pub(super) fn parse(server: &str, exceptions: &str) -> Result<Policy, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
-            rules.push(host);
+            // Keep the leading wildcard. curl's NO_PROXY suffix matching
+            // would otherwise also bypass the apex (and vice versa).
+            rules.push(rule);
         }
     }
     Ok(Policy {
         http: endpoint(http.or(common))?,
         https: endpoint(https.or(common))?,
-        bypass: rules.join(","),
+        bypass: rules.join(",").to_ascii_lowercase(),
     })
 }
 

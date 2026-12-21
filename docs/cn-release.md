@@ -54,7 +54,7 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 应用不修改 Windows 代理、全局 Shell 配置、CC Switch 或模型设置。Shell 启动脚本和子工具可自行覆盖配置。远程终端、外部 `hc`、任意扩展运行的命令、外部浏览器、SSH、原始 TCP 与 WebSocket 不由该设置接管。本地 Core 的管道或套接字不走 HTTP。回环主机、IPv4 回环段和 IPv6 环回地址列入绕过规则，具体支持取决于客户端的 `NO_PROXY` 解析能力。
 
-系统模式通过 `WinHttpGetIEProxyConfigForCurrentUser` 只读获取当前用户静态设置。按目标协议优先选用 `http=` 或 `https=` 配置，其次取通用代理。仅支持 HTTP 代理服务器。没有对应代理或只有 PAC/WPAD 时直连，不执行脚本、不做自动登录。读取失败或不支持的代理协议会报错。绕过列表支持 IPv4、普通域名、`*.example.org` 和全局 `*`。域后缀匹配可能包括根域和子域，与 Windows 精确匹配有差异。不转换 `<local>`、带端口、IPv6 系统例外和复杂通配符。
+系统模式通过 `WinHttpGetIEProxyConfigForCurrentUser` 只读获取当前用户静态设置。按目标协议优先选用 `http=` 或 `https=` 配置，其次取通用代理。仅支持 HTTP 代理服务器。没有对应代理或只有 PAC/WPAD 时直连，不执行脚本、不做自动登录。读取失败或不支持的代理协议会报错。绕过列表支持 IPv4、普通域名、`*.example.org` 和全局 `*`。更新器按同一份设置逐跳匹配目标，`example.org` 只匹配该主机，`*.example.org` 只匹配子域。子进程仍接收可移植的 `NO_PROXY` 后缀，其匹配范围取决于客户端。不转换 `<local>`、带端口、IPv6 系统例外和复杂通配符。
 
 沿用数据目录中的 `update-network.json`。密码只由系统凭据库存储，绑定代理地址、用户名及随机引用。只对受控的手动代理 curl 请求通过匿名管道传递，命令行中没有凭据。用户名及地址未变时留空密码会保留原凭据。扩展、Git、终端和角色 CLI 只接收无凭据路由，需要认证的工具应使用其自身支持的安全方式。HTTP 代理基本认证应只用于可信的代理链路。
 
@@ -66,9 +66,17 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 ```powershell
 powershell.exe -NoProfile -File .\diagnose-update.ps1
+powershell.exe -NoProfile -File .\diagnose-update.ps1 -AssetHost
 ```
 
-脚本按已保存配置对 GitHub 清单进行一次独立的 TLS 首跳检查，不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+第一条命令按已保存配置检查 GitHub 清单首跳，第二条仅检查 `release-assets.githubusercontent.com` 的 TLS 握手。两次探测都不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+
+开发回归使用 Python 3.11+ 和 OpenSSL 3+。在仓库根目录构建探针，随后运行隔离检查。默认仅连接临时本机代理和不受信任的测试端点。追加 `--live` 会联网直连和经代理分别下载完整的公开版本，再对清单和归档逐跳注入无效证书。脚本只允许预期的两个公开主机，GitHub 调整重定向顺序或跳数时须先复核测试期望。
+
+```sh
+cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example probe
+python3 scripts/check-update-tls.py crates/herdr-cn-update/target/debug/examples/probe
+```
 
 更新程序固定使用 `System32\curl.exe`，忽略用户 curl 配置、进程代理和环境 CA 覆盖。使用 [Schannel 的系统信任策略](https://curl.se/docs/sslcerts.html)，保留主机名、证书链、吊销和独立的更新签名检查。旧版自定义 CA 和关闭校验字段会被忽略。程序不把失败连接提供的证书加入信任库，也不导入新的根。
 

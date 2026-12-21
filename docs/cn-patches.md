@@ -15,6 +15,7 @@
 | 工作区和智能体列表 | `sheet-side` 内的 [workspace-tree](../defaults/mods/sheet-side/workspace-tree.js)、[team-agents](../defaults/mods/sheet-side/team-agents.js)、[team-actions](../defaults/mods/sheet-side/team-actions.js) 分别提供树、角色投影、操作与弹窗。官方列表仍掌管布局和键盘事件 | 跑 `spaces.test.ts`，检查折叠、窄栏、去重、状态、菜单和取消。官方支持注入列表行和操作后移除挂接 |
 | 标签页和右栏 | [team-panel](../defaults/mods/sheet-tabs/team-panel.js) 控制临时角色面板，沿用原生面板选择和存储 | 跑 `tabs.test.ts`、`default-layout-storage.test.ts`，确认手动切换仍生效、离开小队恢复旧选择。官方可注册按标签作用的面板时撤掉挂接 |
 | Mod 与宿主 | [cn_bridge](../src/mods/cn_bridge.rs) 按实例限制请求、投影只读状态、裁掉其他面板不应读取的问答。用户确认和当前活动项目不能由 JS 自报 | 运行桥接测试和 [状态测试](../src/mods/team_attention.rs)。待官方能注册具有调用方身份和受限订阅的服务后，移除直接注册 |
+| 新建小队 | 公开接口不能区分复用创建页与普通标签聚焦。[窗口小队模块](../src/window/teams.rs) 按窗格记录再次进入，桥接核对创建页和目标目录，选择状态留在 CN Mod | 检查同名工作区、跨目录创建和切回草稿。公开接口提供可核验的入口重开事件后移除计数 |
 | 原生终端 | [team_events](../src/window/team_events.rs) 处理导航、重连、退出和焦点。原生窗口保留渲染和命令入口。`run()` 不返回新窗格标识，公开接口尚不能接管小队内嵌终端的生命周期 | 验证同名标签、路由失效、嵌套分屏、关闭取消、重启。待官方支持可验证的原子导航和内嵌窗格后逐项撤销，详见[架构](architecture.md) |
 | 中文显示与提示 | 翻译通过 CN 词典及桥接选择应用范围。自有 Mod 负责自己的文案。Shell 和 GPUI 补足键盘焦点下视口内的提示层 | 检查中英文、第三方 Mod、鼠标和键盘焦点。官方提供相同翻译范围和焦点提示后删除相应补丁 |
 | 固定 Core、代理和升级 | [独立更新模块](../crates/herdr-cn-update) 与 [CN 启动适配](../src/cn/adapter.rs) 承担策略。App 仍须在连接、进程创建和更新入口执行这些策略 | 按[验收索引](cn-acceptance.md)检查固定路径、代理、签名和恢复。官方可配置等价的连接、网络和发行策略后再替换接入 |

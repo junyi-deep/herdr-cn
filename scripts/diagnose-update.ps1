@@ -1,7 +1,8 @@
 # Windows PowerShell 5.1 or PowerShell 7. Only the public manifest's initial
-# HTTPS request. No redirect, retry, credentials, PAC execution or route fallback.
+# HTTPS request or, with -AssetHost, a TLS-only check of the release CDN.
+# No redirect, retry, credentials, PAC execution or route fallback.
 [CmdletBinding()]
-param([string]$ProfileDir)
+param([string]$ProfileDir, [switch]$AssetHost)
 
 $ErrorActionPreference = 'Stop'
 try {
@@ -16,7 +17,7 @@ try {
     }
     if ([string]::IsNullOrWhiteSpace($ProfileDir)) { throw 'Missing profile' }
     $ProfileDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileDir)
-    if (-not ('HerdrUpdateProbe' -as [type])) {
+    if (-not ('HerdrUpdateProbeV2' -as [type])) {
         $options = @{}
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             $options.ReferencedAssemblies = @('System.Runtime.Serialization.dll', 'System.Xml.dll')
@@ -36,8 +37,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 
-public static class HerdrUpdateProbe {
-    const string Host = "github.com";
+public static class HerdrUpdateProbeV2 {
     const string Manifest = "/junyi-deep/herdr-cn/releases/latest/download/latest.json";
 
     [DataContract] class Profile {
@@ -71,7 +71,7 @@ public static class HerdrUpdateProbe {
 
     // Mirror the current-user static policy in network/system.rs for this host.
     // An unreadable or unsupported selected proxy is never treated as direct.
-    static Uri SystemRoute(StringBuilder log) {
+    static Uri SystemRoute(StringBuilder log, string host) {
         UserConfig cfg;
         if (!WinHttpGetIEProxyConfigForCurrentUser(out cfg)) {
             if (Marshal.GetLastWin32Error() != 2) throw new IOException();
@@ -92,9 +92,9 @@ public static class HerdrUpdateProbe {
             Uri proxy = Proxy(https ?? common, true);
             bool bypass = false;
             foreach (string rule in rules.Split(';', ',', ' ', '\t')) {
-                string name = rule.StartsWith("*.") ? rule.Substring(2) : rule;
-                if (rule == "*" || name.Equals(Host, StringComparison.OrdinalIgnoreCase)
-                    || Host.EndsWith("." + name, StringComparison.OrdinalIgnoreCase)) bypass = true;
+                string name = rule.TrimEnd('.');
+                if (rule == "*" || name.Equals(host, StringComparison.OrdinalIgnoreCase)
+                    || (name.StartsWith("*.") && host.EndsWith(name.Substring(1), StringComparison.OrdinalIgnoreCase))) bypass = true;
             }
             log.AppendLine("Windows user: HTTPS proxy=" + (proxy != null) + " bypass=" + bypass
                 + " PAC=" + (cfg.Pac != IntPtr.Zero) + " autodetect=" + (cfg.AutoDetect != 0));
@@ -102,7 +102,7 @@ public static class HerdrUpdateProbe {
         } finally { GlobalFree(cfg.Server); GlobalFree(cfg.Exceptions); GlobalFree(cfg.Pac); }
     }
 
-    static Uri Route(string folder, StringBuilder log) {
+    static Uri Route(string folder, StringBuilder log, string host) {
         Profile app;
         try {
             using (var file = File.OpenRead(Path.Combine(folder, "update-network.json"))) {
@@ -112,7 +112,7 @@ public static class HerdrUpdateProbe {
         if (app.Mode != "direct" && app.Mode != "system" && app.Mode != "http") throw new InvalidDataException();
         Uri system = null;
         bool known = true;
-        try { system = SystemRoute(log); }
+        try { system = SystemRoute(log, host); }
         catch {
             log.AppendLine("Windows user: unavailable or unsupported");
             if (app.Mode == "system") throw;
@@ -183,19 +183,21 @@ public static class HerdrUpdateProbe {
         throw new InvalidDataException();
     }
 
-    public static int Run(string folder, StringBuilder log) {
+    public static int Run(string folder, StringBuilder log, bool assetHost) {
         string stage = "configuration";
         try {
-            Uri proxy = Route(folder, log);
+            string host = assetHost ? "release-assets.githubusercontent.com" : "github.com";
+            log.AppendLine("Public destination=" + host);
+            Uri proxy = Route(folder, log, host);
             stage = proxy == null ? "initial TCP" : "proxy TCP";
             using (var tcp = new TcpClient()) {
-                if (!tcp.ConnectAsync(proxy == null ? Host : proxy.DnsSafeHost, proxy == null ? 443 : proxy.Port).Wait(12000))
+                if (!tcp.ConnectAsync(proxy == null ? host : proxy.DnsSafeHost, proxy == null ? 443 : proxy.Port).Wait(12000))
                     throw new TimeoutException();
                 tcp.ReceiveTimeout = tcp.SendTimeout = 15000;
                 Stream stream = tcp.GetStream();
                 if (proxy != null) {
                     stage = "proxy CONNECT";
-                    int status = Status(stream, "CONNECT " + Host + ":443 HTTP/1.1\r\nHost: " + Host + ":443\r\n\r\n", true);
+                    int status = Status(stream, "CONNECT " + host + ":443 HTTP/1.1\r\nHost: " + host + ":443\r\n\r\n", true);
                     log.AppendLine("Proxy CONNECT=" + status + (status == 407 ? " authentication required (no credentials sent)" : ""));
                     if (status != 200) return 1;
                 }
@@ -208,10 +210,14 @@ public static class HerdrUpdateProbe {
                         return Verify(chain, errors, log);
                     },
                     (s, h, local, remote, issuers) => null)) {
-                    try { tls.AuthenticateAsClient(Host, new X509CertificateCollection(), SslProtocols.None, true); }
+                    try { tls.AuthenticateAsClient(host, new X509CertificateCollection(), SslProtocols.None, true); }
                     finally { if (!sawChain) log.AppendLine("Chain unavailable"); }
+                    if (assetHost) {
+                        log.AppendLine("Asset TLS verified (no HTTP request)");
+                        return 0;
+                    }
                     stage = "initial HTTP";
-                    int code = Status(tls, "GET " + Manifest + " HTTP/1.1\r\nHost: " + Host
+                    int code = Status(tls, "GET " + Manifest + " HTTP/1.1\r\nHost: " + host
                         + "\r\nUser-Agent: Herdr-CN-Diagnostics\r\nConnection: close\r\n\r\n", false);
                     log.AppendLine("Initial HTTP=" + code + " (redirects not followed)");
                     return code >= 200 && code < 400 ? 0 : 1;
@@ -227,7 +233,7 @@ public static class HerdrUpdateProbe {
 '@
     }
     $report = New-Object System.Text.StringBuilder
-    $result = [HerdrUpdateProbe]::Run($ProfileDir, $report)
+    $result = [HerdrUpdateProbeV2]::Run($ProfileDir, $report, $AssetHost.IsPresent)
     Write-Output $report.ToString().TrimEnd()
     exit $result
 } catch {

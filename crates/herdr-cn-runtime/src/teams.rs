@@ -28,7 +28,8 @@ pub(crate) fn scoped(db: &Connection, req: &Value) -> Result<Mission> {
     ensure!(
         m.id == id
             && m.space == required(req, "space")?
-            && m.project == required(req, "project")?
+            && !m.project.is_empty()
+            && m.project == field(req, "project")
             && !m.cancelled
             && m.tasks.is_empty(),
         "小队不属于当前工作区 / Team does not belong to this workspace"
@@ -481,8 +482,13 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
     if op == "team_create" {
         let name = required(v, "name")?;
         let space = required(v, "space")?;
-        let project = required(v, "project")?;
-        let crew = if v["template"].is_null() {
+        // A path can end in spaces. Keep the exact value checked by the host.
+        let project = field(v, "project");
+        ensure!(
+            !project.trim().is_empty(),
+            "请选择项目目录 / Choose a project directory"
+        );
+        let mut crew = if v["template"].is_null() {
             Crew {
                 id: id(),
                 name: name.into(),
@@ -499,6 +505,27 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             c.validate()?;
             c
         };
+        // An origin identifies a workspace creation form verified by the
+        // host. Only rebind its snapshot, never the reusable template or
+        // roles from older API calls with explicitly configured directories.
+        if let Some(origin) = v.get("origin") {
+            ensure!(
+                origin.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "Invalid creation origin"
+            );
+            for member in &mut crew.members {
+                ensure!(
+                    !member.args.iter().any(|arg| {
+                        matches!(arg.split('=').next(), Some("--cd" | "--cwd" | "--worktree"))
+                            || (member.agent == "codex" && arg.starts_with("-C"))
+                            || (member.agent == "claude" && arg.starts_with("-w"))
+                    }),
+                    "请移除覆盖工作区目录的角色启动参数 / Remove directory overrides from role arguments"
+                );
+                member.cwd.clear();
+                member.worktree.clear();
+            }
+        }
         let mut m = Mission::draft(&json!({"goal":name,"project":project}), crew)?;
         m.space = space.into();
         crate::team_layout::create(&mut m, v)?;

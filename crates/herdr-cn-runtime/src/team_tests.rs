@@ -116,6 +116,102 @@ fn run(s: &mut Store, f: &mut Roles) {
 }
 
 #[test]
+fn a_new_team_rejects_role_arguments_that_change_the_selected_directory() {
+    let tmp = TempDir::new().unwrap();
+    let mut s = open(tmp.path());
+    for (agent, flag) in [
+        ("codex", "--cd=elsewhere"),
+        ("codex", "-Celsewhere"),
+        ("claude", "--worktree=elsewhere"),
+        ("claude", "-w"),
+    ] {
+        s.request(
+            &json!({"op":"save_crew","crew":{"id":"dev","name":"Dev","members":[
+                {"id":"a","agent":agent,"role":"Dev","args":[flag]}
+            ]}}),
+        )
+        .unwrap();
+        let template = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
+        let req = json!({"op":"team_create","space":"s2","project":tmp.path(),
+            "origin":"pane-1","name":"app","template":template});
+        assert!(
+            s.request(&req)
+                .unwrap_err()
+                .to_string()
+                .contains("directory overrides")
+        );
+    }
+    assert!(prepare(&mut s, true).unwrap().is_none());
+}
+
+#[test]
+fn workspace_creation_rebinds_saved_role_directories_after_verifying_the_template() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("original").join("app");
+    let project = tmp.path().join("selected").join("app");
+    for dir in [&old, &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut s = open(tmp.path());
+    s.request(
+        &json!({"op":"save_crew","crew":{"id":"duo","name":"开发","members":[
+            {"id":"a","agent":"codex","role":"Coder","cwd":old,"worktree":old.join("tree")},
+            {"id":"b","agent":"claude","role":"Reviewer","cwd":old}
+        ]}}),
+    )
+    .unwrap();
+    let template = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let source = uuid::Uuid::new_v4().to_string();
+    let mut req = json!({"op":"team_create","operation_id":"selected-project",
+        "space":"s2","project":project,"name":"app","template":template,"origin":"pane-1",
+        "sources":{"a":{"mode":"resume","id":source}}});
+    req["template"]["members"][0]["cwd"] = json!(project);
+    assert!(s.request(&req).is_err());
+    req["template"] = template.clone();
+    let team = s.request(&req).unwrap();
+    drop(s);
+    let mut s = open(tmp.path());
+    let snap = s
+        .request(&json!({"op":"team_snapshot","id":team["id"],
+        "space":"s2","project":project}))
+        .unwrap();
+    assert_eq!(snap["team"]["project"], project.to_str().unwrap());
+    for m in snap["team"]["crew"]["members"].as_array().unwrap() {
+        assert!(m["cwd"].as_str().unwrap_or_default().is_empty());
+        assert!(m["worktree"].as_str().unwrap_or_default().is_empty());
+    }
+    let mut roles = Roles::default();
+    for role in ["a", "b"] {
+        let action = prepare(&mut s, true).unwrap().unwrap();
+        let Action::Initialize { target, .. } = &action else {
+            panic!("missing initialization")
+        };
+        assert_eq!(target.member.id, role);
+        assert_eq!(Path::new(&target.member.cwd), project);
+        assert!(target.member.worktree.is_empty());
+        assert_eq!(
+            target.source.as_ref().map(|v| v.id.as_str()),
+            (role == "a").then_some(source.as_str())
+        );
+        action.run(&mut roles).commit(&mut s.db).unwrap();
+    }
+    assert_eq!(
+        s.request(&json!({"op":"templates"})).unwrap()["crews"][0],
+        template
+    );
+    // API consumers without a workspace creation pane retain explicit paths.
+    let independent = s
+        .request(&json!({"op":"team_create","space":"s1",
+        "project":project,"name":"legacy","template":template}))
+        .unwrap();
+    let snap = s
+        .request(&json!({"op":"team_snapshot","id":independent["id"],
+        "space":"s1","project":project}))
+        .unwrap();
+    assert_eq!(snap["team"]["crew"], template);
+}
+
+#[test]
 fn sidebar_lists_only_current_scoped_roles_without_private_session_data() {
     let tmp = TempDir::new().unwrap();
     let mut s = open(tmp.path());

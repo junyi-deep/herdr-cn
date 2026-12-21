@@ -8,6 +8,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -68,8 +69,30 @@ struct Policy {
 const LOCAL: &str = "localhost,127.0.0.1,127.0.0.0/8,::1,[::1]";
 
 impl Policy {
-    fn for_scheme(&self, scheme: &str) -> &str {
-        if scheme == "https" {
+    // curl treats NO_PROXY entries as suffixes. A Windows exception for
+    // "example.org" must not change the route of "cdn.example.org", or an
+    // exception for "*.example.org" the route of "example.org".
+    fn proxy_for(&self, url: &Url) -> &str {
+        let bypass = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => name.trim_end_matches('.') == "localhost",
+            None => false,
+        };
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        if bypass
+            || self.bypass.split(',').any(|rule| {
+                let rule = rule.trim_end_matches('.');
+                if let Some(suffix) = rule.strip_prefix("*.") {
+                    host.strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+                } else {
+                    rule == "*" || host.eq_ignore_ascii_case(rule)
+                }
+            })
+        {
+            ""
+        } else if url.scheme() == "https" {
             &self.https
         } else {
             &self.http
@@ -82,7 +105,8 @@ impl Policy {
         } else if self.bypass.is_empty() {
             LOCAL.into()
         } else {
-            format!("{LOCAL},{}", self.bypass)
+            // Child processes still receive the portable suffix form.
+            format!("{LOCAL},{}", self.bypass.replace("*.", ""))
         }
     }
 
@@ -317,10 +341,12 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
         "0x800b010a",
         "cert_e_chaining",
         "cert_trust_is_partial_chain",
-        "issuer",
         "partial chain",
     ]) {
         return "证书链不完整，请管理员核对中间 CA 和服务端证书链 / Incomplete certificate chain. Check intermediate CAs";
+    }
+    if any(&["issuer", "unable to verify the first certificate"]) {
+        return "无法建立可信证书链，请管理员核对服务端中间证书和系统可信根 / Cannot build a trusted chain. Check intermediates and managed roots";
     }
     if any(&[
         "0x800b010f",
@@ -339,6 +365,8 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
         "cert_e_expired",
         "cert_trust_is_not_time_valid",
         "certificate has expired",
+        "certificate is not yet valid",
+        "sec_e_cert_expired",
     ]) {
         return "证书已过期或尚未生效，请核对系统时间和证书有效期 / Check system time and certificate validity";
     }
@@ -353,7 +381,8 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
         6 => "DNS 解析失败 / DNS lookup failed",
         7 | 56 if proxy => "代理连接失败，请检查地址和端口 / Cannot reach proxy",
         28 => "连接或下载超时 / Connection or download timed out",
-        35 | 51 | 58 | 60 | 77 | 83 | 90 | 91 => {
+        35 => "TLS 握手失败，尚不能确定证书原因 / TLS handshake failed. Certificate cause unknown",
+        51 | 58 | 60 | 77 | 83 | 90 | 91 => {
             "HTTPS 证书不受信任、主机名不匹配或握手失败 / TLS trust, hostname or handshake failure"
         }
         7 => "无法连接 GitHub / Cannot connect to GitHub",
@@ -381,8 +410,7 @@ fn curl() -> Command {
 
 // -q must be the first argument. The system Schannel build already uses
 // Windows' managed trust stores. Never substitute a bundle or relax revocation.
-fn request(s: &Settings, policy: &Policy, url: &str) -> Result<(Command, String), String> {
-    let target = Url::parse(url).map_err(|_| "无效的网络地址 / Invalid network URL")?;
+fn request(s: &Settings, proxy: &str, target: &Url) -> Result<(Command, String), String> {
     if !matches!(target.scheme(), "http" | "https")
         || !target.username().is_empty()
         || target.password().is_some()
@@ -411,8 +439,12 @@ fn request(s: &Settings, policy: &Policy, url: &str) -> Result<(Command, String)
     ] {
         c.env_remove(key).env_remove(key.to_ascii_lowercase());
     }
-    let proxy = policy.for_scheme(target.scheme());
-    c.args(["--proxy", proxy, "--noproxy", &policy.exclusions()]);
+    c.args([
+        "--proxy",
+        proxy,
+        "--noproxy",
+        if proxy.is_empty() { "*" } else { "" },
+    ]);
     let mut config = String::new();
     if s.mode == Mode::Http
         && !proxy.is_empty()
@@ -421,7 +453,7 @@ fn request(s: &Settings, policy: &Policy, url: &str) -> Result<(Command, String)
         config = auth(&s.username, &password)?;
     }
     // Redirect destinations and POST endpoints can include sensitive query values.
-    config.push_str(&format!("url = {}\n", quoted(url)?));
+    config.push_str(&format!("url = {}\n", quoted(target.as_str())?));
     c.args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -468,7 +500,8 @@ pub fn start_json_post(
     seconds: u32,
 ) -> Result<Child, String> {
     let s = read(home)?;
-    let (mut cmd, mut config) = request(&s, &s.resolve()?, url)?;
+    let target = Url::parse(url).map_err(|_| "无效的网络地址 / Invalid network URL")?;
+    let (mut cmd, mut config) = request(&s, s.resolve()?.proxy_for(&target), &target)?;
     if !body.starts_with('{') {
         return Err("无效的 JSON 请求 / Invalid JSON object".into());
     }
@@ -521,51 +554,69 @@ fn transfer_with_policy(
     seconds: u32,
     policy: Policy,
 ) -> Result<(), String> {
-    let (mut c, config) = request(s, &policy, url)?;
-    let proxy = !policy
-        .for_scheme(if url.starts_with("http:") {
-            "http"
+    // Resolve routes for the actual host of each redirect, using one frozen
+    // policy and time budget. Keep signed URLs on private pipes in both
+    // directions. curl resolves relative Location headers for redirect_url.
+    let started = Instant::now();
+    let mut target = Url::parse(url).map_err(|_| "无效的网络地址 / Invalid network URL")?;
+    for hop in 0..=8 {
+        let remaining = Duration::from_secs(seconds.into()).saturating_sub(started.elapsed());
+        let proxy = policy.proxy_for(&target);
+        // curl rounds to milliseconds and interprets zero as unbounded.
+        if remaining.as_millis() == 0 {
+            return Err(diagnose(28, "", !proxy.is_empty()).into());
+        }
+        let (mut c, config) = request(s, proxy, &target)?;
+        c.args([
+            "--fail",
+            "--proto",
+            if cfg!(test) { "=https,http" } else { "=https" },
+            "--connect-timeout",
+            "12",
+            "--max-time",
+            &format!("{:.3}", remaining.as_secs_f64()),
+            "--max-filesize",
+            &max_size.to_string(),
+            "--write-out",
+            &format!("{hop} %{{http_code}} %{{http_connect}}\n%{{redirect_url}}"),
+            "--output",
+        ])
+        .arg(out);
+        let mut send = || start(&mut c, &config)?.wait_with_output().map_err(io);
+        #[cfg(windows)]
+        let response = if hop == 0 && url == crate::MANIFEST {
+            revocation::first_hop(s, proxy, &mut send, revocation::head)?
         } else {
-            "https"
-        })
-        .is_empty();
-    c.args([
-        "--fail",
-        "--location",
-        "--max-redirs",
-        "8",
-        "--proto",
-        if cfg!(test) { "=https,http" } else { "=https" },
-        "--connect-timeout",
-        "12",
-        "--max-time",
-        &seconds.to_string(),
-        "--max-filesize",
-        &max_size.to_string(),
-        "--write-out",
-        "%{num_redirects} %{http_code} %{http_connect}",
-        "--output",
-    ])
-    .arg(out);
-    let mut send = || start(&mut c, &config)?.wait_with_output().map_err(io);
-    #[cfg(windows)]
-    let response = if url == crate::MANIFEST {
-        revocation::first_hop(s, &policy.https, &mut send, revocation::head)?
-    } else {
-        send()?
-    };
-    #[cfg(not(windows))]
-    let response = send()?;
-    check_output(url, proxy, &response)?;
-    if out.metadata().map_err(io)?.len() > max_size {
-        return Err(diagnose(63, "", proxy).into());
+            send()?
+        };
+        #[cfg(not(windows))]
+        let response = send()?;
+        match check_output(url, target.as_str(), !proxy.is_empty(), &response)? {
+            Some(next) => {
+                // A 3xx body never becomes a downloaded update.
+                let _ = fs::remove_file(out);
+                target = next;
+            }
+            None => {
+                if out.metadata().map_err(io)?.len() > max_size {
+                    return Err(diagnose(63, "", !proxy.is_empty()).into());
+                }
+                return Ok(());
+            }
+        }
     }
-    Ok(())
+    Err("更新重定向次数过多 / Too many update redirects".into())
 }
 
-fn check_output(url: &str, proxy: bool, response: &std::process::Output) -> Result<(), String> {
+fn check_output(
+    url: &str,
+    target: &str,
+    proxy: bool,
+    response: &std::process::Output,
+) -> Result<Option<Url>, String> {
     verify_response(
         url,
+        target,
         proxy,
         response.status.code().unwrap_or(-1),
         &String::from_utf8_lossy(&response.stdout),
@@ -577,12 +628,14 @@ fn check_output(url: &str, proxy: bool, response: &std::process::Output) -> Resu
 // unsuccessful TLS handshake. Never copy raw curl diagnostics into the UI.
 fn verify_response(
     url: &str,
+    target: &str,
     proxy: bool,
     code: i32,
     stats: &str,
     err: &str,
-) -> Result<(), String> {
-    let mut fields = stats.split_whitespace();
+) -> Result<Option<Url>, String> {
+    let (summary, location) = stats.split_once('\n').unwrap_or((stats, ""));
+    let mut fields = summary.split_whitespace();
     let hops = fields
         .next()
         .and_then(|n| n.parse::<u32>().ok())
@@ -590,9 +643,23 @@ fn verify_response(
     let valid_code = |s: &&str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
     let status = fields.next().filter(valid_code).unwrap_or("000");
     let tunnel = fields.next().filter(valid_code).unwrap_or("000");
+    if code == 0 && matches!(status, "301" | "302" | "303" | "307" | "308") {
+        return Url::parse(location)
+            .ok()
+            .filter(|next| {
+                next.scheme() == "https"
+                    && next.username().is_empty()
+                    && next.password().is_none()
+                    && !location.chars().any(char::is_control)
+            })
+            .map(Some)
+            .ok_or_else(|| "更新重定向地址无效 / Invalid HTTPS update redirect".into());
+    }
     if code != 0 || status != "200" {
         let reason = if status == "407" || tunnel == "407" {
             "代理认证失败 (407) / Proxy authentication failed"
+        } else if proxy && !matches!(tunnel, "000" | "200") {
+            "代理未建立隧道，请核对目标访问策略 / Proxy CONNECT refused"
         } else {
             diagnose(code, err, proxy)
         };
@@ -608,18 +675,26 @@ fn verify_response(
         } else {
             "初始连接 / Initial request".to_owned()
         };
-        // Never propagate curl stderr: it may contain a signed redirect URL.
-        let route = match (proxy, tunnel) {
-            (true, "200") => " · CONNECT 200",
-            (true, "000") => " · 未观察到代理隧道 / No CONNECT",
-            (false, _) => " · 直连 / Direct",
+        // Only identify public delivery hosts. Neither arbitrary redirect
+        // hosts, paths, query strings nor proxy details belong in the log.
+        let host = match Url::parse(target).ok().as_ref().and_then(Url::host_str) {
+            Some("github.com") => " · github.com",
+            Some("release-assets.githubusercontent.com") => {
+                " · release-assets.githubusercontent.com"
+            }
+            Some("objects.githubusercontent.com") => " · objects.githubusercontent.com",
             _ => "",
         };
+        let route = match (proxy, tunnel) {
+            (true, "000") => "未观察到代理隧道 / No CONNECT".to_owned(),
+            (true, _) => format!("CONNECT {tunnel}"),
+            (false, _) => "直连 / Direct".to_owned(),
+        };
         return Err(format!(
-            "{resource} · {phase}{route} · {reason} (curl {code}, HTTP {status})"
+            "{resource} · {phase}{host} · {route} · {reason} (curl {code}, HTTP {status})"
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn download(dir: &Path, url: &str, out: &Path, max: u64) -> Result<(), String> {
@@ -799,7 +874,7 @@ mod tests {
             "*.internal.test;<local>;127.0.0.1",
         )
         .unwrap();
-        assert_eq!(proxy.bypass, "internal.test,127.0.0.1");
+        assert_eq!(proxy.bypass, "*.internal.test,127.0.0.1");
         transfer_with_policy(&s, "http://example.invalid/probe", &out, 128, 3, proxy).unwrap();
         assert!(
             server
@@ -823,6 +898,138 @@ mod tests {
     #[test]
     fn windows_system_policy_can_be_read_without_modifying_it() {
         assert!(system::current().is_ok());
+    }
+
+    #[test]
+    fn system_route_does_not_bypass_unlisted_hosts() {
+        let temp = crate::scratch(&std::env::temp_dir()).unwrap();
+        let setting = Settings {
+            mode: Mode::System,
+            ..Default::default()
+        };
+        for (exceptions, host) in [
+            ("*.example.invalid", "example.invalid"),
+            ("example.invalid", "release-assets.example.invalid"),
+        ] {
+            let (address, proxy) = serve(
+                "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                0,
+            );
+            let policy = system::parse(&address, exceptions).unwrap();
+            let error = transfer_with_policy(
+                &setting,
+                &format!("https://{host}/archive"),
+                &temp.0.join("out"),
+                1024,
+                3,
+                policy,
+            )
+            .unwrap_err();
+            assert!(error.contains("407"), "{error}");
+            assert!(
+                proxy
+                    .join()
+                    .unwrap()
+                    .starts_with(&format!("CONNECT {host}:443 "))
+            );
+        }
+    }
+
+    #[test]
+    fn redirects_reresolve_exclusions_and_hide_signed_urls() {
+        let home = crate::scratch(&std::env::temp_dir()).unwrap();
+        let (proxy, requests) = serve(
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            0,
+        );
+        let (url, origin) = serve(
+            "HTTP/1.1 302 Found\r\nLocation: https://release-assets.githubusercontent.com/archive?redacted-token\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+            0,
+        );
+        // The exact Windows exception must not also match the asset subdomain.
+        let policy = system::parse(
+            &format!("http=127.0.0.1:1;https={proxy}"),
+            "githubusercontent.com",
+        )
+        .unwrap();
+        let settings = Settings {
+            mode: Mode::System,
+            ..Default::default()
+        };
+        let output = home.0.join("out");
+        let error = transfer_with_policy(&settings, &url, &output, 1024, 5, policy).unwrap_err();
+        assert!(
+            error.contains("Redirect 1") && error.contains("407"),
+            "{error}"
+        );
+        assert!(error.contains("release-assets.githubusercontent.com"));
+        assert!(
+            !error.contains("redacted-token")
+                && !error.contains("/archive")
+                && !error.contains(&proxy)
+        );
+        assert!(origin.join().unwrap().starts_with("GET / "));
+        assert!(
+            requests
+                .join()
+                .unwrap()
+                .starts_with("CONNECT release-assets.githubusercontent.com:443 ")
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn redirect_requires_success_and_an_https_location_without_credentials() {
+        for next in [
+            "http://example.invalid/",
+            "https://user:secret@example.invalid/",
+            "file:///private",
+            "",
+        ] {
+            let error = verify_response(
+                crate::MANIFEST,
+                crate::MANIFEST,
+                false,
+                0,
+                &format!("0 302 000\n{next}"),
+                "",
+            )
+            .unwrap_err();
+            assert!(error.contains("重定向") && !error.contains("secret"));
+        }
+        let status = "0 302 200\nhttps://example.invalid/?secret";
+        let error = verify_response(
+            crate::MANIFEST,
+            crate::MANIFEST,
+            true,
+            60,
+            status,
+            "untrusted",
+        )
+        .unwrap_err();
+        assert!(error.contains("curl 60") && !error.contains("secret"));
+    }
+
+    #[test]
+    fn system_route_honours_only_matching_bypass_exceptions() {
+        let policy = system::parse(
+            "https=proxy.invalid:1234",
+            "GITHUB.COM;*.GitHubUserContent.com",
+        )
+        .unwrap();
+        for (host, direct) in [
+            ("github.com", true),
+            ("github.com.", true),
+            ("www.github.com", false),
+            ("release-assets.githubusercontent.com", true),
+            ("githubusercontent.com", false),
+            ("notgithubusercontent.com", false),
+            ("[::1]", true),
+            ("127.1.2.3", true),
+        ] {
+            let url = Url::parse(&format!("https://{host}/")).unwrap();
+            assert_eq!(policy.proxy_for(&url).is_empty(), direct, "{host}");
+        }
     }
 
     #[test]
@@ -861,12 +1068,8 @@ mod tests {
         let environment = child_proxy_env(&temp.0).unwrap();
         assert!(!environment.values().any(|v| v.contains(private)));
         let s = Settings::default();
-        let (c, config) = request(
-            &s,
-            &s.resolve().unwrap(),
-            "https://example.invalid/?private-fixture",
-        )
-        .unwrap();
+        let url = Url::parse("https://example.invalid/?private-fixture").unwrap();
+        let (c, config) = request(&s, s.resolve().unwrap().proxy_for(&url), &url).unwrap();
         assert!(config.contains(private));
         assert!(!format!("{c:?}").contains(private));
         assert_eq!(c.get_args().next().unwrap(), "-q");
@@ -963,14 +1166,18 @@ mod tests {
             for code in ["0x80092012", "0x80092013", "0x80092010", "0x800b0109"] {
                 let diagnostic =
                     format!("schannel: {code} https://private.invalid/path?signed=secret");
-                let error = verify_response(url, true, 35, stats, &diagnostic).unwrap_err();
+                let error = verify_response(url, url, true, 35, stats, &diagnostic).unwrap_err();
                 assert!(error.contains(label) && error.contains("curl 35"));
                 assert_eq!(error.contains("重定向"), stats.starts_with('2'));
                 assert!(!error.contains("private.invalid") && !error.contains("secret"));
             }
         }
-        assert!(verify_response(crate::MANIFEST, true, 0, "1 000 200", "").is_err());
-        assert!(verify_response(crate::MANIFEST, true, 0, "1 200 200", "").is_ok());
+        assert!(
+            verify_response(crate::MANIFEST, crate::MANIFEST, true, 0, "1 000 200", "").is_err()
+        );
+        assert!(
+            verify_response(crate::MANIFEST, crate::MANIFEST, true, 0, "1 200 200", "").is_ok()
+        );
     }
 
     #[test]

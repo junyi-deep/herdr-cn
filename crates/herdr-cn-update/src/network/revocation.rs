@@ -114,7 +114,13 @@ fn route(s: &super::Settings, proxy: &str, response: &std::process::Output) -> O
     if !error.contains("schannel") || !super::unknown_revocation(&error) || super::revoked(&error) {
         return None;
     }
-    match response.stdout.as_slice() {
+    // The second write-out line must be empty on a first-hop TLS failure.
+    let stats = &response.stdout;
+    match stats
+        .strip_suffix(b"\r\n")
+        .or_else(|| stats.strip_suffix(b"\n"))
+        .unwrap_or(stats)
+    {
         b"0 000 000" if proxy.is_empty() => Some(String::new()),
         b"0 000 200"
             if !proxy.is_empty()
@@ -158,7 +164,7 @@ pub(super) fn first_hop(
     let outcome = match check_chain(&server) {
         Ok(200 | 301 | 302 | 303 | 307 | 308) => {
             let second = send()?;
-            super::check_output(crate::MANIFEST, !proxy.is_empty(), &second)
+            super::check_output(crate::MANIFEST, crate::MANIFEST, !proxy.is_empty(), &second)
                 .map_err(|e| format!("{e} · WinHTTP 首跳通过，curl 复核失败 / Recheck failed"))?;
             return Ok(second);
         }
@@ -166,7 +172,7 @@ pub(super) fn first_hop(
         Err(e) => format!("Win32 {}", e.raw_os_error().unwrap_or_default()),
     };
     // Never turn the independent check into an authoritative result.
-    super::check_output(crate::MANIFEST, !proxy.is_empty(), &first)
+    super::check_output(crate::MANIFEST, crate::MANIFEST, !proxy.is_empty(), &first)
         .map_err(|e| format!("{e} · WinHTTP {outcome}"))?;
     Ok(first)
 }
@@ -235,6 +241,38 @@ mod tests {
                 assert_eq!(result.is_ok(), head == 302 && curl == 0);
             }
         }
+    }
+
+    #[test]
+    fn same_route_recheck_can_return_a_verified_https_redirect() {
+        let proxy = "http://127.0.0.1:7890";
+        let mut calls = 0;
+        let result = first_hop(
+            &Default::default(),
+            proxy,
+            || {
+                calls += 1;
+                Ok(if calls == 1 {
+                    reply(35, "0 000 200\r\n", "0x80092012")
+                } else {
+                    reply(0, "0 302 200\r\nhttps://github.com/example", "")
+                })
+            },
+            |server| {
+                assert_eq!(server, "127.0.0.1:7890");
+                Ok(302)
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        assert!(
+            route(
+                &Default::default(),
+                proxy,
+                &reply(35, "0 000 200\nhttps://github.com/example", "0x80092012")
+            )
+            .is_none()
+        );
     }
 
     #[test]

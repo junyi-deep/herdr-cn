@@ -5,6 +5,8 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { cn, checking, props, closeOverlay, run, theme, settings, spaces } from "herdr";
 import { language } from "./locale.js";
 import { row, column, text, label, button, fields, dialogSurface } from "./controls.js";
+import { initSearch } from "./search-picker.js";
+import { readEntry } from "./workspaces.js";
 import { sessions } from "./sessions.js";
 import { forms } from "./forms.js";
 import { activity } from "./activity.js";
@@ -62,6 +64,7 @@ export default class Workbench extends View {
     }
     this.layoutDialog = this.options.overlay && this.page==="layout-edit";
     if (this.layoutDialog && !checking()) this.initLayoutEditor();
+    if (this.page==="create" || this.page==="team" || this.docked) initSearch(this,cx);
     if (this.page === "create") {
       this.permission = "collaboration";
       this.entry = fields({query:"",name:""},[],{query:l("Search team templates"),name:l("Team name")});
@@ -74,7 +77,7 @@ export default class Workbench extends View {
       this.entry.name.ref.on("submit",(_e,cx) => { this.create();cx.notify(); });
       // The workspace restores pane focus after mounting the mod.
       if (!checking()) cx.timer.after(60,() => {
-        if (this.view?.active && this.choice===undefined && !this.entry.query.active)
+        if (this.view?.active && !this.menu && this.choice===undefined && !this.entry.query.active)
           this.entry.query.ref.focus();
       });
     }
@@ -119,6 +122,7 @@ export default class Workbench extends View {
     const opt = this.options;
     this.view = views.find(v => this.docked ? v.active && v.page==="team" :
       v.space===opt.space && v.page===this.page && (v.id || "")===(opt.team || ""));
+    if (this.page==="create") readEntry(this);
     if (this.page==="team" && (!this.view || this.view.project !== this.scope.project)) {
       this.cache = this.current = null;
       this.data = {crews:[]};
@@ -293,7 +297,7 @@ export default class Workbench extends View {
             ["up","down","escape"].includes(e.key) && this.mentionAtCaret())
           return this.mentionMove(e.key,cx);
         if (e.key==="escape") this.back();
-        else if (this.entry && this.choice===undefined && ["up","down"].includes(e.key)) {
+        else if (this.entry && !this.menu && this.choice===undefined && ["up","down"].includes(e.key)) {
           this.cursor = Math.max(0,Math.min(this.results().length,this.cursor+(e.key==="up"?-1:1)));
           this.resultsScroll.scroll_to_item(this.cursor);
         } else return;

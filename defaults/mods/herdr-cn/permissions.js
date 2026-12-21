@@ -2,6 +2,7 @@ import { cn, run } from "herdr";
 import { svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { row, column, text, label, button, values, actions as footer } from "./controls.js";
+import { creationOrigin } from "./workspaces.js";
 import { picker } from "./members.js";
 
 const levels = {
@@ -191,7 +192,7 @@ export const permissions = {
     if (r.op==="team_create") {
       const template = r.template && this.data.crews.find(c => c.id===r.template.id);
       return this.permission==="full" && this.entry.name.ref.value().trim()===r.name && this.choice!==undefined &&
-        (!this.view.project || this.view.project===r.project) && JSON.stringify(template)===JSON.stringify(r.template);
+        creationOrigin(this)===pane && JSON.stringify(template)===JSON.stringify(r.template);
     }
     const team = this.data.team;
     if (team?.id!==r.id) return false;
