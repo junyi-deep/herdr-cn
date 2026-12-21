@@ -19,4 +19,4 @@ url = "2"
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Foundation", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Networking_WinHttp"] }

@@ -60,7 +60,9 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 ### Windows 企业证书与吊销排障
 
-清单首跳发生 Schannel 吊销状态未知或离线错误，而且尚未收到 HTTP 响应时，应用只在能确认使用同一线路的情况下进行一次 [WinHTTP 吊销检查](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)。它对同一清单发送 HEAD，禁用重定向、身份验证和 Cookie。成功后只允许原 curl 请求按相同参数再验证一次。WinHTTP 不提供更新内容，也不保证能修复缺失的吊销信息。需要手动代理凭据、无法确认代理隧道、已吊销、信任链失败、重定向和归档失败均不触发此复核。
+旧版提示“WinHTTP 首跳通过，curl 复核失败”表示 HEAD 探测拿到了 HTTP 响应，但随后 curl 仍未能下载清单。看到 `CONNECT 200` 和 `HTTP 000` 同时出现，说明已建立代理隧道，目标 HTTPS 请求没有返回有效 HTTP 状态。按[微软错误码表](https://learn.microsoft.com/en-us/windows/win32/com/com-error-codes-4)，`0x80092012` 只能确定吊销状态无法核验，不能据此断言吊销服务离线或证书已吊销。
+
+清单、更新归档及其已知 GitHub 分发主机的 HTTPS 请求出现 Schannel 吊销状态未知或离线错误，且未收到 HTTP 响应时，更新器在确认同一路由后可发起一次 [WinHTTP GET](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)。此请求启用吊销检查，禁用自动重定向、认证和 Cookie。使用实际连接的对端证书执行[完整链吊销检查](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-certgetcertificatechain)和 [SSL 主机名策略检查](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-certverifycertificatechainpolicy)。两项均成功才可使用响应。需要代理凭据、代理隧道无法确认、已吊销、主机名或信任链错误均不会触发此请求。此流程无法补齐企业证书缺少的吊销信息。
 
 在受影响账户下，将 [diagnose-update.ps1](../scripts/diagnose-update.ps1) 保存到本地并按组织策略运行。无需管理员权限。也可以用 `-ProfileDir` 指定独立的 Herdr 数据目录。
 
@@ -69,7 +71,13 @@ powershell.exe -NoProfile -File .\diagnose-update.ps1
 powershell.exe -NoProfile -File .\diagnose-update.ps1 -AssetHost
 ```
 
-第一条命令按已保存配置检查 GitHub 清单首跳，第二条仅检查 `release-assets.githubusercontent.com` 的 TLS 握手。两次探测都不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+第一条命令按已保存配置检查 GitHub 清单首跳，第二条仅检查 `release-assets.githubusercontent.com` 的 TLS 握手。两次探测都不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。系统 TLS 校验通过后，`EntireChain online` 单独报告同一对端的全链在线吊销复核结果。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+
+在 Windows x64 上可用以下联网测试强制覆盖 WinHTTP 路径。测试只模拟 curl 返回的错误，实际连接公开主机，逐跳验证 TLS，下载并核对清单签名和完整归档哈希，不执行安装。
+
+```powershell
+cargo test --locked --manifest-path crates/herdr-cn-update/Cargo.toml strict_public_update_get -- --ignored
+```
 
 开发回归使用 Python 3.11+ 和 OpenSSL 3+。在仓库根目录构建探针，随后运行隔离检查。默认仅连接临时本机代理和不受信任的测试端点。追加 `--live` 会联网直连和经代理分别下载完整的公开版本，再对清单和归档逐跳注入无效证书。脚本只允许预期的两个公开主机，GitHub 调整重定向顺序或跳数时须先复核测试期望。
 
@@ -78,7 +86,7 @@ cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example
 python3 scripts/check-update-tls.py crates/herdr-cn-update/target/debug/examples/probe
 ```
 
-更新程序固定使用 `System32\curl.exe`，忽略用户 curl 配置、进程代理和环境 CA 覆盖。使用 [Schannel 的系统信任策略](https://curl.se/docs/sslcerts.html)，保留主机名、证书链、吊销和独立的更新签名检查。旧版自定义 CA 和关闭校验字段会被忽略。程序不把失败连接提供的证书加入信任库，也不导入新的根。
+更新程序默认使用 `System32\curl.exe`，忽略用户 curl 配置、进程代理和环境 CA 覆盖。使用 [Schannel 的系统信任策略](https://curl.se/docs/sslcerts.html)，保留主机名、证书链、吊销和独立的更新签名检查。旧版自定义 CA 和关闭校验字段会被忽略。程序不把失败连接提供的证书加入信任库，也不导入新的根。
 
 `curl 35` 表示 TLS 握手失败，`HTTP 000` 表示该次请求没有收到有效 HTTP 状态码。先看错误中的清单或归档、初始连接或重定向阶段和具体 Windows 错误。[微软的证书链状态说明](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_policy_status)可用于区分以下情况。
 

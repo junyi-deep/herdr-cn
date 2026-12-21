@@ -17,7 +17,7 @@ try {
     }
     if ([string]::IsNullOrWhiteSpace($ProfileDir)) { throw 'Missing profile' }
     $ProfileDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileDir)
-    if (-not ('HerdrUpdateProbeV2' -as [type])) {
+    if (-not ('HerdrUpdateProbeV3' -as [type])) {
         $options = @{}
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             $options.ReferencedAssemblies = @('System.Runtime.Serialization.dll', 'System.Xml.dll')
@@ -37,7 +37,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 
-public static class HerdrUpdateProbeV2 {
+public static class HerdrUpdateProbeV3 {
     const string Manifest = "/junyi-deep/herdr-cn/releases/latest/download/latest.json";
 
     [DataContract] class Profile {
@@ -145,10 +145,7 @@ public static class HerdrUpdateProbeV2 {
         return false;
     }
 
-    static bool Verify(X509Chain chain, SslPolicyErrors errors, StringBuilder log) {
-        log.AppendLine("TLS policy errors=" + errors);
-        if (chain == null || chain.ChainElements.Count == 0) return false;
-        bool ok = errors == SslPolicyErrors.None && chain.ChainStatus.Length == 0;
+    static void Describe(X509Chain chain, StringBuilder log) {
         int i = 0;
         foreach (var item in chain.ChainElements) {
             var ext = item.Certificate.Extensions;
@@ -158,7 +155,29 @@ public static class HerdrUpdateProbeV2 {
             foreach (var state in item.ChainElementStatus) log.Append(state.Status + " ");
             log.AppendLine();
         }
-        return ok;
+    }
+
+    static bool Verify(X509Chain chain, SslPolicyErrors errors, StringBuilder log) {
+        log.AppendLine("TLS policy errors=" + errors);
+        if (chain == null || chain.ChainElements.Count == 0) return false;
+        Describe(chain, log);
+        if (errors != SslPolicyErrors.None || chain.ChainStatus.Length != 0) return false;
+        // Check the same peer with explicit whole-chain online revocation.
+        // ExtraStore supplies intermediates, never additional trusted roots.
+        using (var full = new X509Chain()) {
+            var policy = full.ChainPolicy;
+            policy.RevocationMode = X509RevocationMode.Online;
+            policy.RevocationFlag = X509RevocationFlag.EntireChain;
+            policy.VerificationFlags = X509VerificationFlags.NoFlag;
+            policy.UrlRetrievalTimeout = TimeSpan.FromSeconds(12);
+            policy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.1"));
+            for (int i = 1; i < chain.ChainElements.Count; i++)
+                policy.ExtraStore.Add(chain.ChainElements[i].Certificate);
+            bool ok = full.Build(chain.ChainElements[0].Certificate);
+            log.AppendLine("EntireChain online=" + ok);
+            Describe(full, log);
+            return ok && full.ChainStatus.Length == 0 && full.ChainElements.Count > 0;
+        }
     }
 
     static int Status(Stream stream, string request, bool tunnel) {
@@ -233,7 +252,7 @@ public static class HerdrUpdateProbeV2 {
 '@
     }
     $report = New-Object System.Text.StringBuilder
-    $result = [HerdrUpdateProbeV2]::Run($ProfileDir, $report, $AssetHost.IsPresent)
+    $result = [HerdrUpdateProbeV3]::Run($ProfileDir, $report, $AssetHost.IsPresent)
     Write-Output $report.ToString().TrimEnd()
     exit $result
 } catch {

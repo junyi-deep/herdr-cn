@@ -4,6 +4,8 @@ Build with cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.tom
 then run python3 scripts/check-update-tls.py PATH_TO_PROBE [--live].
 The default checks only a local untrusted TLS peer. --live also downloads the
 public signed release twice and fails each individual TLS hop in turn.
+On Windows --live --winhttp also runs the native recovery GET through a
+fresh tunnel. It injects only the curl error, never a certificate verdict.
 Requires Python 3.11+ and OpenSSL 3+. Never installs certificates or uses a
 real profile. Only public host names and test stages are printed.
 """
@@ -118,17 +120,48 @@ def exercise(probe, folder, peer, reject):
     print(f"Rejected untrusted TLS peer · {resource} · {phase} · {host}")
 
 
+def winhttp(peer, reject):
+    with Proxy(("127.0.0.1", 0), Tunnel) as proxy:
+        proxy.hosts, proxy.peer, proxy.reject, proxy.failed = [], peer, reject, False
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            env = dict(os.environ, HERDR_CN_TEST_CONNECT_PORT=str(proxy.server_address[1]))
+            result = subprocess.run([
+                "cargo", "test", "--locked", "--manifest-path", "crates/herdr-cn-update/Cargo.toml",
+                "--lib", "strict_public_update_get", "--", "--ignored", "--nocapture",
+            ], capture_output=True, env=env, timeout=420)
+        finally:
+            proxy.shutdown()
+    check(not proxy.failed, "Unexpected WinHTTP proxy request or retry")
+    if reject is None:
+        check(result.returncode == 0 and b"1 passed" in result.stdout,
+              "WinHTTP signed update via CONNECT failed")
+        print("Verified WinHTTP manifest and full archive through HTTP CONNECT")
+    else:
+        check(result.returncode != 0 and b"WinHTTP GET" in result.stderr and
+              any(code in result.stderr for code in (b"12175", b"12045", b"trust 0x")),
+              "WinHTTP did not reject the untrusted peer as expected")
+        print("WinHTTP rejected the untrusted TLS peer through HTTP CONNECT")
+    check(proxy.hosts == [host for host, *_ in STAGES[:reject]], "Unexpected WinHTTP route")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("probe", type=Path)
     ap.add_argument("--live", action="store_true", help="Allow verified GitHub release downloads")
+    ap.add_argument("--winhttp", action="store_true", help="Exercise Windows native recovery requests")
     args = ap.parse_args()
+    if args.winhttp and (os.name != "nt" or not args.live):
+        ap.error("--winhttp requires Windows and --live")
     probe = args.probe.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="herdr-tls-") as tmp:
         folder = Path(tmp)
         peer = untrusted_peer(folder)
         exercise(probe, folder, peer, 1)
         if args.live:
+            if args.winhttp:
+                winhttp(peer, 1)
+                winhttp(peer, None)
             check(subprocess.run([probe], capture_output=True, timeout=180).returncode == 0,
                   "Signed direct update failed")
             print("Verified manifest and archive directly")

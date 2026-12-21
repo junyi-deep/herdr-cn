@@ -13,8 +13,12 @@ use std::{
 use url::Url;
 
 #[cfg(windows)]
+mod chain;
+#[cfg(any(windows, test))]
 mod revocation;
 mod system;
+#[cfg(windows)]
+mod winhttp;
 
 const KEYCHAIN: &str = "无法使用系统凭据库，请重新保存代理密码 / Cannot access system credential store; save the proxy password again";
 const INVALID: &str = "代理地址应为 http://主机:端口，认证信息请另填 / Enter an HTTP proxy host and port without credentials";
@@ -302,11 +306,74 @@ fn revoked(e: &str) -> bool {
     .any(|m| e.contains(m))
 }
 
+// Mixed diagnostics must never turn a terminal trust error into a retry.
+fn chain_error(e: &str) -> Option<&'static str> {
+    let any = |markers: &[&str]| markers.iter().any(|m| e.contains(m));
+    if revoked(e) {
+        return Some(
+            "证书已被吊销，请停止连接并联系管理员更换证书 / Certificate revoked. Stop and contact your administrator",
+        );
+    }
+    if any(&[
+        "0x800b0109",
+        "0x80090325",
+        "cert_e_untrustedroot",
+        "sec_e_untrusted_root",
+        "cert_trust_is_untrusted_root",
+        "self signed",
+        "self-signed",
+    ]) {
+        return Some(
+            "证书根不受信任，请管理员核验并部署已批准的根 CA / Untrusted root. Ask your administrator to verify and deploy the approved root CA",
+        );
+    }
+    if any(&[
+        "0x800b010a",
+        "cert_e_chaining",
+        "cert_trust_is_partial_chain",
+        "partial chain",
+    ]) {
+        return Some(
+            "证书链不完整，请管理员核对中间 CA 和服务端证书链 / Incomplete certificate chain. Check intermediate CAs",
+        );
+    }
+    if any(&["issuer", "unable to verify the first certificate"]) {
+        return Some(
+            "无法建立可信证书链，请管理员核对服务端中间证书和系统可信根 / Cannot build a trusted chain. Check intermediates and managed roots",
+        );
+    }
+    if any(&[
+        "0x800b010f",
+        "0x80090322",
+        "cert_e_cn_no_match",
+        "sec_e_wrong_principal",
+        "hostname mismatch",
+        "does not match",
+        "no alternative certificate",
+    ]) {
+        return Some("证书与目标主机名不匹配 / TLS hostname mismatch");
+    }
+    if any(&[
+        "0x800b0101",
+        "0x80090328",
+        "cert_e_expired",
+        "cert_trust_is_not_time_valid",
+        "certificate has expired",
+        "certificate is not yet valid",
+        "sec_e_cert_expired",
+    ]) {
+        return Some(
+            "证书已过期或尚未生效，请核对系统时间和证书有效期 / Check system time and certificate validity",
+        );
+    }
+    None
+}
+
 fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
     let e = err.to_ascii_lowercase();
     let any = |markers: &[&str]| markers.iter().any(|m| e.contains(m));
-    if revoked(&e) {
-        return "证书已被吊销，请停止连接并联系管理员更换证书 / Certificate revoked. Stop and contact your administrator";
+    if let Some(reason) = chain_error(&e) {
+        return reason;
     }
     if any(&[
         "0x80092013",
@@ -325,50 +392,6 @@ fn diagnose(code: i32, err: &str, proxy: bool) -> &'static str {
         "certificate status unknown",
     ]) {
         return "无法确认吊销状态，请管理员检查证书吊销信息和 CRL/OCSP / Cannot verify certificate revocation";
-    }
-    if any(&[
-        "0x800b0109",
-        "0x80090325",
-        "cert_e_untrustedroot",
-        "sec_e_untrusted_root",
-        "cert_trust_is_untrusted_root",
-        "self signed",
-        "self-signed",
-    ]) {
-        return "证书根不受信任，请管理员核验并部署已批准的根 CA / Untrusted root. Ask your administrator to verify and deploy the approved root CA";
-    }
-    if any(&[
-        "0x800b010a",
-        "cert_e_chaining",
-        "cert_trust_is_partial_chain",
-        "partial chain",
-    ]) {
-        return "证书链不完整，请管理员核对中间 CA 和服务端证书链 / Incomplete certificate chain. Check intermediate CAs";
-    }
-    if any(&["issuer", "unable to verify the first certificate"]) {
-        return "无法建立可信证书链，请管理员核对服务端中间证书和系统可信根 / Cannot build a trusted chain. Check intermediates and managed roots";
-    }
-    if any(&[
-        "0x800b010f",
-        "0x80090322",
-        "cert_e_cn_no_match",
-        "sec_e_wrong_principal",
-        "hostname mismatch",
-        "does not match",
-        "no alternative certificate",
-    ]) {
-        return "证书与目标主机名不匹配 / TLS hostname mismatch";
-    }
-    if any(&[
-        "0x800b0101",
-        "0x80090328",
-        "cert_e_expired",
-        "cert_trust_is_not_time_valid",
-        "certificate has expired",
-        "certificate is not yet valid",
-        "sec_e_cert_expired",
-    ]) {
-        return "证书已过期或尚未生效，请核对系统时间和证书有效期 / Check system time and certificate validity";
     }
     if any(&[
         "proxy authentication required",
@@ -582,16 +605,21 @@ fn transfer_with_policy(
             "--output",
         ])
         .arg(out);
-        let mut send = || start(&mut c, &config)?.wait_with_output().map_err(io);
+        let response = start(&mut c, &config)?.wait_with_output().map_err(io)?;
         #[cfg(windows)]
-        let response = if hop == 0 && url == crate::MANIFEST {
-            revocation::first_hop(s, proxy, &mut send, revocation::head)?
-        } else {
-            send()?
-        };
+        let next = revocation::Hop {
+            origin: url,
+            target: &target,
+            proxy,
+            index: hop,
+            out,
+            limit: max_size,
+            deadline: started + Duration::from_secs(seconds.into()),
+        }
+        .finish(s, &response, winhttp::get)?;
         #[cfg(not(windows))]
-        let response = send()?;
-        match check_output(url, target.as_str(), !proxy.is_empty(), &response)? {
+        let next = check_output(url, target.as_str(), !proxy.is_empty(), &response)?;
+        match next {
             Some(next) => {
                 // A 3xx body never becomes a downloaded update.
                 let _ = fs::remove_file(out);
@@ -606,6 +634,17 @@ fn transfer_with_policy(
         }
     }
     Err("更新重定向次数过多 / Too many update redirects".into())
+}
+
+fn redirect(next: Option<Url>, location: &str) -> Result<Url, String> {
+    next.filter(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !location.trim().is_empty()
+            && !location.chars().any(char::is_control)
+    })
+    .ok_or_else(|| "更新重定向地址无效 / Invalid HTTPS update redirect".into())
 }
 
 fn check_output(
@@ -644,16 +683,7 @@ fn verify_response(
     let status = fields.next().filter(valid_code).unwrap_or("000");
     let tunnel = fields.next().filter(valid_code).unwrap_or("000");
     if code == 0 && matches!(status, "301" | "302" | "303" | "307" | "308") {
-        return Url::parse(location)
-            .ok()
-            .filter(|next| {
-                next.scheme() == "https"
-                    && next.username().is_empty()
-                    && next.password().is_none()
-                    && !location.chars().any(char::is_control)
-            })
-            .map(Some)
-            .ok_or_else(|| "更新重定向地址无效 / Invalid HTTPS update redirect".into());
+        return redirect(Url::parse(location).ok(), location).map(Some);
     }
     if code != 0 || status != "200" {
         let reason = if status == "407" || tunnel == "407" {

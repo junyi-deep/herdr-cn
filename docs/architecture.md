@@ -16,7 +16,7 @@ Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解�
 
 [应用网络策略](../crates/herdr-cn-update/src/network.rs) 在每次请求或本机启动时解析已有的 `update-network.json`。[系统模式](../crates/herdr-cn-update/src/network/system.rs) 读取当前 Windows 用户分协议的静态代理。更新和可选反馈用系统 curl，只有这些受控请求会按需从凭据库读取手动代理密码，经标准输入发送。仅设置页面可调用代理配置接口。更新清单与归档分别执行 HTTPS 下载、签名与摘要验证，重定向继续使用同一请求的策略。
 
-清单首跳在 Windows 上遇到特定吊销状态错误时，[WinHTTP 复核](../crates/herdr-cn-update/src/network/revocation.rs) 只对固定地址执行同路、无凭据、开启吊销检查的 HEAD。复核成功才允许原 curl 参数重试一次。所有发布数据仍由 curl 获取并独立验签。
+Windows 的清单或归档 GET 出现 Schannel 吊销状态未知或离线错误、且未收到 HTTP 响应时，[逐跳检查](../crates/herdr-cn-update/src/network/revocation.rs) 核对资源、目标、路由和失败阶段。只在已确认的直连或无凭据代理隧道上允许一次独立的 [WinHTTP GET](../crates/herdr-cn-update/src/network/winhttp.rs)。该请求启用吊销校验、关闭自动认证、Cookie 和重定向。[证书检查](../crates/herdr-cn-update/src/network/chain.rs) 从同一请求读取服务器证书，按系统信任策略检查全链吊销、服务器用途和 SSL 主机名。链或策略有任何错误时拒绝使用响应。已验证的重定向和内容仍受原请求的次数、时间、大小、签名和摘要约束。
 
 [本地终端](../src/hc.rs) 与[角色启动](../src/cn/adapter.rs) 通过每次 `terminal.run` 的环境传递无凭据代理变量，包括覆盖旧代理的空值。宿主向 Shell 注册只读回调，扩展 `fetch` 和 Git HTTP(S) 依赖每次读取无凭据策略，保留每跳授权检查。Core 本地 IPC、原始 TCP、WebSocket、远程主机与已运行会话不由此设置改写。
 

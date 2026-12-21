@@ -28,6 +28,28 @@ env:
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
   PYTHONUTF8: "1"
 jobs:
+  # This branch is a validation build only. The signed stable release is
+  # read by the probes, never replaced. No release credentials are used.
+  winhttp-validation:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/winhttp-0.3.3-validation'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Verify a real WinHTTP GET through direct and isolated CONNECT routes
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path crates/herdr-cn-update/Cargo.toml --lib strict_public_update_get -- --ignored --nocapture
+          cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example probe
+          python scripts/check-update-tls.py crates/herdr-cn-update/target/debug/examples/probe.exe --live --winhttp
   pipeline-tests:
     if: ${{ !inputs.sync }}
     runs-on: ubuntu-24.04
@@ -186,6 +208,14 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 5
         run: python packaging/ci_native.py test-pty
+      - name: Upload the verified portable Windows tree for isolated validation
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/winhttp-0.3.3-validation'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: herdr-cn-0.3.3-winhttp-windows-x64-portable
+          path: target/cn-package/verify/
+          if-no-files-found: error
+          retention-days: 7
       - name: Seal unsigned native inputs for a matching tag
         id: seal
         if: >-
