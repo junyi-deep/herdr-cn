@@ -1,6 +1,8 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, hc, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { categoryItem } from "./categories.js";
+import { folderItems } from "./folder-menu.js";
 import { branchItems } from "./team-actions.js";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
@@ -52,20 +54,20 @@ export function formatShortcut(keys, mac) {
 }
 
 export function icon(name, size) {
-  const dir = name === "trash" ? "herdr-cn" : "workspace-chrome";
+  const dir = name === "filter" || name === "expand-all" ? "sheet-side" : name === "trash" ? "herdr-cn" : "workspace-chrome";
   return svg(`mods/${dir}/${name}.svg`).size(size).flex_none();
 }
 
 const herdEnabled = () => Boolean(shared("herd.enabled"));
 
 export class SidebarMenu {
-  constructor(options, cx) {
+  constructor(options, cx, items) {
     this.options = options;
     this.at = 0;
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
-    this.branch = branchItems(options);
+    this.branch = items ?? branchItems(options);
     if (this.branch) return;
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
@@ -75,6 +77,7 @@ export class SidebarMenu {
       });
       return;
     }
+    this.folders = folderItems(options);
     const space = spaces().find(s => s.id === options.space);
     const cwd = space && place(space, panes());
     if (!cwd) return;
@@ -138,6 +141,8 @@ export class SidebarMenu {
     } });
     return [
       command("Rename", "square-pen", "space.rename"),
+      categoryItem(this.options),
+      ...this.folders,
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
@@ -166,6 +171,7 @@ export class SidebarMenu {
       }
       if (e.key === "escape") {
         if (this.colors) { this.colors = false; this.colorAt = -1; }
+        else if (this.options.dismiss) this.options.dismiss();
         else closeOverlay(props().overlay);
       } else if (e.key === "up" || e.key === "down") {
         this.colorAt = -1;
@@ -197,10 +203,11 @@ export class SidebarMenu {
             item.action();
             cx.notify();
           })
-          .child(icon(item.icon, 14).text_color(item.danger ? t.blocked : t.muted))
+          .when(!!item.icon, el => el.child(icon(item.icon, 14).text_color(item.danger ? t.blocked : t.muted)))
           .child(div().flex_1().truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
-          .when(item.checked, el => el.child(icon("check", 14)))
+          .when(!!item.mark, el => el.aria_selected(item.checked).child(item.mark(t)))
+          .when(item.checked && !item.mark, el => el.child(icon("check", 14)))
           .when(color, el => el.child(icon(`chevron-${this.colors ? "down" : "right"}`, 11).text_color(t.dim)));
         if (item.separated) return [v_flex().flex_none().child(div().mx(7).my(4).h(1).bg(t.border)).child(row)];
         if (!color || !this.colors) return [row];

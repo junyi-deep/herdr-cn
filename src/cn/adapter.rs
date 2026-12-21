@@ -140,6 +140,8 @@ fn check_standby_args(member: &Member) -> Result<(), String> {
             "claude" => matches!(
                 arg.as_str(),
                 "--model"
+                    | "--name"
+                    | "-n"
                     | "--permission-mode"
                     | "--settings"
                     | "--agent"
@@ -618,7 +620,12 @@ pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     {
         return Ok(Probe::Missing("会话标识冲突 / Session ID mismatch".into()));
     }
-    if team && record["state"] == "finished" && record["reason"] == "exited" {
+    // Core may recover a kept terminal after a signal. Only ordinary exits
+    // and kills are final, even when --keep was enabled.
+    if team
+        && record["state"] == "finished"
+        && matches!(record["reason"].as_str(), Some("exited" | "killed"))
+    {
         return Ok(Probe::Resumable(Receipt {
             terminal: record["address"].as_str().unwrap().to_owned(),
             session: session.into(),
@@ -679,8 +686,33 @@ pub(super) fn check_restart(t: &Target, permission: Permission) -> Result<(), St
     Ok(())
 }
 
+fn claude_team_name(t: &Target, argv: &mut Vec<String>, untitled: bool) {
+    // Claude persists --name even on --resume, including permission changes.
+    // A role's explicit default must not replace the existing session title.
+    let name_arg =
+        |arg: &str| arg == "--name" || arg.starts_with("--name=") || arg.starts_with("-n");
+    if t.member.args.iter().any(|arg| name_arg(arg)) {
+        if !untitled {
+            let mut skip_value = false;
+            argv.retain(|arg| {
+                let skip = skip_value || name_arg(arg);
+                skip_value = arg == "--name" || arg == "-n";
+                !skip
+            });
+        }
+        return;
+    }
+    let team = t.team_name.trim();
+    if untitled && !team.is_empty() {
+        let role = t.member.display_name.trim();
+        let role = if role.is_empty() { &t.member.id } else { role };
+        let title = format!("cc_{team}_{role}").replace(char::is_control, " ");
+        argv.extend(["--name".into(), title]);
+    }
+}
+
 fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, DeliveryError> {
-    let (argv, session) = command(t, mode).map_err(Failed)?;
+    let (mut argv, session) = command(t, mode).map_err(Failed)?;
     let new = !matches!(mode, Launch::Resume);
     if new {
         // Never recreate a route if the write succeeded but its receipt was lost.
@@ -700,7 +732,7 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
         }
     }
     let mut env = hc::terminal_env(None).map_err(Failed)?;
-    if let Some(source) = &t.source {
+    let untitled = if let Some(source) = &t.source {
         super::sources::verify(
             core,
             &t.member.agent,
@@ -708,10 +740,21 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
             source,
             &mut env,
         )
-        .map_err(Failed)?;
-    }
+        .map_err(Failed)?
+    } else {
+        true
+    };
     directory(&t.member, new).map_err(Failed)?;
     if let Launch::Standby { key, spool } = mode {
+        if t.task == "@team" && !t.bound && t.member.agent == "claude" {
+            // Core can outlive the desktop. Keep new roles in the same
+            // explicitly selected profile as discovery and --resume.
+            if t.source.is_none() && std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+                let (var, home) = super::sources::profile("claude").map_err(Failed)?;
+                env[var] = json!(home);
+            }
+            claude_team_name(t, &mut argv, untitled);
+        }
         let report = reporter().map_err(Failed)?;
         if t.permission != Permission::Inherit && !report.is_file() {
             return Err(Failed(
@@ -878,6 +921,7 @@ mod tests {
         let bin = std::env::current_exe().unwrap();
         Target {
             mission: "m".into(),
+            team_name: "示例小队".into(),
             permission: Permission::Inherit,
             task: "a".into(),
             ownership: "route".into(),
@@ -1155,6 +1199,7 @@ mod tests {
         for agent in ["codex", "claude"] {
             let mut t = target();
             t.task = "@team".into();
+            t.member.display_name = "研发".into();
             t.terminal.clear();
             t.session.clear();
             t.member.agent = agent.into();
@@ -1187,6 +1232,12 @@ mod tests {
             assert_eq!(requests[0]["method"], "terminal.list");
             assert_eq!(requests[1]["method"], "terminal.run");
             let params = &requests[1]["params"];
+            if agent == "claude" && std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+                assert_eq!(
+                    params["env"]["CLAUDE_CONFIG_DIR"],
+                    json!(crate::cn::sources::profile("claude").unwrap().1)
+                );
+            }
             let expected = if agent == "codex" && cfg!(windows) {
                 json!([
                     t.member.cli,
@@ -1205,7 +1256,9 @@ mod tests {
                     "--model",
                     "fixture",
                     "--session-id",
-                    r.session
+                    r.session,
+                    "--name",
+                    "cc_示例小队_研发"
                 ])
             };
             assert_eq!(params["argv"], expected);
@@ -1330,11 +1383,22 @@ mod tests {
             Probe::Missing(_)
         ));
         record["state"] = json!("finished");
-        record["reason"] = json!("lost");
-        assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
-        record["reason"] = json!("exited");
-        assert!(matches!(check(&t, json!([record])), Probe::Resumable(r)
-            if r.terminal == "t1b" && r.status == "exited" && r.session.is_empty()));
+        for reason in [
+            "lost",
+            "holder_lost",
+            "signaled",
+            "server_stop",
+            "host_shutdown",
+            "spawn_pending",
+        ] {
+            record["reason"] = json!(reason);
+            assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
+        }
+        for reason in ["exited", "killed"] {
+            record["reason"] = json!(reason);
+            assert!(matches!(check(&t, json!([record])), Probe::Resumable(r)
+                if r.terminal == "t1b" && r.status == "exited" && r.session.is_empty()));
+        }
         for field in ["core", "member", "mission", "agent", "route", "task"] {
             let mut changed = record.clone();
             changed["labels"][format!("herdr-cn.{field}")] = json!("wrong");
@@ -1346,6 +1410,55 @@ mod tests {
         record["address"] = json!("remote/t1b");
         assert!(matches!(check(&t, json!([record])), Probe::Missing(_)));
     }
+    #[test]
+    fn claude_team_titles_respect_supplied_names_and_preserve_existing_sessions() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.member.agent = "claude".into();
+        t.team_name = "团队 A".into();
+        t.member.display_name = "代码 审查".into();
+        t.terminal.clear();
+        t.source = Some(herdr_cn_runtime::SessionSource {
+            mode: SourceMode::Resume,
+            id: std::mem::take(&mut t.session),
+        });
+        let standby = Launch::Standby {
+            key: "test",
+            spool: Path::new("spool"),
+        };
+        let prepare = |t: &Target, untitled| {
+            let (mut argv, _) = command(t, standby).unwrap();
+            claude_team_name(t, &mut argv, untitled);
+            argv
+        };
+        let base = prepare(&t, false);
+        assert_eq!(base.len(), 3);
+        assert_eq!(base[1], "--resume");
+        assert_eq!(base[2], t.source.as_ref().unwrap().id);
+        assert!(prepare(&t, true).ends_with(&["--name".into(), "cc_团队 A_代码 审查".into()]));
+        t.member.display_name.clear();
+        assert!(prepare(&t, true).ends_with(&["--name".into(), "cc_团队 A_dev".into()]));
+        for options in [
+            vec!["--name", "自定义 名称"],
+            vec!["-n", "自定义 名称"],
+            vec!["--name=自定义 名称"],
+            vec!["-n自定义"],
+        ] {
+            t.member.args = options.into_iter().map(String::from).collect();
+            assert_eq!(prepare(&t, false), base);
+            let titled = prepare(&t, true);
+            assert_eq!(&titled[1..titled.len() - 2], &t.member.args);
+        }
+        t.member.args = vec!["--name".into()];
+        assert!(command(&t, standby).is_err());
+        t.member.args.clear();
+        t.source.as_mut().unwrap().mode = SourceMode::Fork;
+        assert!(!prepare(&t, false).iter().any(|arg| arg == "--name"));
+        assert!(prepare(&t, true).ends_with(&["--name".into(), "cc_团队 A_dev".into()]));
+        t.team_name.clear();
+        assert!(!prepare(&t, true).iter().any(|arg| arg == "--name"));
+    }
+
     #[test]
     fn team_claude_cannot_recover_from_a_missing_or_conflicting_session_label() {
         let mut t = target();

@@ -2,7 +2,6 @@ import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { row, column, text, title, label, block, button, fields, values, release, field, pathField, agentButtons, agentIcon } from "./controls.js";
 import { member, initRole, commitRole, rolePicker, roleLabel, directoryPicker, submitFolder, overrides, switchAgent } from "./members.js";
-import { permissionSummary } from "./permissions.js";
 import { avatar, avatarPicker, initAvatar } from "./avatars.js";
 import { sourceArgs, addSourcePicker } from "./session-sources.js";
 
@@ -137,8 +136,7 @@ export const forms = {
           this.smallRoles?null:"check").flex_none()))
       .when(f.target, el => el.child(column().gap(4)
         .child(text(f.target.name,t.foreground).font_medium().truncate().tooltip(f.target.name))
-        .child(permissionSummary(t,f.target))
-        .when(this.review?.request.op==="team_add",box => box.child(this.fullConfirmation(t,r => this.saveCrew(r))))))
+        .child(this.permissionPicker(t,f))))
       .when(!f.target, el => el
         .child(field(t,f.input,"name",l("Template name")))
         .child(row().justify_between()

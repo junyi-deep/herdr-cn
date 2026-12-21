@@ -1,7 +1,8 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { teamDialog, teamButton } from "./teams.js";
-import { closeOverlay, cn, spaces } from "herdr";
+import { closeOverlay, cn } from "herdr";
+import { belongsToWorkspace, localWorkspace } from "./workspace-folders.js";
 
 function review({id, space, project, name}) {
   const current = cn({op:"teams",space,project,roles:true}).teams.find(t => t.id===id);
@@ -19,7 +20,7 @@ export class DeleteTeam {
   constructor(options, cx) {
     this.team = options.deleteTeam;
     this.overlay = options.overlay;
-    this.workspace = spaces().find(w => w.id === this.team.space)?.name;
+    this.workspace = localWorkspace(this.team.space)?.name;
     try { this.review = review(this.team); } catch { this.failed = true; }
     this.focus = cx.focus_handle();
     this.focus.focus();
@@ -35,7 +36,7 @@ export class DeleteTeam {
     this.committing = true;
     const {id, space, project} = this.team;
     try {
-      if (!spaces().some(w => w.id === space && !w.machine && (!w.folder || w.folder === project)))
+      if (!belongsToWorkspace(localWorkspace(space),project))
         throw Error("Workspace changed");
       const current = review(this.team);
       if (release && (release!==this.review?.release || JSON.stringify(release)!==JSON.stringify(current.release)))
@@ -62,6 +63,7 @@ export class DeleteTeam {
           .child(div().min_w(0).truncate().text_color(t.muted).tooltip(this.workspace).child(this.workspace))
           .child(div().flex_none().text_color(t.dim).child("/")))
         .child(div().min_w(0).truncate().tooltip(this.team.name).font_medium().child(this.team.name)))
+      .child(div().min_w(0).text_color(t.muted).truncate().tooltip(this.team.project).child(this.team.project))
       .child(div().text_color(t.muted).line_height("20px")
         .child("This permanently removes team activity, role links and unsent messages. Your workspace, templates and saved conversations are kept."))
       .when(!!live.length,el=>el.child(div().line_height("20px")

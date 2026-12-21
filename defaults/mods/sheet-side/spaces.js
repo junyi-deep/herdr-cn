@@ -7,6 +7,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 import { contextMenu } from "./teams.js";
+import { workspaceMenu, workspaceTip } from "./workspace-folders.js";
 import { WorkspaceTree } from "./workspace-tree.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -415,7 +416,8 @@ export class SpaceList {
     const branches = !collapsed && this.tree.snapshot(t, sp, ps);
     const draw = (list, offset) => {
       const items = [];
-      for (const r of list) {
+      for (const r of collapsed ? list : this.tree.categories.grouped(t,list,this)) {
+        if (r.header) { items.push(r.header); continue; }
         const fill = markFill(t, colors[r.w.id]);
         if (r.w.active) this.activeAt = offset + items.length;
         if (collapsed) {
@@ -537,10 +539,11 @@ export class SpaceList {
 
   row({ w, i, g, tree }, t, fill, fromIndex, sp, width, hasChildren, childActive) {
     const on = w.active && !childActive;
+    const category = this.tree.categories.category(w);
     const tight = width < (tree ? 268 : 246);
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
-    return contextMenu(v_flex(),{menu:"space",space:w.id})
+    return contextMenu(v_flex(),workspaceMenu(w))
       .relative()
       .id(`space-${w.id}`)
       .pl(8).pr(w.machine ? 8 : 3)
@@ -552,11 +555,10 @@ export class SpaceList {
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
-        div().absolute().left(0).right(0).h(2).bg(t.accent)
-          .when(fromIndex < i, line => line.bottom(0))
-          .when(fromIndex > i, line => line.top(0)),
+        this.tree.categories.dragHint(t,category,fromIndex,i),
       ))
       .on_mouse_down("left", () => {
+        this.tree.categories.beginDrag(w,category);
         this.pressed = w.id;
         this.over = w.id;
       })
@@ -575,12 +577,12 @@ export class SpaceList {
         this.pressed = null;
         this.over = null;
         if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
+          const index = this.tree.categories.drop(from,w.machine ?? null,category,w);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();
       })
-      .role("button").tab_index(0).accessibility_label(w.name).tooltip(w.name)
+      .role("button").tab_index(0).accessibility_label(w.name).tooltip(workspaceTip(w))
       .focus(s=>s.bg(t.selected).text_color(t.accent))
       .child(
         h_flex()
@@ -595,7 +597,7 @@ export class SpaceList {
             .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
             .when(!tree && !letters, el => el.child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
           .child(div().when(tight, el => el.flex_1().min_w(0)).when(!tight, el => el.flex_initial().min_w(SIDE_MIN))
-            .truncate().tooltip(w.name).text_color(on ? t.foreground : t.muted)
+            .truncate().tooltip(workspaceTip(w)).text_color(on ? t.foreground : t.muted)
             .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .when(!tight, el => el.child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()))
           .when(!w.machine || hasChildren, el => el.child(this.tree.controls(t, w, hasChildren))),
@@ -604,7 +606,7 @@ export class SpaceList {
 
   compact({ w }, t, fill) {
     const emoji = EMOJI.exec(w.name)?.[0];
-    return railCell(contextMenu(h_flex(),{menu:"space",space:w.id})
+    return railCell(contextMenu(h_flex(),workspaceMenu(w))
       .id(`space-${w.id}`)
       .relative()
       .w(RAIL_CELL)
@@ -616,7 +618,7 @@ export class SpaceList {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .role("button").tab_index(0).accessibility_label(w.name).focus(s => s.bg(t.selected).text_color(t.accent))
       .on_click(() => run("space.select", { id: w.id }))
-      .tooltip(w.name)
+      .tooltip(workspaceTip(w))
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
       .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)

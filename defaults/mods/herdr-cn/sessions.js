@@ -59,7 +59,7 @@ export const sessions = {
   },
 
   creation(t) {
-    const {l} = t, naming = this.choice !== undefined, crew = this.choice;
+    const {l} = t, naming = this.choice !== undefined, crew = this.choice, scope = this.scope;
     const input = naming ? this.entry.name : this.entry.query;
     const prompt = l(naming ? "Team name" : "Search team templates");
     const options = this.results();
@@ -91,7 +91,7 @@ export const sessions = {
           .border_1().border_color(input.active ? t.accent : t.input)
           .when(!naming,el => el.child(svg("mods/workspace-chrome/search.svg").size(16).flex_none().text_color(t.muted)))
           .child(Input.new(input.ref).flex_1().h(36).min_w(0).text_size(14).text_color(t.foreground).accessibility_label(prompt))
-          .when(naming,el => el.child(button(t,"create",l("Create team"),() => this.create(),"primary",
+          .when(naming,el => el.child(button(t,"create",l("Create team"),() => { if (this.scope===scope) this.create(); },"primary",
             this.smallRoles?null:"check").flex_none())))
         .child(workspacePicker(this,t))
         .when(crew?.members.some(m=>m.cwd || m.worktree),el=>el.child(label(t,t.en?
@@ -114,7 +114,7 @@ export const sessions = {
   resetChoice() {
     this.review = null;
     this.menu = null;
-    if (this.permission==="full") this.permission = "collaboration";
+    this.permissionScope = null;
     const entered = this.entry.name.ref.value();
     this.draftName = entered && entered !== this.choice?.name ? entered : undefined;
     this.choice = undefined;

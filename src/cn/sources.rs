@@ -52,7 +52,36 @@ impl Busy {
     }
 }
 
-fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
+// The last OSC status can outlive a CLI launched from an interactive shell.
+// A child shell, command wrapper or missing foreground is not proof of exit.
+fn back_at_shell(record: &Value, args: &[String]) -> bool {
+    let Some(root) = args
+        .first()
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    let shell = root.trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        shell.as_str(),
+        "sh" | "zsh" | "bash" | "fish" | "pwsh" | "powershell" | "cmd"
+    ) && args.iter().skip(1).all(|s| {
+        matches!(
+            s.as_str(),
+            "-i" | "-l" | "-il" | "-li" | "--login" | "--interactive"
+        )
+    }) && record["pid"]
+        .as_u64()
+        .is_some_and(|pid| pid != 0 && record["foreground"]["pid"] == pid)
+        && record["foreground"]["name"].as_str().is_some_and(|name| {
+            name.trim_start_matches('-')
+                .trim_end_matches(".exe")
+                .eq_ignore_ascii_case(&shell)
+        })
+}
+
+fn busy(records: &[Value], agent: &str, cwd: &Path, home: &Path) -> Busy {
     let mut result = Busy::default();
     for r in records {
         if r["state"] == "finished" || !r["address"].as_str().is_some_and(is_local_terminal) {
@@ -76,19 +105,16 @@ fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
                     key.eq_ignore_ascii_case(agent) || (agent == "claude" && key == "claude-code")
                 })
         };
+        let foreground = r["foreground"]["name"].as_str().is_some_and(matches)
+            || fg.iter().take(2).any(|s| matches(s));
+        let launched = args.iter().take(2).any(|s| matches(s));
         if r["labels"]["herdr-cn.agent"] != agent
-            && ![
-                &r["status"]["app"],
-                &r["foreground"]["name"],
-                &r["report"]["app"],
-            ]
-            .iter()
-            .any(|v| v.as_str().is_some_and(matches))
-            && !args
+            && !foreground
+            && !launched
+            && (![&r["status"]["app"], &r["report"]["app"]]
                 .iter()
-                .take(2)
-                .chain(fg.iter().take(2))
-                .any(|s| matches(s))
+                .any(|v| v.as_str().is_some_and(matches))
+                || (agent == "claude" && back_at_shell(r, &args)))
         {
             continue;
         }
@@ -122,6 +148,19 @@ fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
                 }
             }
         }
+        // A plain interactive Claude has no UUID on argv. Only narrow the
+        // project-wide fallback using this exact process's registration.
+        if !identified
+            && agent == "claude"
+            && (foreground || launched)
+            && let Some(pid) = (if foreground { &r["foreground"] } else { r })["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+            && let Some(id) = native::claude_process_session(home, pid, r["created_ms"].as_u64())
+        {
+            result.ids.insert(id);
+            identified = true;
+        }
         if !identified
             && r["cwd"]
                 .as_str()
@@ -138,6 +177,7 @@ fn query_busy(
     core: &Core,
     agent: &str,
     cwd: &Path,
+    home: &Path,
     picker: Option<&Value>,
 ) -> Result<Busy, String> {
     let response = core
@@ -146,7 +186,7 @@ fn query_busy(
     let records = response["terminals"]
         .as_array()
         .ok_or("终端列表不可用 / Missing terminal list")?;
-    let mut result = busy(records, agent, cwd);
+    let mut result = busy(records, agent, cwd, home);
     if let Some(req) = picker {
         result.retained = retained::find(records, core, req, cwd, super::deleted_team);
     }
@@ -258,7 +298,7 @@ fn discover_now(req: &Value) -> Result<Value, String> {
             .map_err(index_error)?
             .ok_or(changed)?;
         let core = super::adapter::connection()?;
-        let active = query_busy(&core, agent, cwd, Some(req))?;
+        let active = query_busy(&core, agent, cwd, &home, Some(req))?;
         let entry = active
             .retained
             .get(id)
@@ -271,17 +311,20 @@ fn discover_now(req: &Value) -> Result<Value, String> {
     }
     let found = native::sessions(agent, &home, cwd).map_err(index_error)?;
     let reserved = runtime()?.reserved_sessions(agent)?;
+    let preferred =
+        runtime()?.workspace_sessions(agent, req["space"].as_str().unwrap_or_default())?;
     let core = CORE
         .read()
         .unwrap()
         .clone()
         .ok_or("本机 Core 断开 / Local Core disconnected")?;
-    let active = query_busy(&core, agent, cwd, Some(req))?;
+    let active = query_busy(&core, agent, cwd, &home, Some(req))?;
     Ok(source_page(
         found,
         req["query"].as_str().unwrap_or_default(),
         &active,
         &reserved,
+        &preferred,
     ))
 }
 
@@ -290,18 +333,31 @@ fn source_page(
     query: &str,
     active: &Busy,
     reserved: &HashSet<String>,
+    preferred: &HashSet<String>,
 ) -> Value {
     let query = query.trim().to_lowercase();
-    let mut matches = found.into_iter().filter(|s| {
-        query.is_empty() || s.id.contains(&query) || s.name.to_lowercase().contains(&query)
-    });
-    let entries = matches
-        .by_ref()
-        .take(256)
+    let mut matches: Vec<_> = found
+        .into_iter()
+        .filter(|s| {
+            query.is_empty() || s.id.contains(&query) || s.name.to_lowercase().contains(&query)
+        })
         .map(|item| {
             let reason = active.reason(&item, reserved.contains(&item.id));
+            let local = preferred.contains(&item.id);
+            (item, reason, local)
+        })
+        .collect();
+    // The native index is already scoped to the role's canonical directory
+    // and ordered by recency. Keep that order within each group, even for
+    // two workspaces sharing the same directory.
+    matches.sort_by_key(|(_, reason, local)| (reason.is_some(), !local));
+    let truncated = matches.len() > 256;
+    let entries = matches
+        .into_iter()
+        .take(256)
+        .map(|(item, reason, local)| {
             let mut row = json!({"id":item.id,"name":item.name,"updated":item.updated,
-                   "busy":reason.is_some(),"busyReason":reason});
+                   "currentWorkspace":local,"busy":reason.is_some(),"busyReason":reason});
             if reason == Some("terminal")
                 && !reserved.contains(&item.id)
                 && let Some(entry) = active.retained.get(&item.id)
@@ -311,7 +367,7 @@ fn source_page(
             row
         })
         .collect::<Vec<_>>();
-    json!({"sources":entries,"unknown":active.unknown,"truncated":matches.next().is_some()})
+    json!({"sources":entries,"unknown":active.unknown,"truncated":truncated})
 }
 
 pub(super) fn verify(
@@ -320,12 +376,13 @@ pub(super) fn verify(
     cwd: &Path,
     source: &SessionSource,
     env: &mut Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (var, home) = profile(agent)?;
     verify_in(core, agent, cwd, source, &home)?;
+    let untitled = agent == "claude" && native::claude_untitled(&home, cwd, &source.id);
     // The desktop and a long-running Core can have different inherited homes.
     env[var] = json!(home);
-    Ok(())
+    Ok(untitled)
 }
 
 fn verify_in(
@@ -341,7 +398,7 @@ fn verify_in(
             "当前目录没有对应的会话历史。未发送过消息的会话可能尚未保存，请检查会话是否已移动或归档 / No matching history in this folder. Empty sessions may not be saved. Check for moved or archived sessions.",
         )?;
     if source.mode == SourceMode::Resume {
-        let active = query_busy(core, agent, cwd, None)?;
+        let active = query_busy(core, agent, cwd, home, None)?;
         // The route has already reserved this ID in the creation transaction.
         if active.reason(&item, false).is_some() {
             return Err("会话已占用或无法确认空闲，请退出原会话或使用分支 / Session may be active. Exit it or choose a fork".into());
@@ -389,8 +446,19 @@ mod tests {
                 })
                 .collect()
         };
-        let query = |s| source_page(all(), s, &Busy::default(), &HashSet::new());
+        let preferred = HashSet::from([
+            Uuid::from_u128(299).to_string(),
+            Uuid::from_u128(300).to_string(),
+        ]);
+        let query = |s| source_page(all(), s, &Busy::default(), &HashSet::new(), &preferred);
         let initial = query("");
+        assert_eq!(
+            initial["sources"][0]["id"],
+            Uuid::from_u128(300).to_string()
+        );
+        assert_eq!(initial["sources"][0]["currentWorkspace"], true);
+        assert_eq!(initial["sources"][1]["id"], Uuid::from_u128(1).to_string());
+        assert_eq!(initial["sources"][1]["currentWorkspace"], false);
         assert_eq!(initial["sources"].as_array().unwrap().len(), 256);
         assert_eq!(initial["truncated"], true);
         let result = query(" 同名 CHAT ");
@@ -398,13 +466,13 @@ mod tests {
         let items = result["sources"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_ne!(items[0]["id"], items[1]["id"]);
-        assert_eq!(items[0]["busy"], true);
-        assert_eq!(items[0]["busyReason"], "native");
-        assert_eq!(items[1]["busy"], false);
-        assert!(items[1]["busyReason"].is_null());
+        assert_eq!(items[1]["busy"], true);
+        assert_eq!(items[1]["busyReason"], "native");
+        assert_eq!(items[0]["busy"], false);
+        assert!(items[0]["busyReason"].is_null());
         assert_eq!(
             query(&Uuid::from_u128(300).to_string().to_uppercase())["sources"],
-            json!([items[1]])
+            json!([items[0]])
         );
     }
 
@@ -421,7 +489,13 @@ mod tests {
                 updated: 0,
                 busy: false,
             });
-            source_page(items.into(), "", &busy(records, "claude", &cwd), &reserved)["sources"]
+            source_page(
+                items.into(),
+                "",
+                &busy(records, "claude", &cwd, &cwd),
+                &reserved,
+                &HashSet::new(),
+            )["sources"]
                 .clone()
         };
         let mut retained = json!({"address":"t3","state":"live","cwd":cwd,
@@ -448,7 +522,7 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         let record = json!({"address":"t3","state":"live","cwd":cwd,
             "argv":["codex.exe","resume",id]});
-        let check = |r: Value| busy(&[r], "codex", &cwd);
+        let check = |r: Value| busy(&[r], "codex", &cwd, &cwd);
         assert!(check(record.clone()).ids.contains(&id));
         let mut changed = record.clone();
         changed["state"] = json!("finished");
@@ -462,6 +536,104 @@ mod tests {
         changed["labels"] = json!({"herdr-cn.session":id,"herdr-cn.agent":"codex"});
         assert!(check(changed.clone()).ids.contains(&id));
         assert!(!check(changed).unknown);
+    }
+
+    #[test]
+    fn exited_claude_is_reusable_while_another_interactive_session_runs_in_the_same_folder() {
+        let tmp = std::env::temp_dir().join(format!("hcn-claude-{}", Uuid::new_v4()));
+        let slug: String = tmp
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let project = tmp.join("projects").join(slug);
+        let registry = tmp.join("sessions");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        let pid = std::process::id();
+        let exited = Uuid::new_v4().to_string();
+        let running = Uuid::new_v4().to_string();
+        for id in [&exited, &running] {
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                json!({"cwd":tmp,"sessionId":id}).to_string(),
+            )
+            .unwrap();
+        }
+        let registration = registry.join(format!("{pid}.json"));
+        std::fs::write(
+            &registration,
+            json!({"pid":pid,"sessionId":running}).to_string(),
+        )
+        .unwrap();
+        let records = json!([
+            {"address":"t1","state":"finished","cwd":tmp,"argv":["claude","--resume",exited]},
+            {"address":"t2","state":"live","cwd":tmp,"argv":["zsh"],
+             "foreground":{"pid":pid,"name":"claude","argv":["claude"]},
+             "status":{"app":"claude","state":"working"}}
+        ]);
+        for snapshot in [
+            records.clone(),
+            json!([{"address":"t3","state":"live","cwd":tmp,"argv":["claude"],
+                    "pid":pid,"foreground":null}]),
+            json!([{"address":"t3","state":"live","cwd":tmp,"pid":pid,
+                    "argv":["claude","--resume",exited,"--fork-session"]}]),
+        ] {
+            let active = busy(snapshot.as_array().unwrap(), "claude", &tmp, &tmp);
+            let page = source_page(
+                native::sessions("claude", &tmp, &tmp).unwrap(),
+                "",
+                &active,
+                &HashSet::new(),
+                &HashSet::new(),
+            );
+            assert_eq!(page["unknown"], false);
+            assert_eq!(page["sources"][0]["id"], exited);
+            assert_eq!(page["sources"][0]["busy"], false);
+            assert_eq!(page["sources"][1]["id"], running);
+            assert_eq!(page["sources"][1]["busy"], true);
+        }
+        let core = with_test_rpc(move |req| {
+            assert_eq!(req["method"], "terminal.list");
+            Some(Ok(json!({"terminals":records})))
+        });
+        let resume = |id: &str| {
+            verify_in(
+                &core,
+                "claude",
+                &tmp,
+                &SessionSource {
+                    mode: SourceMode::Resume,
+                    id: id.into(),
+                },
+                &tmp,
+            )
+        };
+        let free = resume(&exited);
+        assert!(resume(&running).is_err());
+        std::fs::write(
+            &registration,
+            json!({"pid":pid+1,"sessionId":running}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            resume(&exited).is_err(),
+            "PID conflict must remain conservative"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+        free.unwrap();
+    }
+
+    #[test]
+    fn interactive_shell_with_old_claude_status_has_returned_to_its_prompt() {
+        let cwd = std::env::temp_dir();
+        let mut shell = json!({"address":"t2","state":"live","cwd":cwd,"pid":20,"argv":["/bin/zsh"],
+            "foreground":{"pid":20,"name":"zsh","argv":["-zsh"]},
+            "status":{"app":"claude","state":"working"}});
+        let check = |shell: &Value| busy(std::slice::from_ref(shell), "claude", &cwd, &cwd);
+        assert!(!check(&shell).unknown);
+        shell["foreground"]["pid"] = json!(21);
+        assert!(check(&shell).unknown);
     }
 
     #[test]

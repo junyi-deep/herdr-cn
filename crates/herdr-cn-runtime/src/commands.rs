@@ -44,6 +44,7 @@ pub(crate) fn check_members(m: &Mission, v: &Value) -> Result<()> {
 pub fn apply(db: &Connection, v: &Value) -> Result<Value> {
     let op = required(v, "op")?;
     match op {
+        "workspace_permission_reset" => return crate::workspace_permission::reset(db, v),
         "team_create" | "team_delete" | "team_add" | "team_layout" | "team_edit"
         | "team_permission" | "team_retry" | "team_chat" | "team_ack" | "team_answer"
         | "team_online" | "team_offline" | "team_close" | "team_remove" | "team_rename" => {

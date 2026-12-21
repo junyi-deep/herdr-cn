@@ -2,10 +2,14 @@ import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { closeOverlay, openOverlay, run, spaces } from "herdr";
 import { DeleteTeam } from "./delete-team.js";
+import { CategoryDialog, categoryMenuItems } from "./categories.js";
+import { CategoryDelete } from "./category-delete.js";
 import { RenameTeam } from "./rename-team.js";
 
 export function sidebarDialog(options, cx) {
   if (!options?.overlay) return null;
+  if (options.categoryDelete) return new CategoryDelete(options,cx);
+  if (options.categories) return new CategoryDialog(options,cx);
   if (options.deleteTeam) return new DeleteTeam(options, cx);
   if (options.renameTeam) return new RenameTeam(options, cx);
   return null;
@@ -31,7 +35,8 @@ export function editTeam({id, name, space, project}, action) {
 
 // Capture a single target and a single close guard for the entire popup.
 // The host and the destination dialog revalidate the route before writing.
-export function branchItems({menu, overlay, space, tab, target, member, owner}) {
+export function branchItems({menu, overlay, space, tab, target, member, owner,category}) {
+  if (menu==="category") return categoryMenuItems({category,overlay});
   if (!["tab", "team", "role"].includes(menu)) return null;
   let closed = false;
   const perform = action => () => {

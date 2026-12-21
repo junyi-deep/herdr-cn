@@ -50,7 +50,7 @@ fn permission(req: &Value, default: Permission) -> Result<Permission> {
     })
 }
 
-fn confirm_launch(req: &Value, permission: Permission) -> Result<()> {
+pub(crate) fn confirm_launch(req: &Value, permission: Permission) -> Result<()> {
     ensure!(
         permission != Permission::Full || req["confirm_full"] == true,
         "请确认授予完全访问权限 / Confirm full access"
@@ -551,7 +551,7 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
         m.space = space.into();
         crate::team_layout::create(&mut m, v)?;
         m.permission = permission(v, Permission::Collaboration)?;
-        confirm_launch(v, m.permission)?;
+        crate::workspace_permission::authorize(db, v, m.permission)?;
         save(db, &m)?;
         event(db, &m.id, TEAM_NOTE, "", "已创建小队 / Team created", false)?;
         let mut selected = sources(v, &m.crew.members)?;
@@ -586,7 +586,7 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             check_members(&m, v)?;
             let member: Member = serde_json::from_value(v["member"].clone())?;
             let mode = permission(v, m.permission)?;
-            confirm_launch(v, mode)?;
+            crate::workspace_permission::authorize(db, v, mode)?;
             set_permission(&mut m, &member.id, mode);
             m.crew.members.push(member.clone());
             m.crew.validate()?;

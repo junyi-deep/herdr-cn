@@ -91,6 +91,9 @@ impl Store {
                 store.backup()?;
             }
             let tx = store.db.transaction()?;
+            if version == 0 {
+                tx.execute_batch(include_str!("schema-v1.sql"))?;
+            }
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.commit()?;
         }
@@ -188,6 +191,7 @@ impl Store {
                         | "templates"
                         | "team_snapshot"
                         | "team_create"
+                        | "workspace_permission_reset"
                         | "team_delete"
                         | "team_add"
                         | "team_layout"
@@ -215,6 +219,9 @@ impl Store {
             "teams" if req["roles"] == true => return crate::sidebar::teams(self, req),
             "teams" | "templates" | "team_snapshot" => {
                 let mut result = crate::teams::read(&self.db, req, &self.diagnostic)?;
+                if op != "teams" {
+                    crate::workspace_permission::snapshot(&self.db, req, &mut result)?;
+                }
                 if op == "team_snapshot" {
                     crate::bridge::snapshot(self, &mut result);
                 }
@@ -389,6 +396,11 @@ pub fn new_route(
     }
     let t = Target {
         mission: m.id.clone(),
+        team_name: if task == TEAM_NOTE && !m.space.is_empty() {
+            m.goal.clone()
+        } else {
+            String::new()
+        },
         task: task.into(),
         permission: m.role_permission(member),
         member: person,

@@ -14,21 +14,41 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) fn reserved(db: &Connection, agent: &str) -> Result<HashSet<String>> {
-    let mut q = db.prepare(
+    session_ids(db, agent, None)
+}
+
+// Historical membership is a ranking hint only. A fork does not claim
+// its parent, and the reservation check remains global across workspaces.
+pub(crate) fn session_ids(
+    db: &Connection,
+    agent: &str,
+    space: Option<&str>,
+) -> Result<HashSet<String>> {
+    let sql = if space.is_some() {
+        "SELECT json_extract(s.target,'$.session'), json_extract(s.target,'$.source.mode'),
+                json_extract(s.target,'$.source.id')
+           FROM sessions s JOIN missions m ON m.id=s.mission
+          WHERE json_extract(s.target,'$.member.agent')=?1 AND json_extract(m.doc,'$.space')=?2"
+    } else {
         "SELECT json_extract(target,'$.session'), json_extract(target,'$.source.mode'),
                 json_extract(target,'$.source.id')
            FROM sessions WHERE json_extract(target,'$.member.agent')=?
-             AND status NOT IN ('retired','failed','exited','offline','closed')",
-    )?;
+             AND status NOT IN ('retired','failed','exited','offline','closed')"
+    };
+    let mut q = db.prepare(sql)?;
     let mut ids = HashSet::new();
-    let mut rows = q.query([agent])?;
+    let mut rows = if let Some(space) = space {
+        q.query([agent, space])?
+    } else {
+        q.query([agent])?
+    };
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         if !id.is_empty() {
             ids.insert(id.to_ascii_lowercase());
         }
         if row.get::<_, Option<String>>(1)?.as_deref() == Some("resume") {
-            ids.insert(row.get(2)?);
+            ids.insert(row.get::<_, String>(2)?.to_ascii_lowercase());
         }
     }
     Ok(ids)
@@ -130,7 +150,7 @@ fn jsonl_window(mut file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeTitle {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     kind: String,
     session_id: Option<String>,
     custom_title: Option<String>,
@@ -367,14 +387,42 @@ fn process_exited(pid: u32) -> bool {
     }
 }
 
-fn claude_busy(home: &Path) -> HashSet<String> {
-    #[derive(Deserialize)]
-    struct Registration {
-        #[serde(rename = "sessionId")]
-        session: String,
-        #[serde(default)]
-        pid: serde_json::Value,
+#[derive(Deserialize)]
+struct ClaudeRegistration {
+    #[serde(rename = "sessionId")]
+    session: String,
+    #[serde(default)]
+    pid: serde_json::Value,
+    #[serde(rename = "startedAt", default)]
+    started_at: serde_json::Value,
+}
+
+fn registration(path: &Path) -> Option<ClaudeRegistration> {
+    serde_json::from_reader(File::open(path).ok()?.take(65536)).ok()
+}
+
+/// Resolve only a Core-observed Claude PID, never an arbitrary registration
+/// in the same folder. Missing or contradictory evidence remains unknown.
+pub fn claude_process_session(home: &Path, pid: u32, created_ms: Option<u64>) -> Option<String> {
+    let dir = home.join("sessions");
+    let path = dir.join(format!("{pid}.json"));
+    if pid == 0
+        || !dir.symlink_metadata().ok()?.is_dir()
+        || !path.symlink_metadata().ok()?.is_file()
+    {
+        return None;
     }
+    let rec = registration(&path)?;
+    if rec.pid.as_u64() != Some(u64::from(pid))
+        || process_exited(pid)
+        || matches!((rec.started_at.as_u64(), created_ms), (Some(start), Some(created)) if start < created)
+    {
+        return None;
+    }
+    valid_id(&rec.session)
+}
+
+fn claude_busy(home: &Path) -> HashSet<String> {
     files(&home.join("sessions"), false)
         .into_iter()
         .filter_map(|path| {
@@ -382,8 +430,7 @@ fn claude_busy(home: &Path) -> HashSet<String> {
                 return None;
             }
             let pid = path.file_stem()?.to_str()?.parse::<u32>().ok()?;
-            let rec: Registration =
-                serde_json::from_reader(File::open(path).ok()?.take(65536)).ok()?;
+            let rec = registration(&path)?;
             let id = valid_id(&rec.session)?;
             if (rec.pid.is_null() || rec.pid.as_u64() == Some(u64::from(pid)))
                 && process_exited(pid)
@@ -421,6 +468,100 @@ pub fn check_session(agent: &str, home: &Path, cwd: &Path, id: &str) -> Result<O
         .find(|s| s.id == id))
 }
 
+fn claude_project(home: &Path, cwd: &Path) -> PathBuf {
+    // Windows canonicalize() uses verbatim paths. Claude derives its slug
+    // from the ordinary drive or UNC spelling returned by the CLI.
+    let cwd = cwd.to_string_lossy();
+    let unc;
+    let ordinary = if let Some(suffix) = cwd.strip_prefix(r"\\?\UNC\") {
+        unc = format!(r"\\{suffix}");
+        &unc
+    } else {
+        cwd.strip_prefix(r"\\?\").unwrap_or(&cwd)
+    };
+    let slug = ordinary
+        .trim_end_matches(['\\', '/'])
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    home.join("projects").join(slug)
+}
+
+// process.cwd() resolves e.g. /tmp -> /private/tmp on macOS. Search that
+// directory first and keep valid histories stored under the literal alias.
+fn claude_projects(home: &Path, cwd: &Path, real: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![claude_project(home, real), claude_project(home, cwd)];
+    paths.dedup();
+    paths
+}
+
+/// After check_session, decide whether --name is safe. A blank picker label
+/// alone isn't proof: the bounded picker can miss a rename in the middle.
+/// Preserve existing names on incomplete reads, malformed or large histories.
+pub fn claude_untitled(home: &Path, cwd: &Path, id: &str) -> bool {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    if !home.is_absolute() || !cwd.is_absolute() || valid_id(id).is_none() {
+        return false;
+    }
+    let Ok(real) = cwd.canonicalize() else {
+        return false;
+    };
+    let mut candidate = None;
+    for dir in claude_projects(home, cwd, &real) {
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => {}
+            _ => return false,
+        }
+        let path = dir.join(format!("{id}.jsonl"));
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if candidate.is_none() && meta.is_file() && meta.len() <= LIMIT => {
+                candidate = Some(path);
+            }
+            // Two histories with this UUID may have different titles.
+            _ => return false,
+        }
+    }
+    let Some(path) = candidate else { return false };
+    if !read_metadata(&path, &real, true, false).is_some_and(|row| row.id == id) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file.take(LIMIT + 1));
+    let mut line = Vec::new();
+    let mut matched = false;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Err(_) => return false,
+            Ok(0) => return matched && reader.get_ref().limit() > 0,
+            Ok(_) => {}
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<ClaudeTitle>(&line) else {
+            return false;
+        };
+        if let Some(session) = &row.session_id {
+            if !session.eq_ignore_ascii_case(id) {
+                continue;
+            }
+            matched = true;
+        }
+        if [row.custom_title, row.ai_title]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
+    }
+}
+
 fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<Session>> {
     let names = only.is_none();
     ensure!(
@@ -432,13 +573,10 @@ fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<
     let mut renames = HashMap::new();
     let claude = agent == "claude";
     let paths = if claude {
-        let slug = cwd
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>();
-        files(&home.join("projects").join(slug), false)
+        claude_projects(home, cwd, &project)
+            .into_iter()
+            .flat_map(|dir| files(&dir, false))
+            .collect::<Vec<_>>()
     } else {
         ensure!(agent == "codex", "Unknown agent");
         if names {
@@ -501,7 +639,11 @@ fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<
             if let Some(name) = renames.remove(&item.id) {
                 item.name = name;
             }
-            indexed.insert(item.id.clone(), item);
+            if claude {
+                indexed.entry(item.id.clone()).or_insert(item);
+            } else {
+                indexed.insert(item.id.clone(), item);
+            }
         }
     }
     if claude {
@@ -525,6 +667,36 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn workspace_history_includes_exited_roles_but_not_fork_parents_or_other_spaces() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema-v1.sql")).unwrap();
+        for space in ["s1", "s2"] {
+            db.execute(
+                "INSERT INTO missions VALUES(?,0,'running',?)",
+                [space, &json!({"space":space}).to_string()],
+            )
+            .unwrap();
+            for (member, agent, mode, status) in [
+                ("a", "claude", "resume", "exited"),
+                ("b", "claude", "fork", "offline"),
+                ("c", "codex", "resume", "new"),
+            ] {
+                let session = format!("{space}-{member}");
+                let target = json!({"member":{"agent":agent},"session":session,
+                    "source":{"mode":mode,"id":format!("parent-{session}")}});
+                db.execute("INSERT INTO sessions(owner,mission,task,member,target,status) VALUES(?,?,'',?,?,?)",
+                    [session.as_str(),space,member,&target.to_string(),status]).unwrap();
+            }
+        }
+        assert_eq!(
+            session_ids(&db, "claude", Some("s2")).unwrap(),
+            HashSet::from(["s2-a".into(), "parent-s2-a".into(), "s2-b".into()])
+        );
+        assert!(reserved(&db, "claude").unwrap().is_empty());
+        assert!(reserved(&db, "codex").unwrap().contains("parent-s1-c"));
+    }
 
     #[test]
     fn source_reservation_is_atomic_survives_reopen_and_only_counts_originals() {
@@ -568,6 +740,7 @@ mod tests {
             .as_str()
             .unwrap();
         let t = target(&s.db, owner).unwrap();
+        assert_eq!(t.team_name, "Demo");
         assert_eq!(serde_json::to_value(t.source).unwrap(), source);
         assert!(t.session.is_empty() && t.terminal.is_empty());
         assert_eq!(
@@ -709,6 +882,141 @@ mod tests {
         .unwrap();
         check(true);
         assert!(!process_exited(0));
+    }
+
+    #[test]
+    fn claude_workspace_slug_strips_windows_verbatim_prefixes() {
+        let home = Path::new("home");
+        for (canonical, literal) in [
+            (r"\\?\C:\Work Space\demo", r"C:\Work Space\demo"),
+            (r"\\?\UNC\server\Share\demo", r"\\server\Share\demo"),
+        ] {
+            assert_eq!(
+                claude_project(home, Path::new(canonical)),
+                claude_project(home, Path::new(literal))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_workspace_symlink_prefers_real_directory_and_preserves_legacy_names() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let actual = home.join("实际 project");
+        let alias = home.join("workspace link");
+        fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        let real_dir = claude_project(&home, &actual);
+        let legacy_dir = claude_project(&home, &alias);
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let write = |dir: &Path, cwd: &Path, id: &str, name: &str| {
+            let mut content = json!({"cwd":cwd,"sessionId":id,"type":"user"}).to_string();
+            if !name.is_empty() {
+                content.push('\n');
+                content.push_str(
+                    &json!({"sessionId":id,"type":"custom-title","customTitle":name}).to_string(),
+                );
+            }
+            fs::write(dir.join(format!("{id}.jsonl")), content).unwrap();
+        };
+        let real = Uuid::new_v4().to_string();
+        let legacy = Uuid::new_v4().to_string();
+        let collision = Uuid::new_v4().to_string();
+        let wrong = Uuid::new_v4().to_string();
+        write(&real_dir, &actual, &real, "");
+        write(&legacy_dir, &alias, &legacy, "旧目录");
+        write(&real_dir, &actual, &collision, "实际标题");
+        write(&legacy_dir, &alias, &collision, "重复标题");
+        write(&legacy_dir, &home, &wrong, "");
+        let list = sessions("claude", &home, &alias).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(
+            list.iter()
+                .any(|s| s.id == collision && s.name == "实际标题")
+        );
+        assert!(list.iter().any(|s| s.id == legacy && s.name == "旧目录"));
+        assert!(
+            check_session("claude", &home, &alias, &real)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            check_session("claude", &home, &alias, &wrong)
+                .unwrap()
+                .is_none()
+        );
+        assert!(claude_untitled(&home, &alias, &real));
+        assert!(!claude_untitled(&home, &alias, &legacy));
+        assert!(!claude_untitled(&home, &alias, &wrong));
+        write(&real_dir, &actual, &collision, "");
+        assert!(!claude_untitled(&home, &alias, &collision));
+        write(&legacy_dir, &alias, &collision, "");
+        assert!(!claude_untitled(&home, &alias, &collision));
+    }
+
+    #[test]
+    fn claude_registration_identifies_only_the_matching_live_process() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let pid = std::process::id();
+        let id = Uuid::new_v4().to_string();
+        let dir = home.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{pid}.json"));
+        let check = || claude_process_session(home, pid, Some(10));
+        assert_eq!(check(), None);
+        for record in [
+            json!({"sessionId":id}),
+            json!({"pid":pid+1,"sessionId":id}),
+            json!({"pid":pid,"sessionId":id,"startedAt":2}),
+            json!({"pid":pid,"sessionId":"invalid"}),
+        ] {
+            fs::write(&path, record.to_string()).unwrap();
+            assert_eq!(check(), None);
+        }
+        fs::write(
+            &path,
+            json!({"pid":pid,"sessionId":id,"startedAt":11}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(check(), Some(id));
+    }
+
+    #[test]
+    fn auto_name_requires_an_intact_title_free_claude_history() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let dir = claude_project(home, home);
+        fs::create_dir_all(&dir).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = dir.join(format!("{id}.jsonl"));
+        let can_name = || claude_untitled(home, home, &id);
+        assert!(!can_name());
+        let header = json!({"type":"user","sessionId":id,"cwd":home,
+            "message":{"customTitle":"nested content is not a title"}});
+        fs::write(&path, header.to_string()).unwrap();
+        assert!(can_name());
+        let long_line = json!({"type":"assistant","message":"x".repeat(70_000)});
+        let renamed = json!({"type":"custom-title","sessionId":id,"customTitle":"保留"});
+        let generated = json!({"type":"ai-title","sessionId":id,"aiTitle":"自动生成"});
+        for middle in [renamed.to_string(), generated.to_string(), "{".into()] {
+            fs::write(
+                &path,
+                format!("{header}\n{long_line}\n{middle}\n{long_line}"),
+            )
+            .unwrap();
+            assert!(!can_name());
+        }
+        fs::write(&path, header.to_string()).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(9 * 1024 * 1024)
+            .unwrap();
+        assert!(!can_name());
     }
 
     #[test]

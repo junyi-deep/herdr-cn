@@ -14,7 +14,7 @@ function element() {
       if (!methods.has(key)) throw new Error("Unknown GPUI method "+key);
       if (key === "when") { if (args[0]) args[1](view); }
       else if (key === "on_action") (target.calls.actions ??= {})[args[0]]=args[1];
-      else if (key === "on_mouse_down" || key === "on_window_mouse_up") (target.calls[key] ??= {})[args[0]]=args[1];
+      else if (key === "on_mouse_down" || key === "on_mouse_up" || key === "on_window_mouse_up") (target.calls[key] ??= {})[args[0]]=args[1];
       else if (key === "content") {target.calls.content=args[0];target.nodes.push(args[0]);}
       else if (key === "child") target.nodes.push(args[0]);
       else if (key === "children") target.nodes.push(...args[0]);
@@ -97,13 +97,14 @@ function bridge(req:any) {
   }
 }
 mock.module("herdr",()=>({
-  exec:async()=>({code:0,stdout:""}),cn:bridge, settings:()=>({zoom:1}), theme:()=>colors,checking:()=>false,props:()=>options,focused:()=>({cwd:"/tmp/demo"}),
+  notify:(args:any)=>calls.push({op:"notify",...args}),
+  exec:async()=>({code:0,stdout:""}),cn:bridge, settings:()=>({zoom:data?.zoom ?? 1}), theme:()=>colors,checking:()=>false,props:()=>options,focused:()=>({cwd:"/tmp/demo"}),
   nextCommand:()=>new Promise(()=>{}),shared:(key:string)=>cache.get("shared."+key) ?? "main",
   setShared:(key:string,value:string)=>cache.set("shared."+key,value),
-  spaces:()=>workspaces,panes:()=>[{terminal:"t3",cwd:"/tmp/demo"}],
+  spaces:()=>workspaces,panes:()=>data.panes ?? [{terminal:"t3",cwd:"/tmp/demo"}],
   layout:()=>null,window:()=>({platform:"windows"}),
   run:(op:string,args:any)=>calls.push({op,...args}),closeOverlay(id:string){calls.push({op:"closeOverlay",id})},
-  openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles(){},pickFolder(){},
+  openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles(){},pickFolder:async()=>data.pickedFolder,
 }));
 mock.module("gpui-kit",()=>({View:class{},div:element,svg:element,image:element}));
 mock.module("gpui-base",()=>({
@@ -453,6 +454,8 @@ test("app network modes show their scope and test only the update download",()=>
 test("role menu, agent defaults, inherited paths and member-specific text",()=>{
   click("new-crew");
   const f=view.form, n=f.rows[0].input;
+  expect(f.rows.map((row:any)=>row.agent)).toEqual(["claude","claude"]);
+  click("member-1-agent-codex");
   f.input.name.ref.set_value("Demo");
   expect(draw().labels).not.toContain("职责");
   expect(n.duty).toBeUndefined();
@@ -574,9 +577,87 @@ function layoutDialog(trigger="layout-preview") {
   };
 }
 
+test("the layout dialog resizes on either edge or the corner, independent of splits and Apply",()=>{
+  team("roles");
+  const tree={axis:"row",a:"dev",b:"qa",ratio:40};
+  data.team.layout=[tree];
+  const cancel=layoutDialog("layout-edit");
+  expect(sent("openOverlay").at(-1)).toMatchObject({frame:"none",modal:true,width:1,height:1});
+  const room=(width:number,height:number)=>layoutNode("stage").on_size_change({width,height},cx);
+  const dimensions=()=>{const root=findControl(view.render(),"cn-root");return [root.w,root.h];};
+  const grip=(axis:string)=>layoutNode("window-"+axis);
+  const begin=(axis:string)=>{
+    const handle=grip(axis);
+    expect(handle).toMatchObject({role:"splitter",tab_index:0,tooltip:expect.any(String),accessibility_label:expect.any(String)});
+    handle.on_mouse_down.left({position:{x:500,y:400}},cx);
+  };
+  const move=(dx:number,dy:number)=>layoutNode("stage").on_window_mouse_move(
+    {pressed_button:"left",position:{x:500+dx,y:400+dy}},cx);
+  const end=()=>layoutNode("stage").on_window_mouse_up.left({},cx);
+  room(1200,800);
+  expect(dimensions()).toEqual([1000,664]);
+  layoutNode("cell-dev").on_mouse_down.left({},cx);
+  begin("width");move(-120,25);end();
+  expect(dimensions()).toEqual([760,664]);
+  expect(view.layoutEdit.drag).toBeFalsy();
+  layoutNode("branch-0-").on_size_change({width:510,height:410},cx);
+  layoutNode("resize-0-").on_mouse_down.left({position:{x:50,y:50}},cx);
+  begin("height");move(40,-52);end();
+  expect(dimensions()).toEqual([760,560]);
+  expect(view.layoutEdit.resize).toBeFalsy();
+  begin("corner");move(20,20);end();
+  expect(dimensions()).toEqual([800,600]);
+  move(5000,5000);
+  expect(dimensions()).toEqual([800,600]);
+  grip("corner").on_key_down({key:"right"},cx);
+  grip("height").on_key_down({key:"up"},cx);
+  expect(dimensions()).toEqual([824,576]);
+  room(300,240);
+  const [w,h]=dimensions();
+  expect(w).toBeLessThanOrEqual(300);
+  expect(h).toBeLessThanOrEqual(240);
+  room(1200,800);
+  expect(dimensions()).toEqual([824,576]);
+  begin("corner");move(-3000,-3000);end();
+  expect(dimensions()[0]).toBeGreaterThanOrEqual(340);
+  expect(dimensions()[1]).toBeGreaterThanOrEqual(300);
+  begin("corner");move(3000,3000);end();
+  expect(dimensions()[0]).toBeLessThan(1200);
+  expect(dimensions()[1]).toBeLessThan(800);
+  grip("corner").on_mouse_down.left({click_count:2},cx);
+  expect(dimensions()).toEqual([1000,664]);
+  expect(view.layoutEdit.tree).toEqual([tree]);
+  expect(sent("team_layout")).toHaveLength(0);
+  cancel("layout-back");
+  expect(sent("team_layout")).toHaveLength(0);
+});
+
+test("zoomed layout resizing keeps the tab editor and applies only the tab changes",()=>{
+  data.zoom=1.25;
+  team("roles");
+  const apply=layoutDialog("layout-edit");
+  const root=()=>findControl(view.render(),"cn-root");
+  layoutNode("stage").on_size_change({width:1500,height:1000},cx);
+  layoutNode("tab-0").on_click({click_count:2},cx);
+  const name=view.layoutEdit.rename.input.name.ref;
+  name.set_value("结对开发");
+  layoutNode("window-corner").on_mouse_down.left({position:{x:200,y:300}},cx);
+  layoutNode("stage").on_window_mouse_up.left({position:{x:260,y:265}},cx);
+  expect(root()).toMatchObject({w:1096,h:608});
+  layoutNode("window-width").on_key_down({key:"enter"},cx);
+  expect(root()).toMatchObject({w:1000,h:608});
+  expect(view.layoutEdit.rename.input.name.ref).toBe(name);
+  expect(sent("team_layout")).toHaveLength(0);
+  apply();
+  const change=sent("team_layout")[0];
+  expect(change).toMatchObject({layout:["dev","qa"],tab_names:["结对开发",""]});
+  expect(change).not.toHaveProperty("layoutSize");
+});
+
 test("layout dialog drags split by edge and release outside cancels before creation",()=>{
   data.crews=[crew];start("create");click("choose-crew1");
   const apply=layoutDialog();
+  layoutNode("window-corner").on_key_down({key:"down"},cx);
   const drop=(x:number,y:number,endX=x)=>{
     layoutNode("source-qa").on_mouse_down.left({},cx);
     layoutNode("cell-dev").on_mouse_move({local_position:{x,y},pressed_button:"left",
@@ -943,8 +1024,10 @@ test("an asynchronous native lookup only updates the currently open role picker"
 test("adding a role rechecks source context and keeps it out of member preferences",()=>{
   const id="99b7271d-e8e7-49f7-b9b1-7c10652d6ab6";
   data.sources=[{id,updated:10}];team("roles");
-  click("live-add");click("source-0");click("source-0-resume-0");
+  click("live-add");
   const m=view.form.rows[0];
+  expect(m.agent).toBe("claude");
+  click("member-"+m.key+"-agent-codex");click("source-0");click("source-0-resume-0");
   click("member-"+m.key+"-agent-claude");click("form-save");
   expect(sent("team_add")).toHaveLength(0);
   expect(draw().labels.join(" ")).toContain("请重新选择会话");
@@ -1033,8 +1116,44 @@ test("full access requires one explicit confirmation for the current team, even 
   const confirm=draw().buttons.get("cn-full-confirm")!;
   confirm({},cx);confirm({},cx);
   expect(sent("team_create")).toHaveLength(1);
-  expect(sent("team_create")[0]).toMatchObject({...scope,name:"新名称",permission:"full",confirm_full:true});
+  expect(sent("team_create")[0]).toMatchObject({...scope,name:"新名称",permission:"full",confirm_full:true,workspace_choice:""});
   expect(sent("tab.new")).toHaveLength(1);
+});
+test("remembered access follows this workspace on create and add, never on a retry or a custom folder",()=>{
+  data.crews=[crew];
+  data.workspace_permission={permission:"full",revision:"saved-a"};
+  start("create");click("choose-crew1");
+  expect(sent("templates").at(-1)).toMatchObject(scope);
+  expect(draw().labels).toContain("完全授权");
+  click("create");
+  expect(sent("team_create")[0]).toMatchObject({permission:"full",workspace_choice:"saved-a"});
+  expect(sent("team_create")[0]).not.toHaveProperty("confirm_full");
+  team("roles");data.team.permission="collaboration";
+  click("live-add");click("form-save");
+  expect(sent("team_add")[0]).toMatchObject({permission:"full",workspace_choice:"saved-a"});
+  expect(sent("team_add")[0]).not.toHaveProperty("confirm_full");
+  click("live-add");view.form.rows[0].input.cwd.ref.set_value("/tmp/elsewhere");
+  click("form-save");
+  expect(sent("team_add")).toHaveLength(1);
+  expect(draw().buttons.has("cn-full-confirm")).toBeTrue();
+  click("full-cancel");click("form-back");
+  data.team.permission="full";revision++;click("retry-qa");
+  expect(draw().buttons.has("cn-full-confirm")).toBeTrue();
+  expect(sent("team_retry")).toHaveLength(0);
+});
+
+test("only a successful explicit choice changes the default, and forgetting it does not launch a team",()=>{
+  data.crews=[crew];start("create");click("choose-crew1");
+  click("permission");click("permission-inherit");
+  expect(sent("team_create")).toHaveLength(0);
+  click("create");
+  expect(sent("team_create")[0]).toMatchObject({permission:"inherit",workspace_choice:""});
+  data.workspace_permission={permission:"full",revision:"approved"};
+  team("roles");click("live-add");click("permission");click("permission-collaboration");click("form-save");
+  expect(sent("team_add")[0]).toMatchObject({permission:"collaboration",workspace_choice:"approved"});
+  start("create");click("empty");click("permission-forget");
+  expect(sent("workspace_permission_reset")[0]).toMatchObject({...scope,origin:"p1",workspace_choice:"approved"});
+  expect(sent("team_create")).toHaveLength(1);
 });
 test("changing a saved template invalidates the pending full access confirmation",()=>{
   data.crews=[crew];start("create");click("choose-crew1");click("permission");click("permission-full");click("create");
@@ -1755,6 +1874,7 @@ test("changing template keeps a custom name and selects the initial default",()=
 
 test("agent changes keep cleared values, explicit paths and empty prompt drafts",()=>{
   click("new-crew");
+  click("member-1-agent-codex");
   const n=view.form.rows[0].input;
   n.cli.ref.set_value("");n.args.ref.set_value("");
   n.prompt.ref.set_value("");n.id.ref.set_value("");n.id.ref.set_value("前端");
@@ -1772,6 +1892,8 @@ test("member IDs avoid collisions and a single directory match accepts Enter",()
   data.crews=[{...crew,members:[{...crew.members[0],id:"审阅者"}]}];
   draw();view.editCrew(data.crews[0]);click("form-add");
   const f=view.form, added=f.rows[1];
+  expect(added.agent).toBe("claude");
+  expect(f.rows[0].agent).toBe("codex");
   expect(added.input.id.ref.value()).toBe("审阅者-2");
   expect(added.input.display_name.ref.value()).toBe("审阅者 2");
   click("member-2-advanced");click("member-2-cwd-list");
@@ -2094,6 +2216,80 @@ const acceptSearch=(shift=false)=>view.filter.ref.listeners.get("submit")({shift
 const destination={id:"s2",name:"测试工作区",active:false,folder:"/tmp/bravo/demo",tabs:[]};
 const namedSource={id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",name:"同名会话",updated:1700000000};
 
+test("the session title resumes in one click, busy titles are inert, refresh invalidates the old row",()=>{
+  data.crews=[crew];data.sources=[{...namedSource,currentWorkspace:true}];
+  start("create");click("choose-crew1");
+  draw().sizes.get("cn-trigger-source-0")!({width:342},cx);
+  click("source-0");
+  const pop=draw().slots.get("cn-popup-source-0")!;
+  expect(pop.calls.w).toEqual(342);
+  const content=(node:Node|string):string=>typeof node==="string"?node:node.nodes.map(content).join("");
+  const title=(node:Node):string=>node.calls.id==="cn-source-0-resume-0"?content(node):
+    node.nodes.map(n=>typeof n==="string"?"":title(n)).join("");
+  expect(title(pop)).toContain(namedSource.name);
+  expect(draw().labels).toContain("本工作区");
+  view.filter.ref.set_value("同名");
+  const stale=draw().buttons.get("cn-source-0-resume-0")!;
+  data.sources=[{...namedSource,busy:true,busyReason:"native"}];
+  click("source-0-refresh");stale({},cx);
+  expect(view.menu).toBe("source-0");
+  expect(view.filter.ref.value()).toBe("同名");
+  expect(draw().buttons.has("cn-source-0-resume-0")).toBeFalse();
+  expect(draw().labels).toContain("占用中");
+  data.sources=[namedSource];click("source-0-refresh");click("source-0-resume-0");
+  expect(view.menu).toBeNull();
+  expect(view.sourceChoices.get(0)).toMatchObject({mode:"resume",id:namedSource.id});
+});
+
+test("a fresh entry into a folderless workspace clears a previous one-off folder and its session",async()=>{
+  workspaces[0].folder="";
+  data.crews=[crew];data.sources=[namedSource];
+  start("create");views[0].project=options.project="";
+  click("choose-crew1");
+  data.pickedFolder="/tmp/one-off";
+  let picked:Promise<void>;
+  draw().buttons.get("cn-folder")!({},{...cx,spawn:(f:Function)=>picked=f(cx)});
+  await picked!;
+  expect(draw().labels).toContain(data.pickedFolder);
+  click("source-0");acceptSearch();
+  expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
+  views[0].create_entry=1;draw();
+  expect(view.scope).toEqual({space:"s1",project:""});
+  expect(view.sourceChoices).toBeNull();
+  click("create");expect(sent("team_create")).toHaveLength(0);
+});
+
+test("session menus open toward the available space and stay inside a narrow window",()=>{
+  const host=globalThis as any, original=host.window;
+  try {
+    host.window={viewport_size:()=>({width:250,height:540})};
+    data.crews=[crew];data.sources=[namedSource];
+    start("create");click("choose-crew1");view.render().calls.on_size_change({width:250},cx);
+    for (const [y,anchor] of [[20,"top_left"],[475,"bottom_left"]]) {
+      findControl(view.render(),"cn-source-0").on_mouse_up.left({bounds:{y,height:36}},cx);
+      click("source-0");
+      expect(findControl(view.render(),"cn-popup-source-0").anchor).toBe(anchor);
+      expect(draw().slots.get("cn-popup-source-0")!.calls.w).toBeLessThanOrEqual(226);
+      keyInSearch("escape");
+    }
+  } finally {
+    if (original===undefined) delete host.window;
+    else host.window=original;
+  }
+});
+
+test("an automatic workspace name follows the first terminal, but the team keeps its saved root",()=>{
+  workspaces[0]={...workspaces[0],name:"child",named:false,tabs:[{id:"tab1"},{id:"tab2"}]};
+  data.panes=[{terminal:"other",tab:"different",cwd:"/other"},{tab:"tab1",terminal:null},
+    {terminal:"first",tab:"tab2",cwd:"/tmp/demo/child"}];
+  data.crews=[crew];start("create");click("choose-crew1");
+  expect(draw().labels).toContain("工作区 · 小队启动目录");
+  expect(draw().labels).toContain("首个终端当前目录 · /tmp/demo/child");
+  click("source-0");expect(sent("team_sources")[0]).toMatchObject(scope);
+  keyInSearch("escape");click("create");
+  expect(sent("team_create")[0]).toMatchObject(scope);
+});
+
 test("the real inactive sidebar row opens its own create form even for duplicate names",()=>{
   workspaces.push(destination);
   const row=new WorkspaceTree(()=>{}).controls(colors,destination,true);
@@ -2134,7 +2330,9 @@ test("a searchable local destination replaces source IDs, approval and target wi
   expect(sent("team_create")).toHaveLength(0);
   click("source-0");
   expect(sent("team_sources").at(-1)).toMatchObject({origin:"p1",space:"s2",project:destination.folder});
-  keyInSearch("escape");click("create");click("full-confirm");
+  keyInSearch("escape");
+  expect(draw().labels).toContain("协作授权");
+  click("permission");click("permission-full");click("create");click("full-confirm");
   const created=sent("team_create")[0];
   expect(created).toMatchObject({space:"s2",project:destination.folder,origin:"p1",confirm_full:true});
   expect(created).not.toHaveProperty("sources");
@@ -2155,11 +2353,86 @@ test("a removed or redirected target and an old session lookup cannot affect the
   late!(cx);
   expect(sent("team_sources")).toHaveLength(1);
   expect(view.scope.space).toBe("s2");
+  const stale=draw().buttons;
   workspaces[1]={...destination,folder:"/tmp/moved"};
-  click("create");click("source-0");
+  stale.get("cn-create")!({},cx);stale.get("cn-source-0")!({},cx);
+  expect(draw().labels).toContain("/tmp/moved");
+  stale.get("cn-create")!({},cx);stale.get("cn-source-0")!({},cx);
   workspaces.pop();click("create");
   expect(sent("team_sources")).toHaveLength(1);
   expect(sent("team_create")).toHaveLength(0);
+});
+
+test("changing a selected workspace folder refreshes an open draft and clears old sources and approval",()=>{
+  workspaces.push(destination);
+  data.crews=[crew];data.sources=[namedSource];
+  start("create");click("choose-crew1");view.entry.name.ref.set_value("保留草稿");
+  click("workspace");click("workspace-1");click("source-0");acceptSearch();
+  const layout=view.creationLayout;
+  click("permission");
+  const full=draw().buttons.get("cn-permission-full")!;
+  full({},cx);click("create");
+  const confirm=draw().buttons.get("cn-full-confirm")!;
+  const next={space:destination.id,project:"/tmp/新目录/demo"};
+  workspaces[1]={...destination,folder:next.project};
+  const changed=draw();
+  expect(changed.labels).toContain(next.project);
+  expect(changed.labels).not.toContain(destination.folder);
+  expect(changed.buttons.has("cn-full-confirm")).toBeFalse();
+  expect(view.entry.name.ref.value()).toBe("保留草稿");
+  expect(view.creationLayout).toBe(layout);
+  expect(view.sourceChoices).toBeNull();
+  expect(sent("templates").at(-1)).toMatchObject(next);
+  full({},cx);confirm({},cx);
+  expect(view.permission).toBe("collaboration");
+  expect(sent("team_create")).toHaveLength(0);
+  data.sources=[{...namedSource,id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab7"}];
+  click("source-0");acceptSearch();click("create");
+  expect(sent("team_sources").at(-1)).toMatchObject({...next,origin:"p1"});
+  expect(sent("team_create")[0]).toMatchObject({...next,origin:"p1",permission:"collaboration",
+    sources:{dev:{mode:"resume",id:data.sources[0].id}}});
+  expect(sent("team_create")[0]).not.toHaveProperty("workspace_choice");
+  expect(sent("tab.new")[0].props).toMatchObject(next);
+});
+
+test("a saved folder replaces old grants and lookup tickets without disturbing other workspaces",()=>{
+  data.crews=[crew];data.sources=[namedSource];data.slow=true;
+  workspaces.push(destination);
+  start("create");click("choose-crew1");click("workspace");click("workspace-1");
+  data.workspace_permission={permission:"full",revision:"old-folder"};
+  let late:Function;
+  draw().buttons.get("cn-source-0")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  expect(view.permission).toBe("full");
+  workspaces.push({...destination,id:"s3",folder:"/tmp/unrelated"});
+  draw();expect(view.menu).toBe("source-0");
+  workspaces[1]={...destination,folder:"/tmp/new"};
+  delete data.workspace_permission;
+  draw();late!(cx);
+  expect(view.search).toBeNull();
+  expect(view.menu).toBeNull();
+  expect(sent("team_sources")).toHaveLength(1);
+  click("create");
+  expect(sent("team_create")[0]).toMatchObject({space:"s2",project:"/tmp/new",permission:"collaboration"});
+  expect(sent("team_create")[0]).not.toHaveProperty("workspace_choice");
+});
+
+test("a remounted creation tab follows the new workspace directory while old team roles keep their project",()=>{
+  data.crews=[crew];data.sources=[namedSource];
+  start("create");click("choose-crew1");
+  const oldSubmit=view.entry.name.ref.listeners.get("submit");
+  workspaces[0].folder="/tmp/new-root";
+  views[0]={...views[0],project:workspaces[0].folder};
+  oldSubmit({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  options={...options,project:workspaces[0].folder};
+  view=new Workbench();view.init({},cx);
+  expect(draw().labels).toContain(workspaces[0].folder);
+  click("choose-crew1");click("source-0");acceptSearch();click("create");
+  expect(sent("team_sources")[0]).toMatchObject({space:scope.space,project:workspaces[0].folder});
+  expect(sent("team_create")[0]).toMatchObject({space:scope.space,project:workspaces[0].folder});
+  team("roles");click("live-add");click("source-0");acceptSearch();click("form-save");
+  expect(sent("team_sources").at(-1)).toMatchObject(scope);
+  expect(sent("team_add")[0]).toMatchObject(scope);
 });
 
 test("reopening New Team resets only a cross-workspace destination, normal focus preserves it",()=>{
@@ -2194,6 +2467,8 @@ test("name and ID filters keep distinct native sources through keyboard selectio
   expect(list.track_scroll).toBe(view.filterScroll);
   expect("overflow_y_scrollbar" in list).toBeTrue();
   expect(draw().labels).toContain("同名会话");
+  expect(view.search.cursor).toBe(1);
+  keyInSearch("up");
   acceptSearch();
   expect(view.menu).toBe("source-0");
   keyInSearch("down");acceptSearch();

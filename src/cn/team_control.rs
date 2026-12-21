@@ -4,7 +4,11 @@ use super::{adapter, runtime};
 use crate::hc::Core;
 use herdr_cn_runtime::{Probe, Target, is_local_terminal};
 use serde_json::{Value, json};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+    time::Duration,
+};
 
 const CHANGED: &str = "会话或终端已变更，请重新核对 / Session or terminal changed";
 static TRANSITION: Mutex<()> = Mutex::new(());
@@ -112,9 +116,7 @@ fn close_extra_on(
     if expected.is_empty()
         || core.hello["core"]["id"] != expected
         || team.is_empty()
-        || !key
-            .strip_prefix("@shell-")
-            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !extra_key(key)
     {
         return Err(CHANGED.into());
     }
@@ -123,6 +125,11 @@ fn close_extra_on(
         addr,
         shell_labels(core, &json!({"id":team,"member":key,"owner":key})),
     )
+}
+
+fn extra_key(key: &str) -> bool {
+    key.strip_prefix("@shell-")
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub(crate) fn close_extra(core: &str, team: &str, key: &str, addr: &str) -> Result<(), String> {
@@ -136,6 +143,164 @@ pub(crate) fn close_extra(core: &str, team: &str, key: &str, addr: &str) -> Resu
 fn shell_labels(core: &Core, r: &Value) -> Value {
     json!({"herdr-cn.slot":r["member"],"herdr-cn.slot-owner":r["owner"],
         "herdr-cn.slot-team":r["id"],"herdr-cn.slot-core":core.hello["core"]["id"]})
+}
+
+fn offline_seat(roles: &Value, shell: &Value) -> bool {
+    roles.as_array().is_some_and(|rows| {
+        rows.iter().any(|s| {
+            s["member"] == shell["member"]
+                && s["owner"] == shell["owner"]
+                && s["closed"] != true
+                && matches!(s["status"].as_str(), Some("exited" | "offline"))
+        })
+    })
+}
+
+// The window can review attached and hidden shell slots from the live
+// subscription without doing any RPC. A slot is unique only within its team.
+pub(crate) fn workspace_shells(
+    core: &Core,
+    live: &HashMap<String, Value>,
+    reviewed: &[Value],
+) -> Result<Vec<Value>, String> {
+    let mut teams = HashMap::new();
+    for team in reviewed {
+        let id = team["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(CHANGED)?;
+        if teams.insert(id, team).is_some() {
+            return Err(CHANGED.into());
+        }
+    }
+    let mut slots = BTreeMap::new();
+    for (addr, record) in live {
+        let labels = &record["labels"];
+        let Some(id) = labels["herdr-cn.slot-team"].as_str() else {
+            continue;
+        };
+        let Some(team) = teams.get(id) else { continue };
+        let member = labels["herdr-cn.slot"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(CHANGED)?;
+        let owner = labels["herdr-cn.slot-owner"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(CHANGED)?;
+        let claim = json!({"id":id,"member":member,"owner":owner,"terminal":addr,"core":core.hello["core"]["id"]});
+        let valid_seat = if extra_key(member) {
+            owner == member
+        } else {
+            offline_seat(&team["roles"], &claim)
+        };
+        if !valid_seat
+            || claim["core"].as_str().is_none_or(str::is_empty)
+            || !is_local_terminal(addr)
+            || record["address"] != *addr
+            || record["state"] != "live"
+            || !shell_record(record, &shell_labels(core, &claim))
+            || slots.insert((id, member), claim).is_some()
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(slots.into_values().collect())
+}
+
+// The subscription may be one event behind. Do not let a new or relabelled
+// shell escape review, or treat a reused local address as a reviewed shell.
+fn check_shell_list(core: &Core, reviewed: &[Value], shells: &[Value]) -> Result<(), String> {
+    let mut live = HashMap::new();
+    if !reviewed.is_empty() {
+        for row in list(core, json!({}))? {
+            let address = row["address"].as_str().ok_or(CHANGED)?.to_owned();
+            if live.insert(address, row).is_some() {
+                return Err(CHANGED.into());
+            }
+        }
+    }
+    if workspace_shells(core, &live, reviewed)? != shells {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+fn shell_seat(snapshot: &Value, shell: &Value) -> bool {
+    fn contains(node: &Value, key: &Value) -> bool {
+        node == key
+            || (node.is_object() && (contains(&node["a"], key) || contains(&node["b"], key)))
+    }
+    let key = &shell["member"];
+    let team = &snapshot["team"];
+    team["id"] == shell["id"]
+        && team["layout"]
+            .as_array()
+            .is_some_and(|tabs| tabs.iter().any(|tab| contains(tab, key)))
+        && (key.as_str().is_some_and(extra_key) || offline_seat(&snapshot["conversations"], shell))
+}
+
+pub(crate) fn delete_workspace_teams(
+    core: &Core,
+    spaces: &[String],
+    reviewed: &[Value],
+    shells: &[Value],
+    confirm_idle: bool,
+) -> Result<(), String> {
+    let _guard = TRANSITION
+        .try_lock()
+        .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
+    let rt = runtime()?;
+    let current = || {
+        if std::ptr::eq(adapter::connection()?.as_ref(), core) {
+            Ok(())
+        } else {
+            Err(CHANGED.to_string())
+        }
+    };
+    let preflight = || {
+        current()?;
+        check_shell_list(core, reviewed, shells)?;
+        for team in reviewed {
+            let mut owned = shells.iter().filter(|s| s["id"] == team["id"]).peekable();
+            if owned.peek().is_none() {
+                continue;
+            }
+            let snapshot = rt.request(json!({"op":"team_snapshot","space":team["space"],
+                "project":team["project"],"id":team["id"],"size":1}))?;
+            if !owned.all(|s| shell_seat(&snapshot, s)) {
+                return Err(CHANGED.to_string());
+            }
+        }
+        Ok(())
+    };
+    preflight()?;
+    rt.delete_workspace_teams(
+        spaces,
+        reviewed,
+        confirm_idle,
+        |target, status| {
+            current()?;
+            stop(core, target, status)
+        },
+        || {
+            // Role stops can take long enough for other terminals to change.
+            // Repeat the full check before touching any independent shell.
+            preflight()?;
+            for shell in shells {
+                current()?;
+                close_shell(
+                    core,
+                    shell["terminal"].as_str().ok_or(CHANGED)?,
+                    shell_labels(core, shell),
+                )?;
+            }
+            if !shells.is_empty() {
+                check_shell_list(core, reviewed, &[])?;
+            }
+            current()
+        },
+    )
 }
 
 fn existing(core: &Core, r: &Value) -> Result<Option<String>, String> {
@@ -159,14 +324,7 @@ fn shell(core: &Core, r: &Value) -> Result<Value, String> {
     let snapshot = runtime()?
         .request(json!({"op":"team_snapshot","id":r["id"],"space":r["space"],
         "project":r["project"],"size":1}))?;
-    if !snapshot["conversations"].as_array().is_some_and(|rows| {
-        rows.iter().any(|s| {
-            s["member"] == r["member"]
-                && s["owner"] == r["owner"]
-                && s["closed"] != true
-                && matches!(s["status"].as_str(), Some("exited" | "offline"))
-        })
-    }) {
+    if !offline_seat(&snapshot["conversations"], r) {
         return Err(CHANGED.into());
     }
     let address = if let Some(address) = existing(core, r)? {
@@ -293,6 +451,135 @@ mod tests {
         core
     }
 
+    fn slot(team: &str, member: &str, owner: &str, address: &str) -> Value {
+        json!({"address":address,"state":"live","labels":{"herdr-cn.slot-team":team,
+            "herdr-cn.slot-core":"local","herdr-cn.slot":member,"herdr-cn.slot-owner":owner}})
+    }
+
+    #[test]
+    fn workspace_shells_only_review_bound_offline_or_extra_slots() {
+        let core = fake(|_| panic!("window review must not issue Core calls"));
+        let reviewed = [
+            json!({"id":"m","roles":[{"member":"dev","owner":"route","status":"offline","closed":false}]}),
+        ];
+        let mut live = HashMap::from([
+            ("t1".to_string(), slot("m", "dev", "route", "t1")),
+            ("t2".to_string(), slot("m", KEY, KEY, "t2")),
+            ("t3".to_string(), slot("other", KEY, KEY, "t3")),
+        ]);
+        let claims = workspace_shells(&core, &live, &reviewed).unwrap();
+        assert_eq!(claims.len(), 2);
+        assert_eq!(claims[0]["terminal"], "t2");
+        assert_eq!(claims[1]["terminal"], "t1");
+        let snapshot = json!({"team":{"id":"m","layout":[{"axis":"row","a":KEY,"b":"dev"}]},
+            "conversations":reviewed[0]["roles"]});
+        assert!(claims.iter().all(|s| shell_seat(&snapshot, s)));
+        for (pointer, value, i) in [
+            ("/team/id", json!("elsewhere"), 0),
+            ("/team/layout/0/a", json!("other"), 0),
+            ("/conversations/0/owner", json!("new"), 1),
+            ("/conversations/0/closed", json!(true), 1),
+            ("/conversations/0/status", json!("closed"), 1),
+            ("/conversations/0/status", json!("idle"), 1),
+        ] {
+            let mut conflicting = snapshot.clone();
+            *conflicting.pointer_mut(pointer).unwrap() = value;
+            assert!(!shell_seat(&conflicting, &claims[i]));
+        }
+        for (field, value) in [
+            ("herdr-cn.slot-core", "previous"),
+            ("herdr-cn.slot-owner", "changed"),
+            ("herdr-cn.slot", "other"),
+            ("herdr-cn.task", "@team"),
+            ("herdr-cn.route", "route"),
+            ("herdr.space", "ordinary"),
+        ] {
+            let mut stale = live.clone();
+            stale.get_mut("t1").unwrap()["labels"][field] = json!(value);
+            assert!(workspace_shells(&core, &stale, &reviewed).is_err());
+        }
+        live.insert("t4".to_string(), slot("m", KEY, KEY, "t4"));
+        assert!(workspace_shells(&core, &live, &reviewed).is_err());
+        live.remove("t4");
+        live.insert("m/t4".to_string(), slot("m", KEY, KEY, "m/t4"));
+        live.remove("t2");
+        assert!(workspace_shells(&core, &live, &reviewed).is_err());
+    }
+
+    #[test]
+    fn workspace_shell_stop_verifies_the_review_and_leaves_other_teams_alone() {
+        // Isolate the process-wide runtime and connection, like the window tests.
+        const MARKER: &str = "HERDR_TEST_WORKSPACE_SHELLS";
+        const TEST: &str = "cn::team_control::tests::workspace_shell_stop_verifies_the_review_and_leaves_other_teams_alone";
+        let Ok(token) = std::env::var(MARKER) else {
+            let token = uuid::Uuid::new_v4().to_string();
+            let root = std::env::temp_dir().join(&token);
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(MARKER, &token)
+                .env("HERDR_CN_HOME", &root)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let root = std::env::temp_dir().join(uuid::Uuid::parse_str(&token).unwrap().to_string());
+        assert_eq!(crate::mods::app_dir(), root);
+        let live = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let rows = live.clone();
+        let core = fake(move |req| {
+            let mut rows = rows.lock().unwrap();
+            if req["method"] == "terminal.kill" {
+                assert_eq!(req["params"]["terminal"], "t1");
+                rows.remove("t1").unwrap();
+                return json!({});
+            }
+            assert_eq!(req["method"], "terminal.list");
+            let labels = req["params"]["labels"].as_object().unwrap();
+            let matched = rows
+                .values()
+                .filter(|r| labels.iter().all(|(k, v)| r["labels"][k] == *v))
+                .collect::<Vec<_>>();
+            json!({"terminals":matched})
+        });
+        assert!(crate::cn::start(core.clone()));
+        let rt = runtime().unwrap();
+        let id = rt
+            .request(
+                json!({"op":"team_create","space":"s","project":root,"name":"Demo","layout":[KEY]}),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reviewed = [json!({"id":id,"name":"Demo","space":"s","project":root,"roles":[]})];
+        live.lock()
+            .unwrap()
+            .insert("t1".into(), slot(&id, KEY, KEY, "t1"));
+        live.lock()
+            .unwrap()
+            .insert("t2".into(), slot("other", KEY, KEY, "t2"));
+        let shells = workspace_shells(&core, &live.lock().unwrap(), &reviewed).unwrap();
+        let commit = |selection: &[Value]| {
+            delete_workspace_teams(&core, &["s".into()], &reviewed, selection, false)
+        };
+        assert!(commit(&[]).is_err());
+        assert_eq!(live.lock().unwrap().len(), 2);
+        assert!(rt.deleted_team(&id).unwrap().is_none());
+        commit(&shells).unwrap();
+        assert!(rt.deleted_team(&id).unwrap().is_some());
+        assert!(live.lock().unwrap().contains_key("t2"));
+        assert!(commit(&shells).is_err());
+        crate::cn::shutdown();
+    }
+
     #[test]
     fn extra_shell_checks_generation_owner_and_confirmed_exit() {
         let labels = json!({"herdr-cn.slot":KEY,"herdr-cn.slot-team":"m","herdr-cn.slot-owner":KEY,"herdr-cn.slot-core":"local"});
@@ -356,6 +643,7 @@ mod tests {
         let bin = std::env::current_exe().unwrap();
         let target = Target {
             mission: "m".into(),
+            team_name: "Demo".into(),
             task: "@team".into(),
             ownership: "route".into(),
             terminal: "t1".into(),

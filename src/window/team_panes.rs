@@ -67,7 +67,7 @@ pub(super) fn local_shell(record: &Value, props: &Value, core: &Value) -> bool {
 
 // Remove a hidden seat and collapse its split. Do not alter the saved tree:
 // an offline role can come back to that exact position.
-fn filtered(node: &Value, exclude: &impl Fn(&str) -> bool) -> Option<Value> {
+pub(super) fn filtered(node: &Value, exclude: &impl Fn(&str) -> bool) -> Option<Value> {
     if let Some(id) = node.as_str() {
         return (!exclude(id)).then(|| node.clone());
     }
@@ -125,7 +125,7 @@ pub(super) fn project_shells(snapshot: &mut Value, shells: Value) {
     snapshot["conversations"] = Value::Array(roles);
 }
 
-fn insert(n: &mut Value, id: &str, key: &str, axis: Axis) -> bool {
+pub(super) fn insert(n: &mut Value, id: &str, key: &str, axis: Axis) -> bool {
     if *n == id {
         *n = json!({"axis":if matches!(axis,Axis::Row){"row"}else{"column"},"a":id,"b":key});
         return true;
@@ -133,7 +133,7 @@ fn insert(n: &mut Value, id: &str, key: &str, axis: Axis) -> bool {
     n.is_object() && (insert(&mut n["a"], id, key, axis) || insert(&mut n["b"], id, key, axis))
 }
 
-fn update(team: &Value) -> Value {
+pub(super) fn update(team: &Value) -> Value {
     json!({"op":"team_layout","operation_id":Uuid::new_v4().simple().to_string(),
         "space":team["space"],"project":team["project"],"id":team["id"],
         "expected_crew":team["crew"],"expected_layout":team["layout"],"expected_tab_names":team["tab_names"],
@@ -198,7 +198,7 @@ impl AppWindow {
             self.model.tab_of(pane)?.root.find(pane)?,
         )
     }
-    fn seat_snapshot(&self, pane: &str) -> Result<Value, String> {
+    pub(super) fn seat_snapshot(&self, pane: &str) -> Result<Value, String> {
         let p = self.seat_props(pane).ok_or(CHANGED)?;
         crate::cn::call(
             json!({"op":"team_snapshot","space":p["space"],"project":p["project"],"id":p["team"],"size":1}),
@@ -321,9 +321,11 @@ impl AppWindow {
         focus: bool,
     ) -> Result<Value, String> {
         if !is_local_terminal(address)
-            || self
-                .seat_props(&split.pane)
-                .is_none_or(|p| p["team"] != split.update["id"])
+            || self.seat_props(&split.pane).is_none_or(|p| {
+                p["team"] != split.update["id"]
+                    || p["space"] != split.update["space"]
+                    || p["project"] != split.update["project"]
+            })
         {
             return Err(CHANGED.into());
         }
@@ -563,7 +565,7 @@ mod tests {
         assert!(!local_shell(&rec, &props, &json!("other")));
         rec["labels"]["herdr-cn.task"] = json!("@team");
         assert!(!local_shell(&rec, &props, &core));
-        let mut snap = json!({"team":{"layout":[{"axis":"row","a":"dev","b":"qa"}],"crew":{"members":[{"id":"dev","agent":"codex"}]}},
+        let mut snap = json!({"team":{"space":"s","project":"/one","layout":[{"axis":"row","a":"dev","b":"qa"}],"crew":{"members":[{"id":"dev","agent":"codex"}]}},
           "conversations":[{"member":"dev","owner":"x","status":"offline"},{"member":"qa","owner":"y","closed":true}]});
         project_shells(
             &mut snap,

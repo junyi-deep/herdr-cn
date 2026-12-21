@@ -16,14 +16,7 @@ const actions = {
   team_retry:"Grant full access and restart",
 };
 
-export function permissionSummary(t,team) {
-  const level = team.permission ?? "inherit";
-  const [name,description] = levels[level] ?? levels.inherit;
-  return column().gap(4)
-    .child(row().gap(8).child(label(t,t.l("Team permissions")))
-      .child(text(t.l(name),level==="full" ? t.blocked:t.foreground,12).font_medium().tooltip(t.l(description))))
-    .child(label(t,t.l("New roles use this default. Retries keep the role’s permissions.")));
-}
+const launchScope = view => JSON.stringify([view.scope.space,view.scope.project,view.data.workspace_permission?.revision ?? null]);
 
 function permissionReview(t,level,heading) {
   const [,info,icon,color]=levels[level];
@@ -54,12 +47,22 @@ function memberDraft(form) {
 }
 
 export const permissions = {
-  permissionMenu(t,member,role,all=false) {
+  syncLaunchPermission() {
+    const draft = this.form?.target ? this.form : this;
+    const scope = launchScope(this);
+    if (draft.permissionScope===scope) return;
+    this.review = null;
+    draft.permissionScope = scope;
+    draft.chosePermission = false;
+    draft.permission = this.data.workspace_permission?.permission ?? (draft.target ? currentPermission(draft.target) : "collaboration");
+  },
+
+  permissionMenu(t,member,role,all=false,draft=this) {
     const {l} = t, team = this.data.team;
     const id = all ? "team-permission" : role ? "permission-"+member.id : "permission";
-    const current = all ? currentPermission(team) : role ? currentPermission(team,role) : this.permission;
+    const current = all ? currentPermission(team) : role ? currentPermission(team,role) : draft.permission;
     const mixed = all && team.crew.members.some(p=>currentPermission(team,this.role(p.id))!==current);
-    const open = this.menu===id;
+    const open = draft.menu===id, scope = draft.permissionScope;
     const option = (key,trigger) => {
       const [name,info,icon,color] = levels[key];
       const selected = key===current && !mixed;
@@ -67,18 +70,19 @@ export const permissions = {
       const title = (all ? l("Apply to all roles")+" · " : role ? "@"+member.id+" · " : "")+caption+
         (trigger && mixed ? "" : " · "+l(info));
       return button(t,trigger ? id : id+"-"+key,caption,() => {
+        if (!role && !all && scope!==draft.permissionScope) return;
         if (trigger) {
-          this.menu = open ? null : id;
+          draft.menu = open ? null : id;
           this.review = null;
           return;
         }
-        this.menu = null;
-        if (selected) return;
+        draft.menu = null;
+        if (selected && (all || role)) return;
         this.error = "";
         this.review = null;
         if (all) this.reviewTeam(team,key);
         else if (role) this.reviewPermission(team,member,role,key);
-        else this.permission = key;
+        else { draft.permission = key; draft.chosePermission = true; }
       },trigger ? "" : selected ? "on" : "plain",trigger && mixed ? "shield" : icon,title,trigger && mixed ? t.muted : t[color])
         .w_full().flex_none().justify_start().text_color(trigger && mixed?t.muted:key==="full"?t.blocked:t.foreground)
         .when((role || all) && trigger,el=>el.h(26).px(6).gap(4).rounded(8).text_size(11.5))
@@ -91,17 +95,32 @@ export const permissions = {
     const trigger = h_flex().w_full().child(option(current,true));
     const menuWidth = t.en ? 198 : 152;
     return h_flex().w(role || all ? (t.en ? 157:113) : menuWidth).max_w_full().flex_none()
-      .child(picker(this,t,id,trigger,()=>column().gap(2).children(Object.keys(levels).map(key=>option(key,false))),menuWidth));
+      .child(picker(draft,t,id,trigger,()=>column().gap(2).children(Object.keys(levels).map(key=>option(key,false))),menuWidth));
   },
 
-  permissionPicker(t) {
-    const {l} = t, current = this.permission;
+  permissionPicker(t,draft=this) {
+    const {l} = t, current = draft.permission, saved = this.data.workspace_permission;
+    const scope = draft.permissionScope;
+    const forget = () => {
+      if (scope!==launchScope(this) || draft!==(this.form?.target ? this.form : this)) return;
+      this.review = draft.menu = null;
+      this.mutate({op:"workspace_permission_reset",...this.scope,
+        ...(draft.target ? {id:draft.target.id} : {origin:creationOrigin(this)}),
+        workspace_choice:saved.revision},()=>{draft.permissionScope=null;});
+    };
+    const hint = draft.chosePermission ? "Remember this choice for the workspace on success." :
+      saved ? "Using the saved workspace permission." : draft.target ?
+        "New roles use this default. Retries keep the role’s permissions." : "Choose a permission to remember it in this workspace.";
     return column().gap(6)
       .child(row().gap(8)
-        .child(label(t,l("Team permissions")))
-        .child(this.permissionMenu(t)))
+        .child(label(t,l(draft.target ? "New role permissions" : "Team permissions")))
+        .child(this.permissionMenu(t,null,null,false,draft)))
+      .when(!this.review,el=>el.child(row().gap(6)
+        .child(label(t,l(hint)).flex_1().whitespace_normal())
+        .when(saved,line=>line.child(button(t,"permission-forget",l("Forget"),forget,"plain",null,
+          l("Forget the workspace permission. Existing roles are unchanged.")).flex_none()))))
       .when(!this.review,el => el.child(text(l(levels[current][1]),current==="full" ? t.blocked:t.muted,12)))
-      .when(!!this.review,el => el.child(this.fullConfirmation(t,review => this.create(review))));
+      .when(!!this.review,el => el.child(this.fullConfirmation(t,review => draft.target ? this.saveCrew(review) : this.create(review))));
   },
 
   teamRoster(team) {
@@ -213,7 +232,7 @@ export const permissions = {
     }
     const team = this.data.team;
     if (team?.id!==r.id) return false;
-    if (r.op==="team_add") return team.permission==="full" && this.form?.target?.id===r.id && review.draft===memberDraft(this.form)
+    if (r.op==="team_add") return this.form?.permission==="full" && this.form?.target?.id===r.id && review.draft===memberDraft(this.form)
       && JSON.stringify(this.data.team.crew)===JSON.stringify(r.expected_crew);
     if (this.form || !(this.docked || this.showPeople)) return false;
     if (r.op==="team_permission") return currentPermission(team)===r.expected_permission &&
@@ -236,7 +255,24 @@ export const permissions = {
       return this.fail("The workspace is unavailable.");
     this.menu = null;
     const role = request.op==="team_retry" ? this.role(request.member) : null;
-    const full = (creating ? request.permission : currentPermission(team,role))==="full";
+    const adding = request.op==="team_add", draft = adding ? this.form : this;
+    const full = (creating || adding ? draft.permission : currentPermission(team,role))==="full";
+    let remembered = false;
+    if (creating || adding) {
+      const saved = this.data.workspace_permission;
+      if (draft.permissionScope!==launchScope(this) || this.unavailable ||
+          (adding && !saved && !draft.chosePermission && currentPermission(team)!==draft.permission))
+        return this.fail("Details changed. Review permissions again.");
+      if (saved || draft.chosePermission || full) {
+        request.workspace_choice = saved?.revision ?? "";
+        if (creating || saved || draft.chosePermission) request.permission = draft.permission;
+        const member = request.member;
+        const elsewhere = adding && ([member.cwd,member.worktree].some(p=>p && p!==this.scope.project) ||
+          member.args.some(arg=>/^--(cd|cwd|worktree)(=|$)/.test(arg) ||
+            (member.agent==="codex" && arg.startsWith("-C")) || (member.agent==="claude" && arg.startsWith("-w"))));
+        remembered = saved?.permission==="full" && !elsewhere;
+      }
+    }
     if (review) {
       const valid = full && this.reviewCurrent() && JSON.stringify(request)===JSON.stringify(review.request);
       this.review = null;
@@ -244,7 +280,7 @@ export const permissions = {
       if (!creating && !matchesView(request,review.pane))
         return this.fail("The workspace is unavailable.");
       request.confirm_full = true;
-    } else if (full) {
+    } else if (full && !remembered) {
       this.error = "";
       this.review = {request,pane:this.view.pane,terminal:this.view.terminal,draft:memberDraft(this.form)};
       if (!this.reviewCurrent()) this.fail("Details changed. Review permissions again.");
@@ -259,6 +295,11 @@ export const permissions = {
     const target = r.op==="team_create" ? r.name : "@"+(r.op==="team_add" ? r.member.id : r.member);
     const action = l(actions[r.op]);
     return permissionReview(t,"full",l("Full access")+" · "+target)
+      .when(r.workspace_choice!==undefined,el=>el
+        .child(text(r.project,t.foreground,12).truncate().text_ellipsis_middle().tooltip(r.project))
+        .child(text(l(this.data.workspace_permission?.permission==="full" ?
+          "Confirm this different folder for this role only." :
+          "Future teams and new roles in this workspace will use full access automatically."),t.blocked,12).whitespace_normal()))
       .child(footer()
         .child(button(t,"full-cancel",l("Cancel"),() => { this.review = null; }))
         .child(button(t,"full-confirm",action,() => {

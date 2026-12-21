@@ -13,6 +13,8 @@ mod pane_size;
 mod team_dividers;
 mod titlebar;
 mod teams;
+mod workspace_folder;
+mod workspace_category;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -2536,6 +2538,7 @@ impl AppWindow {
             self.model.spaces.retain(|s| s.machine.as_deref().is_none_or(|m| states.contains_key(m)));
             changed |= before != self.model.spaces.len();
         }
+        self.finish_category_removal(window, cx);
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
             cx.notify();
@@ -3173,6 +3176,7 @@ impl AppWindow {
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
         }
+        let folder = folder.or_else(|| workspace_folder::tab_root(self.model.space(&space)?));
         let follow = folder.is_none();
         let folder = folder.unwrap_or_else(|| self.folder_for(&space));
         let on = self.machine_of(&space);
@@ -3682,6 +3686,10 @@ impl AppWindow {
                 args["id"] = json!(id);
                 ("rename space", "empty: named after its folder", current)
             }
+            "pane.rename" if Self::team_seat_arg(&args).is_some() => {
+                let current = match self.team_caption(&args) { Ok(name) => name, Err(e) => return self.fail(e) };
+                ("Rename pane", "Leave empty to restore the automatic pane title.", current)
+            }
             "pane.rename" => {
                 let id = Self::owned(&args, "pane").or_else(|| self.model.focused_pane());
                 let current = id.as_deref().and_then(|i| self.model.tab_of(i)?.root.find(i)?.title.clone());
@@ -3785,6 +3793,9 @@ impl AppWindow {
                     _ => return self.fail("tab.move needs index or by"),
                 };
                 if !moved { return self.fail(format!("no tab {id:?}")); }
+            }
+            "pane.rename" if Self::team_seat_arg(a).is_some() => {
+                if let Err(e) = self.rename_team_pane(a) { return self.fail(e); }
             }
             "pane.rename" => {
                 let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) else { return self.fail("no pane to rename") };
@@ -4791,6 +4802,9 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
+            Request::WorkspaceFolderPick { space, project } => self.pick_workspace_folder(space, project, window, cx),
+            Request::ReviewCategory { category } => self.review_category(category, window, cx),
+            Request::CommitCategory { overlay, confirm_idle } => self.commit_category(&overlay, confirm_idle, window, cx),
             Request::TeamLayoutApplied { space, project, team } => {
                 self.restore_team_proportions(&space, &project, &team);
                 cx.notify();
@@ -5352,6 +5366,7 @@ impl AppWindow {
                 });
             }
         }
+        let head = self.team_header_menu(head, &n.id, cx);
         let head = head.child(self.render_slot(&format!("{}#frame", n.id), cx));
         if h.hover() {
             let head = head.absolute().left_0().right_0().opacity(0.).group_hover(group, |s| s.opacity(1.));

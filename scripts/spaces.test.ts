@@ -599,13 +599,13 @@ test("space rows keep the full label and omit matching git details after an emoj
 });
 
 // The workspace sidebar uses its own SpaceList, separate from mods/spaces.
-const sheetSource = (await Promise.all(["portraits","teams","delete-team","rename-team",
-  "team-actions","workspace-tree","team-agents","spaces","agents","menus","main"].map(
+const sheetSource = (await Promise.all(["portraits","workspace-folders","folder-menu","teams","delete-team","rename-team",
+  "category-delete","categories","team-actions","workspace-tree","team-agents","spaces","agents","menus","sidebar-controls","main"].map(
   name => modSource("sheet-side/"+name+".js")))).join("\n");
 const zh = JSON.parse(await readFile(new URL("../defaults/zh-CN.json", import.meta.url), "utf8"));
 const tr = (text:string) => zh[text] ?? text;
 
-function sheetRows(letters = false) {
+function sheetRows(letters = false, sharedData = new Map<string,any>(), saved = new Map<string,string>()) {
   const element = (path?: string) => {
     const node: any = { path, childrenList: [] };
     const el: any = new Proxy(node, { get(target, key: string) {
@@ -620,22 +620,30 @@ function sheetRows(letters = false) {
     } });
     return el;
   };
-  const saved = new Map<string,string>(), calls: unknown[] = [], overlays: unknown[] = [];
+  const calls: unknown[] = [], overlays: unknown[] = [];
   const spaces: any[] = [{ id:"s1", name:"Project", tabs:[] }, { id:"s2", name:"Second", tabs:[] }];
-  const tabs = { teams:new Map<string,any[]>(), views:[] as any[], panes:[] as any[], revision:1, seenRevision:0, reads:[] as any[] };
+  const tabs = { teams:new Map<string,any[]>(), folders:{} as Record<string,string[]>, views:[] as any[], panes:[] as any[], revision:1, seenRevision:0, reads:[] as any[] };
   const state = {native:[] as any[], terminals:[] as any[], orders:[] as string[][], grouped:false,renames:[] as any[],closed:[] as string[]};
   let checking = true;
   let options: any;
   const { SpaceList, AgentList, SheetSide } = new Function(
     "v_flex", "h_flex", "div", "svg", "layoutOptions", "spaces", "checking", "localStorage", "run", "cn", "openOverlay",
     "image", "panes", "agents", "terminals", "focused", "shared", "setAgentOrder", "View",
-    "props","closeOverlay","keys","window","InputState","Input","updates",
+    "props","closeOverlay","keys","window","InputState","Input","updates","setShared","machines","Popup","notify",
     sheetSource + "; return { SpaceList, AgentList, SheetSide };")(
     element, element, element, element, () => ({space_marks:letters ? "letter" : "color"}), () => spaces, () => checking,
     { getItem:(k:string) => saved.get(k), setItem:(k:string,v:string) => saved.set(k,v) },
     (op:string, args:any) => calls.push({op,...args}),
     (req:any) => {
       if (req.op === "revision") return req.roles ? tabs.revision+tabs.seenRevision : tabs.revision;
+      if (req.op === "workspace_folders") return tabs.folders;
+      if (req.op === "workspace_folder_pick") return calls.push(req);
+      if (req.op === "category_review") return calls.push(req);
+      if (req.op === "category_commit") return calls.push(req);
+      if (req.op === "team_delete") {
+        calls.push(req);
+        return {id:req.id};
+      }
       if (req.op === "teams") {
         tabs.reads.push(req);
         return {teams:tabs.teams.get(req.space)};
@@ -654,15 +662,20 @@ function sheetRows(letters = false) {
     (overlay:unknown) => overlays.push(overlay),
     element, () => tabs.panes,
     () => state.native, () => state.terminals, () => null,
-    (key:string) => key === "agents.sort" && state.grouped ? "grouped" : null,
+    (key:string) => key === "agents.sort" && state.grouped ? "grouped" : sharedData.get(key) ?? null,
     (order:string[]) => state.orders.push(order), class {},
     ()=>options,(id:string)=>state.closed.push(id),()=>[],()=>({platform:"windows"}),
     {new:({value}:{value:string})=>({value:()=>value,set_value:(next:string)=>value=next,
       on(){},focus(){},set_selected_range(){},release(){}})}, {new:element}, () => ({app:{}}),
+    (key:string,value:any)=>sharedData.set(key,structuredClone(value)),()=>[],
+    {new:(id:string,trigger:any)=>element().id(id).child(trigger)},
+    (n:unknown)=>calls.push({op:"notify",n}),
   );
   const cx = { notify(){}, stop_propagation(){cx.stops++;}, stops:0, focus_handle:()=>({focus(){}}),spawn(){} };
   const list = new SpaceList(cx,true);
   const side = new SheetSide();
+  side.spaces = list;
+  side.scroll = {scroll_to_item(){}};
   side.agents = new AgentList(cx,false);
   checking = false;
   function row(hasTeams:boolean, width = 268, tree = false, w = spaces[0]) {
@@ -677,7 +690,7 @@ function sheetRows(letters = false) {
     return view.menu;
   }
   const rename = () => popup("rename");
-  return {row, list, calls, overlays, saved, cx, spaces,tabs,draw,state,side,theme,popup,rename};
+  return {row, list, calls, overlays, saved, cx, spaces,tabs,draw,state,side,theme,popup,rename,sharedData};
 }
 
 function expectSheetButton(button:any, label:string) {
@@ -843,6 +856,106 @@ test("sidebar context menus use the clicked workspace, ordinary tab and owner-sc
     expect(overlays.at(-1)).toMatchObject({mod:"herdr-cn",modal:true,kind:"dialog",frame:"none",props:{
       page:"role-action",action,member:"dev",owner:"route3",team:"a",space:"s1",project:"/one"}});
   }
+});
+
+test("right-click and keyboard request a native folder picker for the clicked local workspace only",()=>{
+  for (const rail of [false,true]) {
+    const {draw,cx,spaces,popup,theme,state,calls,overlays}=sheetRows();
+    const folder="/old/双人  ";
+    Object.assign(spaces[0],{name:"Demo",folder});
+    Object.assign(spaces[1],{name:"Demo",folder:"/new",active:true});
+    const row=sidebarElement(draw(180,rail)[0],"space-s1");
+    expect(row.tooltip).toBe("Demo\n"+folder);
+    expect(row.accessibility_label).toBe("Demo");
+    expect(Object.hasOwn(row,"focus")).toBeTrue();
+    if (rail) row.on_key_down({keystroke:"shift-f10"},cx);
+    else {
+      expect(row.childrenList[0].childrenList[1].tooltip).toBe(row.tooltip);
+      row.on_mouse_down_right({},cx);
+    }
+    expect(overlays.at(-1)).toMatchObject({props:{menu:"space",space:"s1",machine:null,project:folder}});
+    const menu=popup(), first=menu.render(theme), stale=menu.render(theme);
+    const button=sidebarElement(first,"menu-item-2");
+    expect(button.accessibility_label).toBe("Change workspace folder…");
+    expect(tr(button.accessibility_label)).toBe("修改工作区目录…");
+    expect(button.tooltip).toContain(folder);
+    expect(button.role).toBe("button");
+    expect(button.tab_index).toBe(0);
+    expect(Object.hasOwn(button,"focus")).toBeTrue();
+    if (rail) {
+      first.on_key_down({key:"down"},cx);first.on_key_down({key:"down"},cx);
+      first.on_key_down({key:"enter"},cx);
+    } else button.on_click({},cx);
+    sidebarElement(stale,"menu-item-2").on_click({},cx);
+    expect(state.closed).toEqual(["menu"]);
+    expect(calls).toEqual([{op:"workspace_folder_pick",space:"s1",project:folder}]);
+    expect(spaces[0].folder).toBe(folder);
+    expect(spaces[1].folder).toBe("/new");
+  }
+});
+
+test("folder changes are unavailable for remote workspaces and stale menu actions fail closed",()=>{
+  const {row,cx,spaces,popup,theme,calls}=sheetRows();
+  spaces[0].machine="host";spaces[0].folder="/repo";
+  row(false).on_mouse_down_right({},cx);
+  expect(popup().spaceItems().some((item:any)=>item.label==="Change workspace folder…")).toBeFalse();
+  spaces[0].machine=null;
+  row(false).on_mouse_down_right({},cx);
+  const button=sidebarElement(popup().render(theme),"menu-item-2");
+  spaces[0].folder="/other";
+  button.on_key_down({key:"space"},cx);
+  expect(calls).toEqual([{op:"notify",n:expect.objectContaining({level:"error"})}]);
+});
+
+test("after a folder change, old team actions use their saved project and new teams use the current folder",()=>{
+  const {draw,cx,spaces,tabs,state,side,popup,theme,calls}=sheetRows();
+  spaces.length=1;
+  const w=spaces[0];
+  w.folder="/old";w.active=true;w.tabs=[{id:"live",active:true}];
+  const old={id:"a",space:"s1",name:"同名",project:"/old",roles:[{member:"dev",owner:"first",terminal:"t1",status:"idle"}]};
+  const fresh={...old,id:"b",project:"/new",roles:[]};
+  tabs.teams.set("s1",[old,fresh,{...old,id:"c",project:"/elsewhere"},{...old,id:"d",space:"s2"}]);
+  tabs.views=[{id:"a",space:"s1",project:"/old",page:"team",tab:"live",active:true,terminal:"t1"}];
+  const first=draw();
+  expect(first).toHaveLength(3);
+  spaces[0]={...w,folder:"/new"};
+  tabs.folders={s1:["/old"],s2:["/elsewhere"]};
+  const [space,team,role,newRow,...rest]=draw();
+  expect(rest).toHaveLength(0);
+  expect(tabs.reads.at(-1)).toEqual({op:"teams",space:"s1",project:"",roles:true});
+  expect(space.tooltip).toContain("/new");
+  expect(sidebarElement(team,"space-team-s1-a").tooltip).toContain("/old");
+  expect(role.tooltip).toContain("/old");
+  expect(side.agents.source().map((a:any)=>[a.team.id,a.focused])).toEqual([["a",true]]);
+  sidebarElement(first[0],"space-team-new-s1").on_click({},cx);
+  sidebarElement(team,"space-team-s1-a").on_click({},cx);
+  role.on_click({},cx);
+  sidebarElement(newRow,"space-team-s1-b").on_click({},cx);
+  expect(calls).toMatchObject([
+    {op:"tab.new",space:"s1",props:{page:"create",project:"/new"}},
+    {op:"tab.new",space:"s1",props:{page:"team",team:"a",project:"/old"}},
+    {op:"tab.new",space:"s1",props:{page:"team",team:"a",project:"/old",team_target:{owner:"first",terminal:"t1"}}},
+    {op:"tab.new",space:"s1",props:{page:"team",team:"b",project:"/new"}},
+  ]);
+  sidebarElement(team,"space-team-s1-a").on_mouse_down_right({},cx);
+  popup().render(theme).on_key_down({key:"enter"},cx);
+  const rename=popup("rename");
+  expect(sidebarElement(rename.render(theme),"team-rename-dialog-scroll").childrenList[0].childrenList[1].tooltip).toBe("/old");
+  rename.name.set_value("Old");rename.save(cx);
+  expect(state.renames[0]).toMatchObject({space:"s1",id:"a",project:"/old",name:"Old"});
+  expect(calls.at(-1)).toEqual({op:"tab.rename",id:"live",name:"Old"});
+  tabs.revision++;
+  const oldRow=draw()[1];
+  sidebarElement(oldRow,"space-team-s1-a-delete").on_click({},cx);
+  const remove=popup("delete");
+  expect(sidebarElement(remove.render(theme),"team-delete-dialog-scroll").childrenList[0].childrenList[2].tooltip).toBe("/old");
+  remove.confirm(cx);
+  expect(calls.at(-1)).toMatchObject({op:"team_delete",space:"s1",id:"a",project:"/old"});
+  const count=calls.length;
+  delete tabs.folders.s1;
+  role.on_click({},cx);
+  expect(calls).toHaveLength(count);
+  expect(draw().some((r:any)=>sidebarElement(r,"space-team-s1-a"))).toBeFalse();
 });
 
 test("team renaming updates only matching open tabs, ignores double submits, cancellation and a stale name",()=>{
@@ -1268,4 +1381,681 @@ test("workspace agent teams fold independently and open activity or the selected
   state.grouped=false;
   expect(ids()).toEqual(["agent-section-status-blocked",parent.id,"agent-role-s1-a-qa","agent-role-s1-a-dev",
     second.id,"agent-role-s1-b-qa","agent-role-s1-b-dev"]);
+});
+
+// Exercise the header triggers and the same popup/overlay callbacks the mod
+// renders, including the bridge between the sidebar and the dialog's VM.
+function sidebarElement(node:any,id:string):any {
+  if (!node || typeof node !== "object") return;
+  if (node.id === id) return node;
+  for (const child of node.childrenList ?? []) {
+    const hit = sidebarElement(child,id);
+    if (hit) return hit;
+  }
+  if (Object.hasOwn(node,"content")) return sidebarElement(node.content,id);
+}
+
+function sheetActions(f:ReturnType<typeof sheetRows>) {
+  const {side,theme,cx} = f;
+  const spaces = () => side.spaceList(theme,false,false,160);
+  const agents = () => side.agentList(theme,false);
+  const click = (node:any,id:string) => sidebarElement(node,id).on_click({},cx);
+  const menu = (id:string) => {
+    const render = id === "sheet-agent-fold" ? agents : spaces;
+    click(render(),id);
+    const popup = sidebarElement(render(),"sheet-side-menu");
+    expect(popup).toBeDefined();
+    return popup;
+  };
+  const open = () => {
+    click(spaces(),"sheet-categories");
+    return f.popup("categories");
+  };
+  const choose = (dialog:any,id:string) => click(dialog.render(theme),id);
+  return {spaces,agents,click,menu,open,choose};
+}
+
+function workspaceFilterRows(menu:any) {
+  return menu.childrenList.map((_:unknown,i:number)=>sidebarElement(menu,"menu-item-"+i));
+}
+
+test("workspace headers filter whole team, agent and command branches by pane identity and retain selection",()=>{
+  const f = sheetRows();
+  const {side,sharedData,spaces,tabs,list,calls,cx,draw} = f;
+  const a = sheetActions(f);
+  const header = a.spaces();
+  expectSheetButton(sidebarElement(header,"sheet-filter"),"Filter sessions");
+  expectSheetButton(sidebarElement(header,"sheet-space-fold"),"Expand or collapse workspace sessions");
+  expectSheetButton(sidebarElement(header,"sheet-categories"),"Workspace categories");
+  expectSheetButton(sidebarElement(header,"sheet-new-space"),"New space");
+  expect(draw(44,true)).toHaveLength(2);
+  spaces[0].tabs = ["team","shell","agent","mod"].map(id=>({id,name:"Same",named:true,active:id==="agent"}));
+  spaces[0].active = true;
+  tabs.teams.set("s1",[{id:"ta",space:"s1",project:"/repo",name:"Same",roles:[{member:"dev",status:"ready"}]}]);
+  tabs.views = [{page:"team",space:"s1",id:"ta",project:"/repo",tab:"team"}];
+  tabs.revision++;
+  tabs.panes = [{tab:"team",mod:"herdr-cn"},{tab:"shell",mod:"files"},{tab:"shell",terminal:"t2"},
+    {tab:"agent",terminal:"t3"},{tab:"agent",terminal:"t4",program:{agent:true,name:"Agent"}},{tab:"mod",mod:"editor"}];
+  const ids = () => draw().map((r:any) => Object.hasOwn(r,"id") ? r.id : r.childrenList[1].id);
+  expect(ids()).toEqual(["space-s1","space-team-s1-ta","space-role-s1-ta-dev","space-tab-shell","space-tab-agent","space-tab-mod","space-s2"]);
+  const filter = () => sidebarElement(a.spaces(),"sheet-side-menu");
+  const selected = () => workspaceFilterRows(filter()).map((r:any) => r.aria_selected);
+  const first = a.menu("sheet-filter");
+  expect(workspaceFilterRows(first).map((r:any) => r.accessibility_label)).toEqual(["All","Teams","Agent sessions","Command lines","Show categories"]);
+  expect(selected()).toEqual([true,true,true,true,true]);
+  expect(first.childrenList[0].tooltip).toBe("Clear all");
+  first.on_key_down({key:"down"},cx);
+  first.on_key_down({key:"enter"},cx);
+  expect(selected()).toEqual([false,false,true,true,true]);
+  expect(filter().childrenList[0].childrenList.at(-1).childrenList[0].path).toEndWith("/minus.svg");
+  expect(ids()).toEqual(["space-s1","space-tab-shell","space-tab-agent","space-s2"]);
+  expect(list.activeAt).toBe(2);
+  a.click(filter(),"menu-item-3");
+  expect(ids()).toEqual(["space-s1","space-tab-agent","space-s2"]);
+  expect(list.activeAt).toBe(1);
+  a.click(filter(),"menu-item-1");
+  expect(selected()).toEqual([false,true,true,false,true]);
+  expect(ids()).toEqual(["space-s1","space-team-s1-ta","space-role-s1-ta-dev","space-tab-agent","space-s2"]);
+  filter().on_key_down({key:"space"},cx);
+  expect(selected()).toEqual([false,false,true,false,true]);
+  expect(filter().childrenList[0].tooltip).toBe("Select all");
+  a.click(filter(),"menu-item-0");
+  expect(ids()).toHaveLength(7);
+  a.click(filter(),"menu-item-0");
+  expect(selected()).toEqual([false,false,false,false,true]);
+  expect(ids()).toEqual(["space-s1","space-s2"]);
+  expect(list.activeAt).toBe(0);
+  a.click(filter(),"menu-item-3");
+  filter().on_key_down({key:"escape"},cx);
+  expect(side.dropdown).toBeNull();
+  expect(ids()).toEqual(["space-s1","space-tab-shell","space-s2"]);
+  const restored = sheetRows(false,sharedData);
+  const restoredActions = sheetActions(restored);
+  expect(sidebarElement(restoredActions.spaces(),"sheet-filter").aria_selected).toBeTrue();
+  expect(workspaceFilterRows(restoredActions.menu("sheet-filter")).map((r:any)=>r.aria_selected)).toEqual([false,false,false,true,true]);
+  expect(calls).toEqual([]);
+});
+
+test("legacy single filters remain selected and upgrade to multiple types at the first change",()=>{
+  for (const [legacy,expected] of [
+    ["all",[true,true,true,true]],["teams",[false,true,false,false]],["commands",[false,false,false,true]],
+    ["agents",[false,false,true,false]],["other",[true,true,true,true]],[[],[false,false,false,false]],
+  ] as const) {
+    const f = sheetRows();
+    f.sharedData.set("cn.workspace.filter",legacy);
+    const a = sheetActions(f);
+    const menu = a.menu("sheet-filter");
+    expect(workspaceFilterRows(menu).map((row:any) => row.aria_selected)).toEqual([...expected,true]);
+    expect(f.sharedData.get("cn.workspace.filter")).toEqual(legacy);
+    if (legacy === "teams") {
+      a.click(menu,"menu-item-2");
+      expect(f.sharedData.get("cn.workspace.filter")).toEqual(["teams","agents"]);
+    }
+  }
+});
+
+test("both fold menus keep keyboard actions and show text without leading glyphs",()=>{
+  for (const id of ["sheet-space-fold","sheet-agent-fold"]) {
+    const f = sheetRows();
+    const menu = sheetActions(f).menu(id);
+    expect(menu.childrenList.map((row:any)=>row.tooltip)).toEqual(["Expand all","Collapse all"]);
+    for (const row of menu.childrenList) {
+      expect(row.childrenList).toHaveLength(1);
+      expect(row.childrenList[0].childrenList).toEqual([row.tooltip]);
+    }
+    menu.on_key_down({key:"enter"},f.cx);
+    expect(f.side.dropdown).toBeNull();
+  }
+});
+
+test("fold all keeps workspaces visible and expands through folded categories, machines and roles",()=>{
+  const f = sheetRows();
+  const a = sheetActions(f);
+  const {list,spaces,tabs,saved,draw,calls} = f;
+  spaces[1].tabs = [{id:"terminal"}];
+  tabs.teams.set("s1",[{id:"a",space:"s1",project:"/repo",name:"Team",roles:[{member:"qa",status:"idle"}]}]);
+  expect(draw()).toHaveLength(5);
+  const menu = () => a.menu("sheet-space-fold");
+  a.click(menu(),"menu-item-1");
+  expect(draw().map((r:any)=>r.id)).toEqual(["space-s1","space-s2"]);
+  expect(sheetRows(false,new Map(),saved).list.tree.foldedTeams.size).toBe(2);
+  list.folded.add("remote");list.tree.foldedRoles.add("a");list.tree.categories.folded.add("group");
+  a.click(menu(),"menu-item-0");
+  expect(draw()).toHaveLength(5);
+  for (const key of ["machines.folded","teams.folded","roles.folded","categories.folded"])
+    expect(saved.get(key)).toBe("[]");
+  expect(calls).toEqual([]);
+});
+
+test("agent fold menu affects status and workspace groups, nested teams and helpers without reordering or focusing",()=>{
+  for (const grouped of [true,false]) {
+    const f = sheetRows();
+    const a = sheetActions(f);
+    const {side,state,tabs,calls,saved} = f;
+    side.agents.persist = true;
+    state.grouped = grouped;
+    state.native.push({address:"t9",space:"s1",space_name:"Project",tab:"tab9",pane:"p9",title:"Same",
+      status:"idle",seq:1,program:{name:"Codex",agent:true,icon:"codex.svg"}});
+    state.terminals.push({address:"t10",state:"live",parent:"t9",status:"idle",name:"helper"});
+    tabs.teams.set("s1",[{id:"a",space:"s1",project:"/repo",name:"Same",
+      roles:["qa","dev"].map(member=>({member,status:"idle"}))}]);
+    const menu = () => a.menu("sheet-agent-fold");
+    const ids = () => sidebarElement(a.agents(),"sheet-agents").childrenList.map((r:any)=>r.id);
+    const section = grouped ? "agent-section-space-s1" : "agent-section-status-idle";
+    expectSheetButton(sidebarElement(a.agents(),"sheet-agent-fold"),"Expand or collapse agent groups");
+    const original = ids();
+    expect(original).toHaveLength(6);
+    a.click(menu(),"menu-item-1");
+    expect(ids()).toEqual([section]);
+    expect(JSON.parse(saved.get("helpers.folded")!)).toEqual({t9:true});
+    a.click(a.agents(),section);
+    expect(ids()).toEqual([section,"agent-t9","agent-team-s1-a"]);
+    a.click(menu(),"menu-item-0");
+    expect(ids()).toEqual(original);
+    expect(state.orders.every(order=>order.join() === "t9")).toBeTrue();
+    expect(calls).toEqual([]);
+  }
+});
+
+test("category manager groups stable workspace IDs, assigns from context, persists and deletes without closing sessions",()=>{
+  const f = sheetRows();
+  const a = sheetActions(f);
+  const {sharedData,saved,spaces,theme,calls,draw,cx,list} = f;
+  Object.assign(spaces[0],{name:"Project",folder:"/same",active:true,tabs:[{id:"original",active:true}]});
+  Object.assign(spaces[1],{name:"Project",folder:"/same"});
+  const key = (id:string) => JSON.stringify([null,id]);
+  const category = () => sharedData.get("cn.workspace.categories");
+  const first = a.open();
+  first.name.set_value("  ");
+  a.choose(first,"category-save");
+  expect(first.error).toBeTruthy();
+  first.name.set_value("Backend");
+  a.choose(first,"category-space-"+key("s2"));
+  a.choose(first,"category-save");
+  const id = category()[0].id;
+  expect(category()).toEqual([{id,name:"Backend",members:[key("s2")]}]);
+  const ids = () => draw().map((r:any)=>r.id);
+  const header = "sheet-category-"+key(id);
+  expect(ids()).toEqual([header,"space-s2","sheet-category-"+key(""),"space-s1","space-tab-original"]);
+  expect(list.activeAt).toBe(4);
+  a.click(a.spaces(),header);
+  expect(ids()).not.toContain("space-s2");
+  const restored = sheetRows(false,sharedData,saved);
+  expect(restored.draw().map((r:any)=>r.id)).toEqual([header,"sheet-category-"+key(""),"space-s1"]);
+  a.click(a.spaces(),header);
+  const second = a.open();
+  a.choose(second,"category-new");
+  second.name.set_value("backend");
+  a.choose(second,"category-save");
+  expect(second.error).toBeTruthy();
+  second.name.set_value("Frontend");
+  a.choose(second,"category-space-"+key("s2"));
+  a.choose(second,"category-save");
+  expect(category().map((c:any)=>c.members)).toEqual([[],[key("s2")]]);
+  const s1 = sidebarElement(a.spaces(),"space-s1");
+  s1.on_mouse_down_right({},cx);
+  const menu = f.popup();
+  expectSheetButton(sidebarElement(menu.render(theme),"menu-item-1"),"Set category…");
+  a.click(menu.render(theme),"menu-item-1");
+  a.choose(f.popup("assign"),"category-item-"+id);
+  expect(category().map((c:any)=>c.members)).toEqual([[key("s1")],[key("s2")]]);
+  expect(ids().slice(0,3)).toEqual([header,"space-s1","space-tab-original"]);
+  const edit = () => {const dialog = a.open(); a.choose(dialog,"category-item-"+id); return dialog;};
+  const cancel = edit();
+  cancel.name.set_value("Ignore");
+  a.choose(cancel,"category-cancel");
+  expect(category()[0].name).toBe("Backend");
+  const rename = edit();
+  rename.name.set_value("Renamed");
+  a.choose(rename,"category-save");
+  expect(category()[0]).toEqual({id,name:"Renamed",members:[key("s1")]});
+  const remove = edit();
+  a.choose(remove,"category-delete");
+  expect(category()).toHaveLength(2);
+  a.choose(remove,"category-confirm");
+  expect(category()).toHaveLength(1);
+  expect(ids().slice(-3)).toEqual(["sheet-category-"+key(""),"space-s1","space-tab-original"]);
+  expect(calls).toEqual([]);
+});
+
+test("workspace category edits refuse stale writes and preserve hidden IDs",()=>{
+  const f = sheetRows();
+  const a = sheetActions(f);
+  const {sharedData} = f;
+  const key = (machine:string|null,id:string) => JSON.stringify([machine,id]);
+  const group = {id:"one",name:"One",members:[key(null,"s1"),key("offline","offline/s3")]};
+  sharedData.set("cn.workspace.categories",[group]);
+  const edit = () => {
+    const dialog = a.open();
+    a.choose(dialog,"category-item-one");
+    return dialog;
+  };
+  const current = edit();
+  current.name.set_value("Current");
+  a.choose(current,"category-save");
+  expect(sharedData.get("cn.workspace.categories")).toEqual([{...group,name:"Current"}]);
+  const stale = edit();
+  stale.name.set_value("Stale");
+  sharedData.set("cn.workspace.categories",[{...group,name:"From another window"}]);
+  a.choose(stale,"category-save");
+  expect(stale.error).toBeTruthy();
+  expect(sharedData.get("cn.workspace.categories")).toEqual([{...group,name:"From another window"}]);
+});
+
+test("dragging a workspace across category rows and headers preserves all of its sessions and stays on the same machine",()=>{
+  const f = sheetRows();
+  const {spaces,sharedData,saved,cx,calls,list} = f;
+  const a = sheetActions(f);
+  const key = (id:string,machine:string|null=null) => JSON.stringify([machine,id]);
+  const header = (id:string,machine:string|null=null) => "sheet-category-"+key(id,machine);
+  Object.assign(spaces[0],{name:"Project",folder:"/same",tabs:[{id:"original",active:true}],active:true});
+  Object.assign(spaces[1],{name:"Project",folder:"/same"});
+  spaces.push({id:"lab/s1",machine:"lab",name:"Project",folder:"/same",tabs:[]});
+  list.shown.add("lab/s1");
+  const original = structuredClone(spaces);
+  const groups = "cn.workspace.categories";
+  sharedData.set(groups,[
+    {id:"one",name:"One",members:[key("s1"),key("lab/s1","lab")]},
+    {id:"two",name:"Two",members:[key("s2")]},
+    {id:"empty",name:"Empty",members:[]},
+  ]);
+  const row = (id:string) => sidebarElement(a.spaces(),id);
+  const members = () => sharedData.get(groups).map((c:any)=>c.members);
+  const drag = (from:string,to:string) => {
+    row("space-"+from).on_mouse_down_left({},cx);
+    row(to).on_mouse_move({pressed_button:"left"},cx);
+    row(to).on_mouse_up({},cx);
+    expect(list.pressed).toBeNull();
+    expect(list.over).toBeNull();
+  };
+  expect(row(header("empty")).tooltip).toContain("Empty");
+  expect(row(header(""))).toBeDefined();
+  drag("s1","space-s2");
+  expect(members()).toEqual([[key("lab/s1","lab")],[key("s2"),key("s1")],[]]);
+  drag("s1",header("empty"));
+  expect(members()).toEqual([[key("lab/s1","lab")],[key("s2")],[key("s1")]]);
+  drag("s1",header(""));
+  expect(members()).toEqual([[key("lab/s1","lab")],[key("s2")],[]]);
+  a.click(a.spaces(),header("two"));
+  expect(row("space-s2")).toBeUndefined();
+  drag("s1",header("two"));
+  expect(members()).toEqual([[key("lab/s1","lab")],[key("s2"),key("s1")],[]]);
+  expect(row("space-s2")).toBeDefined();
+  expect(saved.get("categories.folded")).toBe("[]");
+  drag("s1",header("one","lab"));
+  drag("s1","space-lab/s1");
+  expect(members()).toEqual([[key("lab/s1","lab")],[key("s2"),key("s1")],[]]);
+  drag("lab/s1",header("empty","lab"));
+  expect(members()).toEqual([[],[key("s2"),key("s1")],[key("lab/s1","lab")]]);
+  expect(spaces).toEqual(original);
+  expect(calls).toEqual([]);
+  expect(row("space-tab-original").aria_selected).toBeTrue();
+  const restored = sheetRows(false,sharedData,saved);
+  expect(restored.draw().map((r:any)=>r.id)).toEqual([header("one"),header("two"),"space-s1","space-s2",header("empty"),header("")]);
+  drag("s1","space-s2");
+  expect(calls).toEqual([{op:"space.move",id:"s1",index:2}]);
+});
+
+test("stale drag targets and cancelled drags cannot change categories or invoke Core moves",()=>{
+  const f = sheetRows();
+  const {sharedData,cx,calls,side,spaces} = f;
+  const a = sheetActions(f);
+  const key = (id:string) => JSON.stringify([null,id]);
+  const groups = "cn.workspace.categories";
+  const initial = [{id:"one",name:"One",members:[key("s1")]},{id:"two",name:"Two",members:[key("s2")]}];
+  for (const mode of ["cancel","deleted","moved","source","target"]) {
+    sharedData.set(groups,structuredClone(initial));
+    const panel = a.spaces();
+    const first = sidebarElement(panel,"space-s1");
+    const to = sidebarElement(panel,mode === "deleted" ? "sheet-category-"+key("two") : "space-s2");
+    first.on_mouse_down_left({},cx);
+    to.on_mouse_move({pressed_button:"left"},cx);
+    if (mode === "cancel") side.cancelSpaceDrag(cx);
+    if (mode === "deleted") sharedData.set(groups,[initial[0]]);
+    if (mode === "moved") sharedData.set(groups,[{...initial[0],members:[]},initial[1]]);
+    const before = structuredClone(sharedData.get(groups));
+    const hidden = mode === "source" ? spaces.shift() : mode === "target" ? spaces.pop() : undefined;
+    to.on_mouse_up({},cx);
+    if (hidden) mode === "source" ? spaces.unshift(hidden) : spaces.push(hidden);
+    expect(sharedData.get(groups)).toEqual(before);
+    expect(calls).toEqual([]);
+  }
+});
+
+test("category assignment separates the workspace and path with full keyboard and hover details",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const {theme,spaces,cx,sharedData}=f;
+  sharedData.set("cn.workspace.categories",[{id:"dev",name:"开发",members:[]}]);
+  const name="目录切换验证".repeat(18), folder="/projects/"+"长目录 with spaces/".repeat(18)+"原项目";
+  Object.assign(spaces[0],{name,folder});
+  const open=()=>{
+    sidebarElement(a.spaces(),"space-s1").on_mouse_down_right({},cx);
+    a.click(f.popup().render(theme),"menu-item-1");
+    return sidebarElement(f.popup("assign").render(theme),"category-target");
+  };
+  const summary=open();
+  expect(summary).toBeDefined();
+  expect(summary.tooltip).toBe(name+"\n"+folder);
+  expect(summary.accessibility_label).toBe(summary.tooltip);
+  expect(summary.tab_index).toBe(0);
+  expect(Object.hasOwn(summary,"focus")).toBeTrue();
+  expect(Object.hasOwn(summary,"flex_none")).toBeTrue();
+  expect(summary.childrenList.map((line:any)=>line.childrenList)).toEqual([[name],[folder]]);
+  for (const line of summary.childrenList) {
+    expect(Object.hasOwn(line,"truncate")).toBeTrue();
+    expect(Object.hasOwn(line,"flex_none")).toBeTrue();
+    expect(line.min_w).toBe(0);
+    expect(parseInt(line.line_height)).toBeGreaterThan(line.text_size);
+  }
+  expect(Object.hasOwn(summary.childrenList[1],"text_ellipsis_middle")).toBeTrue();
+  const edit=a.open();
+  a.choose(edit,"category-item-dev");
+  const row=sidebarElement(edit.render(theme),'category-space-[null,"s1"]');
+  expect(row.tooltip).toContain(folder);
+  expect(Object.hasOwn(row.childrenList[1].childrenList[1],"text_ellipsis_middle")).toBeTrue();
+  spaces[0].folder="";
+  const folderless=open();
+  expect(folderless.childrenList).toHaveLength(1);
+  expect(folderless.tooltip).toBe(name);
+});
+
+function categoryDeleteFixture(statuses:string[],count=1) {
+  const f=sheetRows();
+  const spaces=Array.from({length:count},(_,i)=>({
+    id:"s"+i, name:"项目".repeat(40), folder:"/projects/"+"very long path/".repeat(18)+i,
+    machine:i%2?"test-host":null, tabs:2, terminals:3,
+    teams:[{id:"team"+i,name:"同名小队",project:"/previous/"+i,shells:i,
+      roles:statuses.map((status,j)=>({member:"dev-"+i+"-"+j,status}))}]
+  }));
+  const snapshot={name:"工作区分类".repeat(12),spaces};
+  f.overlays.push({props:{categoryDelete:snapshot}});
+  const dialog=f.popup("batch");
+  const draw=()=>dialog.render(f.theme);
+  const control=(name:string)=>sidebarElement(draw(),"category-delete-"+name);
+  const click=(node:any)=>node.on_click({},f.cx);
+  return {f,dialog,snapshot,draw,control,click};
+}
+
+test("batch deletion reviews every workspace, team, extra shell and member before one host commit",()=>{
+  const {f,control,click,snapshot}=categoryDeleteFixture(["idle","done","failed","exited","offline","closed"],20);
+  const list=control("list");
+  expect(list.max_h).toBeGreaterThan(0);
+  expect(list.max_h).toBeLessThanOrEqual(300);
+  expect(Object.hasOwn(list,"overflow_y_scrollbar")).toBeTrue();
+  expect(list.childrenList).toHaveLength(20);
+  for(const i of [0,19]){
+    const {name,folder,machine}=snapshot.spaces[i];
+    const space=sidebarElement(list,"category-delete-space-"+i);
+    expect(space.tab_index).toBe(0);
+    expect(space.tooltip).toContain(name);
+    expect(space.tooltip).toContain(folder);
+    expect(space.tooltip).toContain(machine ?? tr("This computer"));
+    expect(space.tooltip).toContain("2");
+    expect(space.tooltip).toContain("3");
+    const team=sidebarElement(list,"category-delete-team-"+i+"-0");
+    expect(team.tooltip).toContain("同名小队");
+    expect(team.tooltip).toContain("/previous/"+i);
+    expect(team.tooltip).toContain(String(i));
+    expect(sidebarElement(list,"category-delete-role-"+i+"-0-5").tooltip).toContain("@dev-"+i+"-5");
+  }
+  expect(control("idle")).toBeUndefined();
+  const ok=control("confirm");
+  expect(ok.disabled).toBeFalse();
+  click(ok); click(ok); click(control("cancel"));
+  expect(f.calls).toEqual([{op:"category_commit",confirm_idle:false}]);
+  expect(f.state.closed).toEqual([]);
+});
+
+test("batch deletion needs an explicit idle check for unreported roles, and cancelling expires the review",()=>{
+  const {f,control,click}=categoryDeleteFixture(["idle","unreported"]);
+  const before=control("confirm");
+  expect(before.disabled).toBeTrue();
+  click(before);
+  const idle=control("idle");
+  expect(idle.tab_index).toBe(0);
+  expect(idle.tooltip).toBe(idle.accessibility_label);
+  expect(idle.aria_selected).toBeFalse();
+  click(idle);
+  const enabled=control("confirm");
+  expect(enabled.disabled).toBeFalse();
+  expect(control("idle").aria_selected).toBeTrue();
+  click(control("idle")); click(enabled);
+  expect(f.calls).toEqual([]);
+  click(control("idle")); click(control("confirm"));
+  expect(f.calls).toEqual([{op:"category_commit",confirm_idle:true}]);
+  for (const escape of [true,false]){
+    const cancel=categoryDeleteFixture(["done"]);
+    const old=cancel.control("confirm");
+    if (escape) cancel.draw().on_key_down({key:"escape"},cancel.f.cx);
+    else cancel.click(cancel.control("cancel"));
+    cancel.click(old);
+    expect(cancel.f.calls).toEqual([]);
+    expect(cancel.f.state.closed).toEqual(["batch"]);
+  }
+});
+
+test("one busy, unrecognized or transitional role blocks the entire category deletion",()=>{
+  for(const status of ["working","waiting_permission","busy","ready","stopping","disconnected","unknown",""]){
+    const {f,dialog,control,click}=categoryDeleteFixture(["unreported","idle",status]);
+    expect(control("confirm").disabled).toBeTrue();
+    expect(control("blocked")).toBeDefined();
+    click(control("confirm"));
+    dialog.confirm(f.cx);
+    expect(f.calls).toEqual([]);
+    expect(f.state.closed).toEqual([]);
+  }
+});
+
+test("a rejected batch commit stays read-only until the user dismisses the dialog",()=>{
+  const {f,control,click}=categoryDeleteFixture(["idle"]);
+  let attempts=0;
+  f.calls.push=()=>{attempts++;throw Error("Stale review");};
+  const ok=control("confirm");
+  click(ok);
+  expect(control("confirm").disabled).toBeTrue();
+  click(ok);
+  expect(attempts).toBe(1);
+  expect(f.state.closed).toEqual([]);
+  click(control("cancel"));
+  expect(f.state.closed).toEqual(["batch"]);
+});
+
+test("all category headings use one folder glyph, right-click edits the exact category and keyboard deletion keeps workspaces",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const {draw,sharedData,theme,cx,calls,popup}=f;
+  const pref="cn.workspace.categories";
+  const groups=[{id:"one",name:"Dev",members:[JSON.stringify([null,"s2"])]},{id:"empty",name:"Other",members:[]}];
+  sharedData.set(pref,groups);
+  const header=(id:string)=>draw().find((r:any)=>r.id==="sheet-category-"+JSON.stringify([null,id]));
+  for (const id of ["one","empty",""]) {
+    const row=header(id);
+    expect(row.childrenList[0].path).toEndWith("/folder.svg");
+    expect(row.tooltip).toBeTruthy();
+    expect(Object.hasOwn(row,"on_mouse_down_right")).toBe(!!id);
+  }
+  header("one").on_click({},cx);
+  expect(header("one").childrenList[0].path).toEndWith("/folder.svg");
+  header("empty").on_mouse_down_right({},cx);
+  const edit=popup().render(theme);
+  for (const [i,caption] of ["Edit category","Delete category","Delete category and all workspaces…"].entries()) {
+    const row=sidebarElement(edit,"menu-item-"+i);
+    expect(row.accessibility_label).toBe(caption);
+    expect(row.tooltip).toBeTruthy();
+  }
+  a.click(edit,"menu-item-0");
+  const form=popup("edit");
+  expect(form.name.value()).toBe("Other");
+  form.name.set_value("Release");
+  a.choose(form,"category-save");
+  expect(sharedData.get(pref)[1].name).toBe("Release");
+  const remove=()=>{
+    header("one").on_key_down({keystroke:"shift-f10"},cx);
+    const menu=popup().render(theme);
+    menu.on_key_down({key:"down"},cx);
+    menu.on_key_down({key:"enter"},cx);
+    return popup("only");
+  };
+  const cancel=remove();
+  a.choose(cancel,"category-cancel");
+  expect(sharedData.get(pref)).toHaveLength(2);
+  a.choose(remove(),"category-confirm");
+  expect(sharedData.get(pref).map((c:any)=>c.id)).toEqual(["empty"]);
+  expect(draw().map((r:any)=>r.id)).toContain("space-s2");
+  expect(calls).toEqual([]);
+});
+
+test("bulk category action requests a native review once without modifying the list or blindly dispatching space.close",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const {draw,sharedData,theme,cx,calls,popup}=f;
+  const pref="cn.workspace.categories";
+  const group={id:"one",name:"QA",members:[JSON.stringify([null,"s2"])]};
+  sharedData.set(pref,[group]);
+  const open=()=>{draw()[0].on_mouse_down_right({},cx);return popup().render(theme);};
+  const menu=open();
+  a.click(menu,"menu-item-2");a.click(menu,"menu-item-1");
+  expect(calls).toEqual([{op:"category_review"}]);
+  expect(sharedData.get(pref)).toEqual([group]);
+  const old=open();
+  sharedData.set(pref,[{...group,members:[]}]);
+  a.click(old,"menu-item-2");
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toMatchObject({op:"notify"});
+});
+
+function categoryDragFixture() {
+  const f=sheetRows(), a=sheetActions(f);
+  const {cx,spaces,list,sharedData}=f;
+  const key=(id:string,machine:string|null=null)=>JSON.stringify([machine,id]);
+  const header=(id:string,machine:string|null=null)=>"sheet-category-"+key(id,machine);
+  const pref="cn.workspace.categories";
+  const one={id:"one",name:"One",members:[key("s1"),key("lab/s1","lab")]};
+  const two={id:"two",name:"Two",members:[key("s2")]};
+  const empty={id:"empty",name:"Empty",members:[]};
+  sharedData.set(pref,structuredClone([one,empty,two]));
+  Object.assign(spaces[0],{active:true,tabs:[{id:"original",active:true}]});
+  spaces.push({id:"lab/s1",machine:"lab",name:"Remote",tabs:[]});
+  list.shown.add("lab/s1");
+  const row=(id:string)=>sidebarElement(a.spaces(),id);
+  const drag=(from:string,to:string,beforeRelease?:()=>void)=>{
+    row(from).on_mouse_down_left({},cx);
+    row(to).on_mouse_move({pressed_button:"left"},cx);
+    beforeRelease?.();
+    row(to).on_mouse_up({},cx);
+    expect(list.pressed).toBeNull();
+    expect(list.over).toBeNull();
+  };
+  return {f,a,key,header,pref,one,two,empty,row,drag};
+}
+
+test("category drag reorders folded and empty headings at the destination index without moving sessions",()=>{
+  const {f,a,key,header,pref,one,two,empty,row,drag}=categoryDragFixture();
+  const {spaces,sharedData,saved,calls}=f;
+  const original=structuredClone(spaces);
+  a.click(a.spaces(),header("one"));
+  expect(row("space-s1")).toBeUndefined();
+  drag(header("one"),header("two"));
+  expect(sharedData.get(pref)).toEqual([empty,two,one]);
+  drag(header("one"),header("empty"));
+  expect(sharedData.get(pref)).toEqual([one,empty,two]);
+  drag(header("empty"),header("two"));
+  expect(sharedData.get(pref)).toEqual([one,two,empty]);
+  const restored=sheetRows(false,sharedData,saved);
+  expect(restored.draw().map((r:any)=>r.id)).toEqual([header("one"),header("two"),"space-s2",header("empty"),header("")]);
+  a.click(a.spaces(),header("one"));
+  expect(row("space-tab-original").aria_selected).toBeTrue();
+  drag("space-s1",header("empty"));
+  expect(sharedData.get(pref)).toEqual([
+    {...one,members:[key("lab/s1","lab")]},two,{...empty,members:[key("s1")]}]);
+  expect(spaces).toEqual(original);
+  expect(calls).toEqual([]);
+  expect(f.overlays).toEqual([]);
+});
+
+test("category drag ignores uncategorized, workspace rows, cross-machine drops, cancellation and stale order without writing",()=>{
+  const {f,a,header,pref,one,two,empty,drag}=categoryDragFixture();
+  const {calls,cx,sharedData}=f;
+  const first=header("one"),last=header("two");
+  const initial=sharedData.get(pref);
+  drag(header(""),first);
+  drag(first,header(""));
+  drag(first,first);
+  drag(first,"space-s2");
+  drag(first,header("two","lab"));
+  drag(first,last,()=>a.spaces().on_window_mouse_move({pressed_button:null},cx));
+  drag(first,last,()=>sidebarElement(a.spaces(),"sheet-spaces").on_mouse_up({},cx));
+  expect(sharedData.get(pref)).toBe(initial);
+  expect(initial).toEqual([one,empty,two]);
+  const changed=[empty,one,two];
+  drag(first,last,()=>sharedData.set(pref,changed));
+  expect(sharedData.get(pref)).toBe(changed);
+  expect(changed).toEqual([empty,one,two]);
+  expect(calls).toEqual([]);
+});
+
+test("category drag preserves concurrent edits when the order is still current",()=>{
+  const {f,header,pref,one,two,empty,drag}=categoryDragFixture();
+  const edited={...empty,name:"Renamed",members:two.members};
+  const moved={...two,members:[]};
+  drag(header("two"),header("one"),()=>f.sharedData.set(pref,[one,edited,moved]));
+  expect(f.sharedData.get(pref)).toEqual([moved,one,edited]);
+  expect(f.calls).toEqual([]);
+});
+
+test("Show categories toggles folded workspaces immediately and persists independently of session type filters",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const {spaces,sharedData,saved,tabs}=f;
+  const key=(id:string)=>JSON.stringify([null,id]);
+  const header=(id:string)=>"sheet-category-"+key(id);
+  const pref="cn.workspace.categories";
+  const groups=[
+    {id:"two",name:"Two",members:[key("s2")]},
+    {id:"empty",name:"Empty",members:[]},
+    {id:"one",name:"One",members:[key("s1")]},
+  ];
+  sharedData.set(pref,structuredClone(groups));
+  spaces[0].tabs=[{id:"shell"},{id:"agent"}];
+  tabs.panes=[{tab:"shell",terminal:"t1"},{tab:"agent",terminal:"t2",program:{agent:true,name:"Agent"}}];
+  const ids=(fixture:ReturnType<typeof sheetRows>)=>fixture.draw().map((r:any)=>r.id);
+  const grouped=[header("two"),"space-s2",header("empty"),header("one"),header("")];
+  a.click(a.spaces(),header("one"));
+  expect(ids(f)).toEqual(grouped);
+  const folded=saved.get("categories.folded");
+  const menu=()=>sidebarElement(a.spaces(),"sheet-side-menu");
+  const selected=()=>workspaceFilterRows(menu()).map((r:any)=>r.aria_selected);
+  const initial=a.menu("sheet-filter");
+  const show=sidebarElement(initial,"menu-item-4");
+  expect(show.accessibility_label).toBe("Show categories");
+  expect(show.tooltip).toBeTruthy();
+  expect(show.aria_selected).toBeTrue();
+  a.click(initial,"menu-item-4");
+  expect(selected()).toEqual([true,true,true,true,false]);
+  expect(ids(f)).toEqual(["space-s1","space-tab-shell","space-tab-agent","space-s2"]);
+  a.click(menu(),"menu-item-0");
+  expect(selected()).toEqual([false,false,false,false,false]);
+  expect(ids(f)).toEqual(["space-s1","space-s2"]);
+  a.click(menu(),"menu-item-3");
+  expect(selected()).toEqual([false,false,false,true,false]);
+  expect(ids(f)).toEqual(["space-s1","space-tab-shell","space-s2"]);
+  const restored=sheetRows(false,sharedData,saved), b=sheetActions(restored);
+  restored.spaces[0].tabs=spaces[0].tabs;
+  restored.tabs.panes=tabs.panes;
+  expect(ids(restored)).toEqual(["space-s1","space-tab-shell","space-s2"]);
+  const row=(id:string)=>sidebarElement(b.spaces(),id);
+  row("space-s1").on_mouse_down_left({},restored.cx);
+  row("space-s2").on_mouse_move({pressed_button:"left"},restored.cx);
+  row("space-s2").on_mouse_up({},restored.cx);
+  expect(restored.calls).toEqual([{op:"space.move",id:"s1",index:2}]);
+  expect(sharedData.get(pref)).toEqual(groups);
+  const toggle=sidebarElement(b.menu("sheet-filter"),"menu-item-4");
+  expect(toggle.aria_selected).toBeFalse();
+  toggle.on_key_down({key:"space"},restored.cx);
+  expect(row("menu-item-4").aria_selected).toBeTrue();
+  expect(ids(restored)).toEqual(grouped);
+  expect(ids(sheetRows(false,sharedData,saved))).toEqual(grouped);
+  expect(sharedData.get("cn.workspace.filter")).toEqual(["commands"]);
+  expect(sharedData.get(pref)).toEqual(groups);
+  expect(saved.get("categories.folded")).toEqual(folded);
+  b.click(b.spaces(),header("one"));
+  expect(ids(restored)).toContain("space-tab-shell");
+  expect(ids(restored)).not.toContain("space-tab-agent");
 });

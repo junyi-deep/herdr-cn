@@ -2,7 +2,7 @@ import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
-import { TEAM_PANEL, syncTeamPanel } from "./team-panel.js";
+import { TEAM_PANEL, rememberTeamPanel, syncTeamPanel } from "./team-panel.js";
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
@@ -118,6 +118,7 @@ export default class Tabs extends View {
 
   choosePanel(space, value, cx) {
     if (space) this.savePanel(space.id, value);
+    else rememberTeamPanel(this.teamSpace, value);
     this.showPanel(value, cx);
   }
 
@@ -243,7 +244,7 @@ export default class Tabs extends View {
     }
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
-    const extra = syncTeamPanel(this, root, selected, shownPanel(panel, body), cx);
+    const extra = syncTeamPanel(this, root, space?.id, selected, shownPanel(panel, body), enabled, cx);
     const panelSpace = extra ? null : space;
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;

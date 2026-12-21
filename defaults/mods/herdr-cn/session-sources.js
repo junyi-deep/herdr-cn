@@ -1,8 +1,9 @@
+import {div, svg} from "gpui-kit";
 import {h_flex} from "gpui-base";
 import {cn, run} from "herdr";
 import {button, column, label, text, agentIcon, time} from "./controls.js";
 import {creationOrigin} from "./workspaces.js";
-import {closeSearch, current, searchMenu, startSearch, toggleDetail} from "./search-picker.js";
+import {closeSearch, current, resetCursor, searchMenu, startSearch, toggleDetail} from "./search-picker.js";
 import {picker, overrides} from "./members.js";
 
 // A form draft owns the selections. They never become template fields.
@@ -37,6 +38,8 @@ function lookup(panel,scope,cx) {
   // it back to the base request used by the next filter change.
   const request={...scope};
   const list = panel.list = {};
+  panel.detail = panel.preview = null;
+  panel.view.filterScroll.scroll_to_item(0);
   panel.items = [];
   panel.cursor = 0;
   const read = cx=>{
@@ -54,6 +57,7 @@ function lookup(panel,scope,cx) {
         ...item,index,name:item.name?.trim() || "",
         search:[item.name,item.id].join("\n").toLowerCase(),
       }));
+      resetCursor(panel);
       Object.assign(list,{loaded:true,unknown:result.unknown,truncated:result.truncated});
       if (result.truncated && (request.query || "")!==panel.query) panel.changed(cx);
     } catch(e) {list.error=String(e.message ?? e);}
@@ -79,20 +83,22 @@ function busyHint(t,item) {
 }
 
 // A long, unbroken native title can exceed the window even as a tooltip.
-// The title button opens the entire original text in a scrollable field.
+// A dedicated details action opens the original text in a scrollable field.
 const preview = value => value.length>192 ? [...value].slice(0,186).join("")+"…" : value;
 
-function sessionDetails(t,panel) {
+function sessionDetails(t,panel,actions) {
   const item=panel.detail;
-  return h_flex().w_full().min_w(0).gap(4).items_start()
-    .child(column().id("cn-session-details").flex_1().min_w(0).h(92)
-      .overflow_y_scrollbar().mode("hover").gap(3).p(5)
-      .child(text(item.name,t.foreground).whitespace_normal().flex_none())
-      .child(label(t,item.id).whitespace_normal().flex_none()))
-    .child(button(t,"session-details-close",t.l("Close"),()=>{
+  return column().gap(4)
+    .child(button(t,"session-details-close",t.en?"Back to sessions":"返回会话列表",()=>{
       panel.detail=null;
       panel.view.filter.ref.focus();
-    },"icon","x",t.en?"Close session details":"关闭会话详情"));
+    },"plain","chevron-left").justify_start())
+    .child(column().id("cn-session-details").h(92)
+      .overflow_y_scrollbar().mode("hover").gap(3).p(5)
+      .child(text(item.name || (t.en?"Untitled session":"未命名会话"),t.foreground).whitespace_normal().flex_none())
+      .child(label(t,item.id).whitespace_normal().flex_none())
+      .child(label(t,time(item.updated)).flex_none()))
+    .child(actions);
 }
 
 function openSession(view,t,draft,id,i,m,key,cx) {
@@ -113,6 +119,13 @@ function openSession(view,t,draft,id,i,m,key,cx) {
     else draft.sourceChoices.delete(i);
   });
   panel.key=key;
+  panel.unavailable=item=>busy(draft,i,agent,item);
+  panel.refresh=cx=>{
+    if (!current(panel) || panel.key!==context(view.scope,m)) return;
+    panel.remote=!!panel.query;
+    lookup(panel,{...request,query:panel.query},cx);
+    view.filter.ref.focus();
+  };
   panel.peek=(item,cx)=>{
     const lookup={...request,peek:{id:item.id,key:item.retained}};
     panel.preview=lookup;
@@ -146,10 +159,61 @@ function openSession(view,t,draft,id,i,m,key,cx) {
   lookup(panel,request,cx);
 }
 
+function sessionMenu(view,t,id,key,selection,fresh,resume,fork) {
+  const en=t.en, panel=view.search;
+  if (!current(panel) || panel.key!==key)
+    return label(t,en?"Reopen the list after changing folders.":"目录或智能体已变更，请重新打开列表。");
+  const list=panel.list;
+  const note=list.error || (!list.loaded ? t.l("Loading…") :
+    !panel.items.length ? (panel.query?t.l("No matches"):en?"No saved sessions in this folder.":"此目录没有已保存的本地会话。") :
+    list.unknown ? (en?"Unidentified running session. Fork only.":"存在未识别的运行中会话，仅可分支。") :
+    list.truncated ? (en?"First 256 matches. Type to refine.":"显示前 256 项，输入关键词继续筛选。") :
+    (en?"Enter to resume · Shift+Enter to fork":"回车继续 · Shift+回车创建独立分支"));
+  const controls=h_flex().w_full().min_w(0).items_center().gap(4)
+    .child(button(t,id+"-new",fresh,()=>panel.choose(),selection?"plain":"on","plus",
+      en?"Start with a new session":"取消存量会话选择，使用新会话")
+      .aria_selected(!selection).flex_1().justify_start().rounded(8).px(7))
+    .child(button(t,id+"-refresh",en?"Refresh":"刷新",panel.refresh,"plain",null,
+      en?"Reload sessions and check availability":"重新读取会话和占用状态").px(7).flex_none());
+  const row=(item,focused,details=false)=>{
+    const title=item.name || (en?"Untitled session":"未命名会话");
+    const detail=preview(title)+" · "+item.id+" · "+time(item.updated);
+    const selected=selection?.id===item.id, locked=panel.unavailable(item);
+    const resumed=selected && selection.mode==="resume";
+    const badge=locked ? (en?"In use":"占用中") : resume;
+    const summary=div().flex_1().min_w(0)
+      .child(text(title,locked?t.muted:t.foreground).font_medium().truncate())
+      .child(h_flex().items_center().gap(5).min_w(0)
+        .when(item.currentWorkspace,b=>b.child(text(en?"Here":"本工作区",t.accent,11).flex_none()))
+        .child(label(t,item.id.slice(-8)+" · "+time(item.updated).slice(0,-3)).truncate()));
+    const action=locked
+      ? h_flex().items_center().gap(4).px(6).tooltip(busyHint(t,item))
+      : button(t,id+"-resume-"+item.index,resume,()=>panel.choose(item,false),details?"on":"icon",null,
+        resume+" · "+detail).aria_selected(resumed).justify_start().px(6);
+    // Only the actions that are available are buttons. A busy title cannot
+    // silently change the selection or open a second copy of the session.
+    return h_flex().w_full().min_w(0).items_center().gap(2).rounded(8)
+      .when(focused,b=>b.bg(t.hover)).when(selected,b=>b.bg(t.selected))
+      .child(action.flex_1().min_w(0).h(details?32:46)
+        .when(!details,b=>b.child(summary))
+        .when(locked || !details,b=>b.child(text(badge,locked?t.muted:t.accent,11.5).flex_none())))
+      .when(item.retained,b=>b.child(button(t,id+"-peek-"+item.index,en?"View":"查看",cx=>panel.peek(item,cx),"plain",null,
+        (en?"View the original terminal. Exit the CLI to resume.":"查看原终端，退出原 CLI 后可继续。")+" · "+detail).px(4).flex_none()))
+      .child(button(t,id+"-fork-"+item.index,fork,()=>panel.choose(item,true),
+        selected && selection.mode==="fork"?"on":"plain",null,
+        (en?"Fork into a separate session":"继承内容，创建独立分支")+" · "+detail)
+        .aria_selected(selected && selection.mode==="fork").px(5).flex_none())
+      .when(!details,b=>b.child(button(t,id+"-detail-"+item.index,title,()=>toggleDetail(panel,item),
+        "icon","file-text",(en?"Show full title and ID":"查看完整名称和 ID")+" · "+detail).px(4).flex_none()));
+  };
+  const before=panel.detail ? sessionDetails(t,panel,row(panel.detail,false,true)) : controls;
+  const after=label(t,note).px(7).py(3).whitespace_normal().when(list.error,el=>el.text_color(t.blocked));
+  return searchMenu(t,panel,en?"Search sessions by name or ID":"搜索会话名称或 ID",row,{before,after,height:50});
+}
+
 export function sourcePickers(view,t,draft,members) {
   const en=t.en, heading=en?"Session source":"会话来源";
   const fresh=en?"New session":"新建会话", resume=en?"Resume":"继续", fork=en?"Fork":"分支";
-  const prompt=en?"Search sessions by name or ID":"搜索会话名称或 ID";
   return column().gap(5).child(label(t,heading))
     .children(members.map((m,i)=>{
       const id="source-"+i, open=draft.menu===id;
@@ -160,57 +224,36 @@ export function sourcePickers(view,t,draft,members) {
       const caption=!selection ? fresh : stale ? (en?"Choose again":"重新选择") :
         (selection.mode==="resume" ? resume:fork)+" · "+(selection.name || "…"+selection.id.slice(-8));
       const toggle=cx=>{
+        if (key!==context(view.scope,m)) return;
         if(open) {closeSearch(view.search);return;}
         openSession(view,t,draft,id,i,m,key,cx);
+        if (draft.menu===id && current(view.search)) {
+          view.search.above=draft.sourceEdge?.id===id ? draft.sourceEdge.above : true;
+          draft.sourceEdge=null;
+        }
       };
       const tip=heading+" · "+identity+" · "+preview(caption)+(selection ? " · "+selection.id:"");
-      const stacked=view.smallRoles && selection && !stale;
-      const trigger=h_flex().w_full().min_w(0).items_center().gap(8)
+      const stacked=view.smallRoles;
+      const trigger=button(t,id,caption,toggle,"icon",null,tip)
+        .h(36).w_full().justify_start().px(9).border_color(open?t.accent:t.input)
+        .on_mouse_up("left",e=>{
+          const height=globalThis.window?.viewport_size?.().height;
+          if (height && e.bounds) draft.sourceEdge={id,above:e.bounds.y+e.bounds.height/2>height/2};
+        })
+        .child(text(caption,stale?t.blocked:t.foreground).flex_1().truncate())
+        .when(selection?.name && !stale && !view.narrowRoles,el=>el.child(label(t,selection.id.slice(-8)).flex_none()))
+        .child(svg("mods/workspace-chrome/chevron-down.svg").size(14).flex_none());
+      const measured=draft[id+"-width"]/(t.zoom || 1);
+      const width=Math.min(460,Math.max(view.narrowRoles?240:278,measured || 0));
+      return h_flex().w_full().min_w(0).items_center().gap(8)
         .when(stacked,el=>el.flex_col().gap(4))
-        .child(h_flex().min_w(0).items_center().gap(8).when(stacked,el=>el.w_full()).when(!stacked,el=>el.flex_1())
-        .child(agentIcon(m.agent))
-        .child(h_flex().flex_1().min_w(0).items_center().gap(6).tooltip(identity)
+        .child(h_flex().min_w(0).items_center().gap(6).tooltip(identity)
+          .when(stacked,el=>el.w_full()).when(!stacked,el=>el.w("30%").max_w(168).flex_none())
+          .child(agentIcon(m.agent))
           .child(text(name,t.foreground).truncate())
-          .when(m.display_name && name!==m.id && !view.smallRoles,el=>el.child(label(t,"@"+m.id).max_w("46%").truncate()))))
-        .child(button(t,id,caption,toggle,open?"on":"plain","chevron-down",tip)
-          .px(8).when(stacked,el=>el.w_full().justify_start()).when(!stacked,el=>el.max_w("64%"))
-          .rounded(8).border_color(open?t.accent:t.border)
-          .when(selection?.name && !stale && !view.narrowRoles,el=>el.child(label(t,selection.id.slice(-8)).flex_none()))
-          .when(stale,el=>el.text_color(t.blocked)));
-      return picker(draft,t,id,trigger,()=>{
-        const panel=view.search;
-        if (!current(panel) || panel.key!==key)
-          return label(t,en?"Reopen the list after changing folders.":"目录或智能体已变更，请重新打开列表。");
-        const list=panel.list;
-        const note=list.error || (!list.loaded ? t.l("Loading…") :
-          !panel.items.length ? (panel.query?t.l("No matches"):en?"No saved sessions in this folder.":"此目录没有可用的本地会话。") :
-          list.unknown ? (en?"Unidentified running session. Fork only.":"存在未识别的运行中会话，仅可分支。") :
-          list.truncated ? (en?"Latest 256 matches. Type to refine.":"显示最近 256 项，输入关键词继续筛选。") :
-          (en?"Enter to resume · Shift+Enter to fork":"回车继续 · Shift+回车创建独立分支"));
-        const before=panel.detail ? sessionDetails(t,panel) : button(t,id+"-new",fresh,()=>panel.choose(),selection?"plain":"on","plus")
-          .aria_selected(!selection).w_full().justify_start().rounded(8).px(8);
-        const after=label(t,note).px(7).py(3).whitespace_normal().when(list.error,el=>el.text_color(t.blocked));
-        return searchMenu(t,panel,prompt,(item,focused)=>{
-          const title=item.name || (en?"Untitled session":"未命名会话");
-          const detail=preview(title)+" · "+item.id+" · "+time(item.updated);
-          const action=(caption,mode)=>{
-            const selected=selection?.id===item.id && selection.mode===mode;
-            return button(t,id+"-"+mode+"-"+item.index,caption,()=>panel.choose(item,mode==="fork"),
-              selected?"on":"plain",null,caption+" · "+detail)
-              .aria_selected(selected).px(6).flex_none();
-          };
-          return h_flex().id(id+"-row-"+item.id).w_full().min_w(0).items_center().gap(3).px(5).rounded(8)
-            .when(focused,b=>b.bg(t.hover)).when(selection?.id===item.id,b=>b.bg(t.selected))
-            .child(button(t,id+"-detail-"+item.index,title,()=>toggleDetail(panel,item),
-              "icon",null,(en?"Show full title and ID":"查看完整名称和 ID")+" · "+detail)
-              .flex_1().flex_col().gap(0).h(46).px(0).items_start()
-              .child(text(title,t.foreground,12.5).font_medium().truncate())
-              .child(label(t,item.id.slice(-8)+" · "+time(item.updated)).truncate()))
-            .child(item.retained ? button(t,id+"-peek-"+item.index,en?"View":"查看",cx=>panel.peek(item,cx),"plain",null,
-              (en?"View the running terminal from the deleted team. Exit the CLI to resume.":"查看已删除小队仍占用此会话的终端。退出原 CLI 后可继续。")+" · "+detail).px(6).flex_none()
-              : busy(draft,i,m.agent,item) ? label(t,en?"In use":"占用中").tooltip(busyHint(t,item)).flex_none():action(resume,"resume"))
-            .child(action(fork,"fork"));
-        },{before,after,height:50});
-      },view.narrowRoles?258:view.smallRoles?316:410);
+          .when(m.display_name && name!==m.id && !stacked,el=>el.child(label(t,"@"+m.id).max_w("42%").truncate())))
+        .child(div().min_w(0).when(stacked,el=>el.w_full()).when(!stacked,el=>el.flex_1())
+          .child(picker(draft,t,id,div().w_full().min_w(0).child(trigger),
+            ()=>sessionMenu(view,t,id,key,selection,fresh,resume,fork),width,open && view.search?.above)));
     }));
 }

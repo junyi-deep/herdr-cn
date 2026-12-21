@@ -4,13 +4,17 @@ use super::super::{
     AppWindow, Axis, Content, HeaderContent, Instance, Node, SWAP, Span, corners, pane_header_mod,
     pane_size, team_dividers,
 };
-use super::TeamRoute;
+use super::{Kind, TeamRoute};
 use gpui::*;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[path = "team_drag.rs"]
+mod team_drag;
+pub(in crate::window) use team_drag::TeamDrag;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct TeamSplit {
@@ -98,6 +102,16 @@ impl TeamSplit {
 }
 
 const TARGET: &str = "#cn-target-";
+const CHANGED: &str = "小队或分屏已变更 / Team pane changed";
+
+// A pane caption belongs to the tab, separate from role and CLI session names.
+// A recreated member can share its predecessor's id, but has a new owner.
+fn caption<'a>(props: &'a Value, seat: &TeamRoute) -> Option<&'a str> {
+    let entry = &props["pane_names"][&seat.member];
+    entry["name"]
+        .as_str()
+        .filter(|_| entry["owner"] == seat.owner)
+}
 
 fn identity(value: &impl Hash) -> u64 {
     let mut state = DefaultHasher::new();
@@ -432,12 +446,44 @@ impl AppWindow {
             .collect()
     }
 
+    // An agent may handle mouse events in its terminal. Its native header
+    // always opens the same menu, pinned to this rendered seat.
+    pub(in crate::window) fn team_header_menu<E: InteractiveElement>(
+        &self,
+        head: E,
+        slot: &str,
+        cx: &mut Context<Self>,
+    ) -> E {
+        let Some(term) = self.terms.get(slot).filter(|_| owner_pane(slot) != slot) else {
+            return head;
+        };
+        let target = self.terminal_menu_target(slot, &term.address);
+        if !target["teamSeat"].is_string() {
+            return head;
+        }
+        head.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_menu("pane", target.clone(), Some(event.position), window, cx);
+            }),
+        )
+    }
+
     // Only the per-leaf headers read this projection. The model and the
     // normal panes() API still have a single owning team page.
     pub(in crate::window) fn team_header_panes(&self, focused: Option<&str>) -> Value {
         let mut rows = Vec::new();
         for (pane, route) in &self.teams.routes {
             let Some(selected) = self.swapped.get(pane) else {
+                continue;
+            };
+            let Some(props) = self
+                .model
+                .tab_of(pane)
+                .and_then(|t| t.root.find(pane))
+                .and_then(|node| super::scope(self.model.space_of(pane)?, node))
+            else {
                 continue;
             };
             let mut addresses = route
@@ -449,7 +495,8 @@ impl AppWindow {
                 let Some(leaf) = self.seat(pane, &addr) else {
                     continue;
                 };
-                let name = (leaf.agent != "@shell").then_some(&leaf.name);
+                let name = caption(props, leaf)
+                    .or_else(|| (leaf.agent != "@shell").then_some(leaf.name.as_str()));
                 let record = self.live.get(&addr);
                 let cwd = self
                     .cwds
@@ -459,39 +506,19 @@ impl AppWindow {
                 rows.push(json!({
                     "pane":self.team_target(pane, &addr),"slot":self.swap_view_slot(pane, &addr),
                     "tab":pane, "terminal":addr, "name":name,
-                    "title": name.map(String::as_str).or_else(|| record.and_then(|r|r["title"].as_str())),
+                    "title": name.or_else(|| record.and_then(|r|r["title"].as_str())),
                     "cwd":cwd, "branch":self.model.folder_info.get(&addr).and_then(|f|f.branch.as_ref()),
                     "status":self.model.status(&addr), "program":self.program(&addr),
                     "focused": focused == Some(pane) && selected == &addr,
-                    "zoomed": self.zoomed_seat(pane) == Some(addr.as_str()), "movable":false
+                    "zoomed": self.zoomed_seat(pane) == Some(addr.as_str()), "movable":self.pane_movable(&self.swap_view_slot(pane,&addr))
                 }));
             }
         }
         Value::Array(rows)
     }
 
-    // Resolve before the async launch path, so an action on a non-selected
-    // header always uses that leaf. Never fall back to closing the whole tab.
-    pub(in crate::window) fn select_header_target(
-        &mut self,
-        name: &str,
-        args: &mut Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
-        const CHANGED: &str = "小队或分屏已变更 / Team pane changed";
-        if !matches!(
-            name,
-            "pane.split" | "pane.close" | "pane.zoom" | "pane.focus"
-        ) {
-            return Ok(());
-        }
-        let Some(target) = Self::arg(args, "pane") else {
-            return Ok(());
-        };
-        let Some((slot, _)) = target.rsplit_once(TARGET) else {
-            return Ok(());
-        };
+    fn checked_seat(&self, target: &str) -> Result<(&str, &TeamRoute, &Value), &'static str> {
+        let (slot, _) = target.rsplit_once(TARGET).ok_or(CHANGED)?;
         let pane = owner_pane(slot);
         let node = self
             .model
@@ -506,21 +533,91 @@ impl AppWindow {
         let addr = self
             .terms
             .get(slot)
-            .map(|t| t.address.clone())
+            .map(|t| t.address.as_str())
             .ok_or(CHANGED)?;
-        let route = self.seat(pane, &addr).ok_or(CHANGED)?;
+        let route = self.seat(pane, addr).ok_or(CHANGED)?;
         if !self.shows_tab()
-            || self.team_target(pane, &addr).as_deref() != Some(target)
+            || self.team_target(pane, addr).as_deref() != Some(target)
             || self.zoomed_seat(pane).is_some_and(|a| a != addr)
             || !self
                 .live
-                .get(&addr)
+                .get(addr)
                 .is_some_and(|r| route.matches(r, props, &self.core.hello["core"]["id"]))
         {
             return Err(CHANGED);
         }
+        Ok((addr, route, props))
+    }
+
+    pub(in crate::window) fn team_seat_arg(args: &Value) -> Option<&str> {
+        Self::arg(args, "pane").filter(|id| id.contains(TARGET))
+    }
+
+    // Keep the original qualified id in the prompt. Re-check it on submit
+    // without changing focus or resolving it to the enclosing mod pane.
+    pub(in crate::window) fn team_caption(
+        &self,
+        args: &Value,
+    ) -> Result<Option<String>, &'static str> {
+        let (_, route, props) = self.checked_seat(Self::team_seat_arg(args).ok_or(CHANGED)?)?;
+        Ok(caption(props, route).map(str::to_owned))
+    }
+
+    pub(in crate::window) fn rename_team_pane(&mut self, args: &Value) -> Result<(), &'static str> {
+        let target = Self::team_seat_arg(args).ok_or(CHANGED)?;
+        let name = Self::arg(args, "name").ok_or(CHANGED)?.trim();
+        let (_, route, _) = self.checked_seat(target)?;
+        let member = route.member.clone();
+        let owner = route.owner.clone();
+        let pane = owner_pane(target.rsplit_once(TARGET).ok_or(CHANGED)?.0);
+        let tab = self.model.tab_of(pane).ok_or(CHANGED)?.id.clone();
+        let node = self
+            .model
+            .tab_mut(&tab)
+            .and_then(|t| t.root.find_mut(pane))
+            .ok_or(CHANGED)?;
+        let Kind::Block {
+            content: Content::Mod { props, .. },
+        } = &mut node.kind
+        else {
+            return Err(CHANGED);
+        };
+        if name.is_empty() {
+            if let Some(names) = props["pane_names"].as_object_mut() {
+                names.remove(&member);
+            }
+        } else {
+            if !props["pane_names"].is_object() {
+                props["pane_names"] = json!({});
+            }
+            props["pane_names"][&member] = json!({"name": name, "owner": owner});
+        }
+        Ok(())
+    }
+
+    // Resolve before the async launch path, so an action on a non-selected
+    // header always uses that leaf. Never fall back to closing the whole tab.
+    pub(in crate::window) fn select_header_target(
+        &mut self,
+        name: &str,
+        args: &mut Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            name,
+            "pane.split" | "pane.close" | "pane.zoom" | "pane.focus"
+        ) {
+            return Ok(());
+        }
+        let Some(target) = Self::team_seat_arg(args) else {
+            return Ok(());
+        };
+        let (slot, _) = target.rsplit_once(TARGET).ok_or(CHANGED)?;
+        let pane = owner_pane(slot);
+        let (addr, route, _) = self.checked_seat(target)?;
         if matches!(name, "pane.split" | "pane.close") {
-            let current = self.team_terminal(pane, &addr).map_err(|_| CHANGED)?;
+            let current = self.team_terminal(pane, addr).map_err(|_| CHANGED)?;
             if current.owner != route.owner
                 || current.member != route.member
                 || current.agent != route.agent
@@ -650,7 +747,7 @@ mod tests {
 
     #[test]
     fn only_render_current_tab_and_verified_local_members() {
-        let snapshot = json!({"team":{"layout":[{"axis":"row","a":"dev","b":{"axis":"column","a":"qa","b":"doc"}},"other"],
+        let snapshot = json!({"team":{"space":"s","project":"/one","layout":[{"axis":"row","a":"dev","b":{"axis":"column","a":"qa","b":"doc"}},"other"],
             "crew":{"members":[{"id":"dev","agent":"codex"},{"id":"qa","agent":"claude"},{"id":"doc","agent":"codex"},{"id":"other","agent":"codex"}]}},
             "conversations":[{"member":"dev","owner":"a","terminal":"t2"},{"member":"qa","owner":"b","terminal":"t3"},
                 {"member":"doc","owner":"d","terminal":"remote/t4"},{"member":"other","owner":"e","terminal":"t5"}]});
@@ -664,7 +761,7 @@ mod tests {
             ("remote/t4".into(), record("doc", "codex", "d")),
             ("t5".into(), record("other", "codex", "e")),
         ]);
-        let props = json!({"team":"m"});
+        let props = json!({"team":"m","space":"s","project":"/one"});
         let core = json!("c");
         let mut split = TeamSplit::resolve(&snapshot, "qa", &props, &core, &live).unwrap();
         assert_eq!(split.seats.len(), 2);

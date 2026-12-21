@@ -19,7 +19,7 @@ include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 
 mod cn_bridge;
 pub(crate) mod team_attention;
-pub use cn_bridge::{cn_changed, publish_team_panes, publish_team_views};
+pub use cn_bridge::{cn_changed, publish_team_panes, publish_team_views, publish_workspace_folders};
 
 #[cfg(test)]
 mod render_tests;
@@ -554,6 +554,9 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     TeamLayoutApplied { space: String, project: String, team: String },
+    WorkspaceFolderPick { space: String, project: String },
+    ReviewCategory { category: Value },
+    CommitCategory { overlay: String, confirm_idle: bool },
     OpenOverlay { id: String, spec: Value },
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.

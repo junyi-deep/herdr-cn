@@ -1,7 +1,8 @@
 import { div } from "gpui-kit";
 import { h_flex, Input, InputState } from "gpui-base";
 import { teamDialog, teamButton } from "./teams.js";
-import { closeOverlay, cn, spaces, run } from "herdr";
+import { closeOverlay, cn, run } from "herdr";
+import { belongsToWorkspace, localWorkspace } from "./workspace-folders.js";
 
 export class RenameTeam {
   constructor(options,cx) {
@@ -33,7 +34,7 @@ export class RenameTeam {
     }
     if (name===expected_name) return this.close();
     try {
-      if (!spaces().some(w=>w.id===space && !w.machine && (!w.folder || w.folder===project)))
+      if (!belongsToWorkspace(localWorkspace(space),project))
         throw Error("Workspace changed");
       if (this.pending?.name!==name)
         this.pending={name,operation_id:"rename-"+Date.now()+"-"+Math.random().toString(36).slice(2)};
@@ -54,6 +55,7 @@ export class RenameTeam {
   render(t) {
     return teamDialog(t,"team-rename-dialog",this.focus,()=>this.close(),body=>body
       .child(div().font_semibold().text_size(16).child("Rename team"))
+      .child(div().min_w(0).text_color(t.muted).truncate().tooltip(this.team.project).child(this.team.project))
       .child(Input.new(this.name).accessibility_label("Rename team").h(36).w_full().px(9).rounded(9)
         .border_1().border_color(t.input).focus(s=>s.border_color(t.accent)))
       .when(!!this.error,el=>el.child(div().text_color(t.blocked).child(this.error)))

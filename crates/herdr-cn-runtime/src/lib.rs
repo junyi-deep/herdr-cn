@@ -19,6 +19,7 @@ mod team_lifecycle;
 mod team_release;
 mod teams;
 mod transport;
+mod workspace_permission;
 
 pub use bridge::interact;
 pub use inbox::validate_report;
@@ -37,7 +38,7 @@ use std::{
 };
 use store::Store;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone)]
 pub struct Runtime(Arc<Control>);
@@ -239,6 +240,16 @@ impl Runtime {
     ) -> Result<std::collections::HashSet<String>, String> {
         let guard = self.0.shared.lock()?;
         native::reserved(&guard.as_ref().ok_or(STOPPED)?.db, agent).map_err(diagnostic)
+    }
+
+    pub fn workspace_sessions(
+        &self,
+        agent: &str,
+        space: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let guard = self.0.shared.lock()?;
+        native::session_ids(&guard.as_ref().ok_or(STOPPED)?.db, agent, Some(space))
+            .map_err(diagnostic)
     }
 
     /// An absent team is not evidence of deletion. Only a committed delete

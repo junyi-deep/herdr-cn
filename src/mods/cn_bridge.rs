@@ -11,6 +11,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 const RUNTIME: &str = "herdr-cn";
 const VIEWS: &str = "team_views";
 const PANES: &str = "team_panes";
+const FOLDERS: &str = "workspace_folders";
+const PICK_FOLDER: &str = "workspace_folder_pick";
 const DRAFT: &str = "layout_draft";
 
 // An overlay has its own props (and localStorage). Keep one private, single-use
@@ -28,6 +30,7 @@ impl Drop for Draft {
 }
 
 pub(super) struct Projection {
+    folders: Value,
     views: Value,
     panes: Value,
     pub(super) attention: team_attention::Roles,
@@ -36,6 +39,7 @@ pub(super) struct Projection {
 impl Default for Projection {
     fn default() -> Self {
         Self {
+            folders: json!({}),
             views: json!([]),
             panes: json!([]),
             attention: Default::default(),
@@ -56,6 +60,12 @@ pub fn publish_team_views(v: Value) -> bool {
 pub fn publish_team_panes(v: Value) -> bool {
     publish(PANES, |s| {
         (std::mem::replace(&mut s.cn.panes, v.clone()), v)
+    })
+}
+
+pub fn publish_workspace_folders(v: Value) -> bool {
+    publish(FOLDERS, |s| {
+        (std::mem::replace(&mut s.cn.folders, v.clone()), v)
     })
 }
 
@@ -99,6 +109,10 @@ pub(super) fn panes(
 // Scope comes from the loaded instance, never from the JS request body.
 struct Scope {
     settings: bool,
+    sidebar: bool,
+    category_menu: Option<Value>,
+    category_dialog: Option<String>,
+    folder_menu: Option<(String, String)>,
     team: bool,
     layout_editor: bool,
     reply_to: Option<String>,
@@ -118,6 +132,29 @@ impl Scope {
         let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
         Self {
             settings: inst.name == "frame-settings",
+            sidebar: inst.name == "sheet-side",
+            category_menu: (inst.name == "sheet-side"
+                && inst.props["overlay"].is_string()
+                && inst.props["menu"] == "category"
+                && inst.props["category"]["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()))
+            .then(|| inst.props["category"].clone()),
+            category_dialog: inst.props["overlay"]
+                .as_str()
+                .filter(|_| inst.name == "sheet-side" && inst.props["categoryDelete"].is_object())
+                .map(str::to_owned),
+            folder_menu: (inst.name == "sheet-side"
+                && inst.props["overlay"].is_string()
+                && inst.props["menu"] == "space"
+                && inst.props["machine"].is_null())
+            .then(|| {
+                Some((
+                    inst.props["space"].as_str()?.to_owned(),
+                    inst.props["project"].as_str()?.to_owned(),
+                ))
+            })
+            .flatten(),
             team: inst.name == RUNTIME,
             layout_editor,
             reply_to: inst.props["draft"]["token"]
@@ -148,6 +185,39 @@ impl Scope {
 
     fn authorize(&self, req: &Value) -> Result<(), &'static str> {
         let op = req["op"].as_str().unwrap_or_default();
+        if (op == "category_review" && (checking() || self.category_menu.is_none()))
+            || (op == "category_commit"
+                && (checking()
+                    || self.category_dialog.is_none()
+                    || !req["confirm_idle"].is_boolean()))
+        {
+            return Err("category removal requires its menu and confirmation dialog");
+        }
+        if op == FOLDERS && !self.sidebar {
+            return Err("workspace history requires the workspace sidebar");
+        }
+        // Only the menu bound to the original local workspace can ask the
+        // window to show a picker. JS cannot supply the new directory.
+        if op == PICK_FOLDER
+            && (checking()
+                || req.get("folder").is_some()
+                || !self.folder_menu.as_ref().is_some_and(|(space, project)| {
+                    !space.is_empty()
+                        && req["space"] == *space
+                        && req["project"] == *project
+                        && SNAPSHOT.with_borrow(|s| {
+                            s.spaces.as_array().is_some_and(|list| {
+                                list.iter().any(|w| {
+                                    w["id"] == *space
+                                        && w["machine"].is_null()
+                                        && w["folder"] == *project
+                                })
+                            })
+                        })
+                }))
+        {
+            return Err("工作区已变更，请重新选择 / Workspace changed. Select it again.");
+        }
         if op.starts_with("layout_draft.") && !self.team {
             return Err("layout drafts require the team panel");
         }
@@ -157,6 +227,29 @@ impl Scope {
         let rearranges = op == "team_add"
             && (req.get("layout").is_some() || req.get("expected_layout").is_some());
         let sources = req.get("sources").is_some();
+        let workspace_default =
+            req.get("workspace_choice").is_some() || op == "workspace_permission_reset";
+        if workspace_default {
+            let creating = self.create_origin.is_some()
+                && matches!(op, "team_create" | "workspace_permission_reset");
+            let adding = matches!(op, "team_add" | "workspace_permission_reset")
+                && self.create_origin.is_none()
+                && req["id"].is_string()
+                && SNAPSHOT.with_borrow(|s| {
+                    s.cn.views.as_array().is_some_and(|views| {
+                        views.iter().any(|v| {
+                            v["page"] == "team"
+                                && v["active"] == true
+                                && v["id"] == req["id"]
+                                && v["space"] == req["space"]
+                                && v["project"] == req["project"]
+                        })
+                    })
+                });
+            if !self.team || !(creating || adding) {
+                return Err("workspace permissions require the active team or creation form");
+            }
+        }
         if !self.team
             && (rearranges
                 || sources
@@ -180,8 +273,10 @@ impl Scope {
         }
         // A create form stays in its original pane while its destination
         // can change. Recheck both sides on each lookup, poll and submit.
-        if matches!(op, "team_create" | "team_sources")
-            && (self.create_origin.is_some() || req.get("origin").is_some())
+        if matches!(
+            op,
+            "team_create" | "team_sources" | "workspace_permission_reset"
+        ) && (self.create_origin.is_some() || req.get("origin").is_some())
         {
             let valid = self.create_origin.as_ref().is_some_and(|(space, project)| {
                 SNAPSHOT.with_borrow(|s| create_target(&s.cn.views, &s.spaces, space, project, req))
@@ -266,6 +361,37 @@ impl Scope {
 
     fn invoke(&self, req: Value, reads: &RefCell<LiveReads>) -> HostResult {
         self.authorize(&req).map_err(HostError::new)?;
+        if req["op"] == "category_review" {
+            let category = self
+                .category_menu
+                .clone()
+                .ok_or_else(|| HostError::new("invalid category"))?;
+            request(Request::ReviewCategory { category });
+            return Ok(to_host(&Value::Null));
+        }
+        if req["op"] == "category_commit" {
+            let overlay = self
+                .category_dialog
+                .clone()
+                .ok_or_else(|| HostError::new("invalid category dialog"))?;
+            request(Request::CommitCategory {
+                overlay,
+                confirm_idle: req["confirm_idle"] == true,
+            });
+            return Ok(to_host(&Value::Null));
+        }
+        if req["op"] == FOLDERS {
+            record(reads, FOLDERS);
+            return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.cn.folders)));
+        }
+        if req["op"] == PICK_FOLDER {
+            let (space, project) = self
+                .folder_menu
+                .clone()
+                .ok_or_else(|| HostError::new("invalid workspace menu"))?;
+            request(Request::WorkspaceFolderPick { space, project });
+            return Ok(to_host(&Value::Null));
+        }
         if req["op"]
             .as_str()
             .is_some_and(|op| op.starts_with("layout_draft."))
@@ -297,10 +423,12 @@ impl Scope {
             team_attention::annotate(reads, &mut value);
         }
         if !self.team
-            && snapshot
             && let Some(fields) = value.as_object_mut()
         {
-            fields.remove("interactions");
+            if snapshot {
+                fields.remove("interactions");
+            }
+            fields.remove("workspace_permission");
         }
         Ok(to_host(&value))
     }
@@ -367,6 +495,63 @@ mod tests {
             name: name.into(),
             props,
         })
+    }
+
+    #[test]
+    fn category_actions_belong_to_different_sidebar_instances() {
+        let show = json!({"op":"category_review"});
+        let apply = json!({"op":"category_commit","confirm_idle":false});
+        let props = json!({"overlay":"modal","categoryDelete":{"name":"one"}});
+        let dialog = scope("sheet-side", props.clone());
+        let menu = scope(
+            "sheet-side",
+            json!({"overlay":"popup","menu":"category","category":{"id":"a"}}),
+        );
+        assert!(menu.authorize(&show).is_ok());
+        assert!(menu.authorize(&apply).is_err());
+        assert!(dialog.authorize(&show).is_err());
+        assert!(dialog.authorize(&apply).is_ok());
+        assert!(dialog.authorize(&json!({"op":"category_commit"})).is_err());
+        for invalid in [
+            scope("clone", props),
+            scope("sheet-side", json!({"categoryDelete":{}})),
+            scope(
+                "sheet-side",
+                json!({"overlay":"popup","menu":"category","category":{"id":""}}),
+            ),
+        ] {
+            assert!(invalid.authorize(&show).is_err());
+            assert!(invalid.authorize(&apply).is_err());
+        }
+    }
+
+    #[test]
+    fn workspace_folder_picker_only_accepts_the_exact_local_menu() {
+        let props =
+            json!({"overlay":"menu","menu":"space","machine":null,"space":"a","project":"/a"});
+        let panel = scope("sheet-side", props.clone());
+        let req = json!({"op":PICK_FOLDER,"space":"a","project":"/a"});
+        let before=SNAPSHOT.with_borrow_mut(|s|std::mem::replace(&mut s.spaces,
+            json!([{"id":"a","folder":"/a","machine":null},{"id":"b","folder":"/a","machine":null}])));
+        assert!(panel.authorize(&req).is_ok());
+        for (key, value) in [("space", "b"), ("project", "/b"), ("folder", "/picked")] {
+            let mut changed = req.clone();
+            changed[key] = json!(value);
+            assert!(panel.authorize(&changed).is_err());
+        }
+        let other = scope("other", props);
+        assert!(other.authorize(&req).is_err());
+        assert!(other.authorize(&json!({"op":FOLDERS})).is_err());
+        assert!(scope("sheet-side", Value::Null).authorize(&req).is_err());
+        for spaces in [
+            json!([]),
+            json!([{"id":"a","folder":"/changed"}]),
+            json!([{"id":"a","folder":"/a","machine":"remote"}]),
+        ] {
+            SNAPSHOT.with_borrow_mut(|s| s.spaces = spaces);
+            assert!(panel.authorize(&req).is_err());
+        }
+        SNAPSHOT.with_borrow_mut(|s| s.spaces = before);
     }
 
     #[test]
@@ -514,7 +699,7 @@ mod tests {
                 ),
             )
         });
-        for op in ["team_sources", "team_create"] {
+        for op in ["team_sources", "team_create", "workspace_permission_reset"] {
             let req = json!({"op":op,"space":"b","project":"/b","origin":"p1"});
             assert!(panel.authorize(&req).is_ok());
             assert!(stale.authorize(&req).is_err());
@@ -542,6 +727,28 @@ mod tests {
             s.cn.views = views;
             s.spaces = spaces;
         });
+    }
+
+    #[test]
+    fn workspace_consent_requires_the_active_team_and_is_never_a_retry_grant() {
+        let panel = scope("herdr-cn", json!({"docked":true}));
+        let other = scope("clone", Value::Null);
+        let old = SNAPSHOT.with_borrow(|s| s.cn.views.clone());
+        publish_team_views(
+            json!([{"active":true,"page":"team","id":"a","space":"s","project":"/p"}]),
+        );
+        for op in ["team_add", "workspace_permission_reset"] {
+            let mut req =
+                json!({"op":op,"id":"a","space":"s","project":"/p","workspace_choice":"rev"});
+            assert!(panel.authorize(&req).is_ok());
+            assert!(other.authorize(&req).is_err());
+            req["id"] = json!("b");
+            assert!(panel.authorize(&req).is_err());
+        }
+        for op in ["team_create", "team_retry", "team_permission"] {
+            assert!(panel.authorize(&json!({"op":op,"id":"a","space":"s","project":"/p","workspace_choice":"rev"})).is_err());
+        }
+        publish_team_views(old);
     }
 
     #[test]

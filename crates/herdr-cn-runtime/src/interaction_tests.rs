@@ -16,6 +16,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 struct Agent {
     stopped: Option<String>,
+    second_status: &'static str,
 }
 fn receipt(status: &str) -> Receipt {
     Receipt {
@@ -24,15 +25,28 @@ fn receipt(status: &str) -> Receipt {
         status: status.into(),
     }
 }
+impl Agent {
+    fn observed(&self, t: &Target) -> Receipt {
+        if t.member.id == MEMBER {
+            receipt("idle")
+        } else {
+            Receipt {
+                terminal: "t2".into(),
+                session: "44444444-4444-4444-8444-444444444444".into(),
+                status: self.second_status.into(),
+            }
+        }
+    }
+}
 impl Transport for Agent {
-    fn initialize(&mut self, _: &Target, _: &str, _: &Path) -> Result<Receipt, DeliveryError> {
-        Ok(receipt("idle"))
+    fn initialize(&mut self, t: &Target, _: &str, _: &Path) -> Result<Receipt, DeliveryError> {
+        Ok(self.observed(t))
     }
     fn probe(&mut self, t: &Target) -> Result<Probe, String> {
         if self.stopped.as_ref() == Some(&t.ownership) {
             Ok(Probe::Resumable(receipt("exited")))
         } else {
-            Ok(Probe::Live(receipt("idle")))
+            Ok(Probe::Live(self.observed(t)))
         }
     }
     fn deliver(&mut self, _: &Target, _: &str) -> Result<Receipt, DeliveryError> {
@@ -58,8 +72,18 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_second_status("idle")
+    }
+    fn with_second_status(second_status: &'static str) -> Self {
         let home = TempDir::new().unwrap();
-        let rt = Runtime::start_teams(home.path().to_owned(), Agent { stopped: None }).unwrap();
+        let rt = Runtime::start_teams(
+            home.path().to_owned(),
+            Agent {
+                stopped: None,
+                second_status,
+            },
+        )
+        .unwrap();
         let create = json!({"op":"team_create","space":"s","project":home.path(),"name":"测试"});
         let first = rt.request(create.clone()).unwrap();
         let second = rt.request(create).unwrap();
@@ -105,6 +129,7 @@ impl Fixture {
             self.home.path().to_owned(),
             Agent {
                 stopped: stopped.then(|| self.owner.clone()),
+                second_status: "idle",
             },
         )
         .unwrap();
@@ -451,6 +476,278 @@ fn release_request(f: &Fixture) -> Value {
         "operation_id":format!("team-delete-{id}"), "release":{"name":"测试","roles":[
             {"member":MEMBER,"owner":f.owner,"status":"idle","terminal":"t1b"}
         ],"confirm_idle":false}})
+}
+
+fn workspace_review(rt: &Runtime, space: &str) -> Vec<Value> {
+    let data = rt
+        .request(json!({"op":"teams","space":space,"roles":true}))
+        .unwrap();
+    data["teams"].as_array().unwrap().iter().map(|team| {
+        let roles = team["roles"].as_array().unwrap().iter().map(|r| {
+            json!({"member":r["member"],"owner":r["owner"],"status":r["status"],"terminal":r["terminal"]})
+        }).collect::<Vec<_>>();
+        json!({"id":team["id"],"name":team["name"],"project":team["project"],"space":space,"roles":roles})
+    }).collect()
+}
+
+#[test]
+fn workspace_delete_includes_old_projects_and_records_only_selected_tombstones() {
+    let f = Fixture::new();
+    let old = f.home.path().join("old");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("file"), "keep").unwrap();
+    let preference = |space| {
+        f.rt.request(json!({"op":"templates","space":space,"project":old}))
+            .unwrap()["workspace_permission"]
+            .clone()
+    };
+    for space in ["s", "second", "empty", "unrelated"] {
+        let team =
+            f.rt.request(
+                json!({"op":"team_create","project":old,"space":space,"name":"测试",
+            "workspace_choice":"","permission":"inherit"}),
+            )
+            .unwrap();
+        if space == "empty" {
+            let id = team["id"].as_str().unwrap();
+            f.rt.request(
+                json!({"op":"team_delete","space":space,"project":old,"id":id,
+                "operation_id":format!("team-delete-{id}")}),
+            )
+            .unwrap();
+        }
+        assert_eq!(preference(space)["permission"], "inherit");
+    }
+    let spaces = ["s".into(), "second".into(), "empty".into()];
+    let mut reviewed = workspace_review(&f.rt, "s");
+    reviewed.extend(workspace_review(&f.rt, "second"));
+    assert_eq!(reviewed.len(), 4);
+    reviewed.reverse();
+    let mut attempts = 0;
+    f.rt.delete_workspace_teams(
+        &spaces,
+        &reviewed,
+        false,
+        |t, status| {
+            assert_eq!(status, "idle");
+            assert_eq!(t.ownership, f.owner);
+            assert_eq!(t.terminal, "t1b");
+            attempts += 1;
+            Ok(())
+        },
+        || {
+            assert_eq!(
+                f.rt.request(f.scope.clone())?["conversations"][0]["closed"],
+                true
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(attempts, 1);
+    for team in &reviewed {
+        let tombstone =
+            f.rt.deleted_team(team["id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(tombstone.0, team["space"]);
+        assert_eq!(tombstone.1, team["project"]);
+    }
+    assert!(!f.rt.reserved_sessions("codex").unwrap().contains(SESSION));
+    for space in &spaces {
+        assert!(workspace_review(&f.rt, space).is_empty());
+        assert!(preference(space.as_str()).is_null());
+    }
+    assert_eq!(workspace_review(&f.rt, "unrelated").len(), 1);
+    assert_eq!(preference("unrelated")["permission"], "inherit");
+    assert_eq!(fs::read_to_string(old.join("file")).unwrap(), "keep");
+    assert!(
+        f.rt.delete_workspace_teams(
+            &spaces,
+            &reviewed,
+            false,
+            |_, _| panic!("replay"),
+            || panic!("replay")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn workspace_delete_rejects_stale_incomplete_duplicate_and_pending_reviews_before_stopping() {
+    let f = Fixture::new();
+    let spaces = ["s".to_owned()];
+    let reject = |review: &[Value]| {
+        assert!(
+            f.rt.delete_workspace_teams(
+                &spaces,
+                review,
+                true,
+                |_, _| panic!("premature stop"),
+                || panic!("premature close")
+            )
+            .is_err()
+        );
+    };
+    let review = workspace_review(&f.rt, "s");
+    for duplicate in [vec![], vec!["empty".into(), "empty".into()]] {
+        assert!(
+            f.rt.delete_workspace_teams(
+                &duplicate,
+                &[],
+                true,
+                |_, _| unreachable!(),
+                || panic!("invalid workspace set")
+            )
+            .is_err()
+        );
+    }
+    reject(&review[1..]);
+    reject(&[review[0].clone(), review[0].clone(), review[1].clone()]);
+    for field in ["name", "id", "space", "project"] {
+        let mut stale = review.clone();
+        stale[0][field] = json!("stale");
+        reject(&stale);
+    }
+    for field in ["owner", "member", "terminal", "status"] {
+        let mut stale = review.clone();
+        stale[1]["roles"][0][field] = json!("stale");
+        reject(&stale);
+    }
+    f.question();
+    reject(&workspace_review(&f.rt, "s"));
+    assert_eq!(workspace_review(&f.rt, "s").len(), 2);
+}
+
+#[test]
+fn workspace_delete_validates_every_team_before_first_stop_and_never_replays_a_failure() {
+    for status in [
+        "working",
+        "waiting_permission",
+        "disconnected",
+        "unreported",
+    ] {
+        let mut f = Fixture::with_second_status(status);
+        let spaces = ["s".into()];
+        f.scope["id"] = json!(f.other);
+        let data = f.rt.request(f.scope.clone()).unwrap();
+        f.rt.request(json!({"op":"team_add","space":"s","project":f.home.path(),"id":f.other,
+            "expected_crew":data["team"]["crew"],"member":{"id":"后端","agent":"codex","role":"开发"}})).unwrap();
+        f.wait(|s| s["conversations"][0]["status"] == status);
+        let mut review = workspace_review(&f.rt, "s");
+        review.reverse();
+        assert_eq!(review[0]["roles"][0]["status"], "idle");
+        assert_eq!(review[1]["roles"][0]["status"], status);
+        let reject = |_: &Target, _: &str| panic!("premature or repeated stop");
+        let never = || panic!("premature shell close");
+        assert!(
+            f.rt.delete_workspace_teams(&spaces, &review, status != "unreported", reject, never)
+                .is_err()
+        );
+        assert!(f.rt.reserved_sessions("codex").unwrap().contains(SESSION));
+        if status == "unreported" {
+            let mut attempts = Vec::new();
+            let result = f.rt.delete_workspace_teams(
+                &spaces,
+                &review,
+                true,
+                |target, expected| {
+                    attempts.push((target.terminal.clone(), expected.to_string()));
+                    if expected == "unreported" {
+                        return Err("exit unknown".into());
+                    }
+                    Ok(())
+                },
+                never,
+            );
+            assert_eq!(result.unwrap_err(), "exit unknown");
+            assert_eq!(
+                attempts,
+                [
+                    ("t1b".into(), "idle".into()),
+                    ("t2".into(), "unreported".into())
+                ]
+            );
+            assert!(
+                f.rt.delete_workspace_teams(&spaces, &review, true, reject, never)
+                    .is_err()
+            );
+            assert_eq!(workspace_review(&f.rt, "s").len(), 2);
+        }
+    }
+}
+
+#[test]
+fn workspace_delete_rechecks_after_unlocked_stops_and_shell_cleanup() {
+    let f = Fixture::new();
+    let spaces = ["s".to_owned()];
+    let create = json!({"op":"team_create","name":"并发","project":f.home.path(),"space":"s"});
+    let result = f.rt.delete_workspace_teams(
+        &spaces,
+        &workspace_review(&f.rt, "s"),
+        false,
+        |_, _| f.rt.request(create.clone()).map(drop),
+        || panic!("changed before cleanup"),
+    );
+    assert!(result.is_err());
+    let reject = |_: &Target, _: &str| panic!("already stopped");
+    let review = workspace_review(&f.rt, "s");
+    assert_eq!(review.len(), 3);
+    assert!(
+        f.rt.delete_workspace_teams(&spaces, &review, false, reject, || f
+            .rt
+            .request(create)
+            .map(drop))
+            .is_err()
+    );
+    let review = workspace_review(&f.rt, "s");
+    assert_eq!(review.len(), 4);
+    assert_eq!(
+        f.rt.delete_workspace_teams(&spaces, &review, false, reject, || Err(
+            "unknown shell exit".into()
+        ))
+        .unwrap_err(),
+        "unknown shell exit"
+    );
+    assert_eq!(workspace_review(&f.rt, "s"), review);
+    f.rt.delete_workspace_teams(&spaces, &review, false, reject, || Ok(()))
+        .unwrap();
+    assert!(workspace_review(&f.rt, "s").is_empty());
+}
+
+#[test]
+fn workspace_delete_rolls_back_every_team_and_tombstone_on_last_write_failure() {
+    let mut f = Fixture::new();
+    f.restart(true);
+    let review = workspace_review(&f.rt, "s");
+    f.rt.0
+        .shared
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_last BEFORE INSERT ON operations
+         WHEN (SELECT count(*) FROM missions)=0 BEGIN SELECT RAISE(ABORT,'forced rollback'); END;",
+        )
+        .unwrap();
+    let result = f.rt.delete_workspace_teams(
+        &["s".into()],
+        &review,
+        false,
+        |_, _| panic!("already exited"),
+        || Ok(()),
+    );
+    assert!(result.unwrap_err().contains("forced rollback"));
+    assert_eq!(workspace_review(&f.rt, "s"), review);
+    for team in &review {
+        assert!(
+            f.rt.deleted_team(team["id"].as_str().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]

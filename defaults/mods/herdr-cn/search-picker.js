@@ -17,8 +17,8 @@ export function initSearch(view,cx) {
     if (!current(panel)) return;
     panel.query = search.ref.value().trim().toLowerCase();
     panel.detail = null;
-    move(panel,0);
     panel.changed?.(cx);
+    resetCursor(panel);
     cx.notify();
   });
   // Native submit lets IMEs commit a candidate without selecting a row.
@@ -75,6 +75,11 @@ function move(panel,to) {
   panel.view.filterScroll.scroll_to_item(panel.cursor % pageSize);
 }
 
+export function resetCursor(panel) {
+  const first=panel.unavailable ? matches(panel).findIndex(item=>!panel.unavailable(item)) : 0;
+  move(panel,Math.max(0,first));
+}
+
 // Bound the number of native controls materialized per frame. Arrow keys
 // traverse page boundaries, and filtering always covers every result.
 export function searchMenu(t,panel,prompt,row,{before,after,height=48}={}) {
@@ -91,7 +96,7 @@ export function searchMenu(t,panel,prompt,row,{before,after,height=48}={}) {
     cx.notify();
   };
   const viewport = globalThis.window?.viewport_size?.();
-  const room = viewport?.height ? viewport.height/(t.zoom||1)-202-(panel.detail ? 64 : 0) : 4*height;
+  const room = viewport?.height ? viewport.height/(t.zoom||1)-202 : 4*height;
   let filter = column().key_context("HerdrSearch").on_key_down((e,cx)=>key(e.key,cx));
   for (const k of keys) filter=filter.on_action("herdr_search_"+k,(_e,cx)=>key(k,cx));
   const menu = column().gap(4)
@@ -99,12 +104,12 @@ export function searchMenu(t,panel,prompt,row,{before,after,height=48}={}) {
       .text_size(12.5).text_color(t.foreground).accessibility_label(prompt)
       .border_1().border_color(view.filter.active?t.accent:t.input).rounded(8)))
     .when(!!before,el=>el.child(before))
-    .when(!!visible.length,el=>el.child(column().id("cn-"+id+"-items").gap(0)
+    .when(!panel.detail && !!visible.length,el=>el.child(column().id("cn-"+id+"-items").gap(0)
       .h(Math.min(Math.max(height,room),Math.min(visible.length,4)*height))
       .overflow_y_scrollbar().mode("hover").track_scroll(view.filterScroll)
       .children(visible.map((item,i)=>row(item,start+i===cursor).h(height).flex_none()))))
     .when(!visible.length && !!panel.items.length,el=>el.child(label(t,t.l("No matches")).px(8).py(5)))
-    .when(results.length>pageSize,el=>el.child(h_flex().w_full().items_center().justify_center().gap(6)
+    .when(!panel.detail && results.length>pageSize,el=>el.child(h_flex().w_full().items_center().justify_center().gap(6)
       .when(start>0,r=>r.child(button(t,id+"-prev",t.en?"Previous page":"上一页",()=>jump(start-pageSize),"icon","chevron-left")))
       .child(label(t,(start+1)+"–"+(start+visible.length)+" / "+results.length))
       .when(start+pageSize<results.length,r=>r.child(button(t,id+"-next",t.en?"Next page":"下一页",()=>jump(start+pageSize),"icon","chevron-right")))))

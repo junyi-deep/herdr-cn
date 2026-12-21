@@ -8,13 +8,14 @@ mod team_layout;
 mod team_panes;
 use super::{AppWindow, Content, Kind, Node, Value, json, model};
 use std::collections::HashMap;
-pub(super) use team_layout::owner_pane;
+pub(super) use team_layout::{TeamDrag, owner_pane};
 pub(super) use team_panes::ShellLaunch;
 
 /// Ephemeral projection only. Team membership, routes and layout remain
 /// authoritative in the runtime. Never serialize this with the native tabs.
 #[derive(Default)]
 pub(super) struct WindowState {
+    pub(super) categories: super::workspace_category::CategoryState,
     pub(super) routes: HashMap<String, TeamRoute>,
     // Explicitly opening New Team can reuse a draft that targets another
     // workspace. Distinguish that action from simply switching tabs.
@@ -33,17 +34,34 @@ pub(super) fn owns_frame(content: &Content) -> bool {
     matches!(content, Content::Mod { name, .. } if name == "herdr-cn" || name == "#cn-wait")
 }
 
-fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
+fn local_team(space: &model::Space, props: &Value) -> bool {
+    space.machine.is_none()
+        && props["space"] == space.id
+        && props["team"].as_str().is_some_and(|id| !id.is_empty())
+        && props["project"].as_str().is_some_and(|p| !p.is_empty())
+}
+
+// A folder change only moves the default for future teams. Existing team
+// panes keep the exact project saved in the runtime. This cheap model check
+// is also used while drawing headers, never as permission to start a role.
+fn in_workspace(space: &model::Space, props: &Value) -> bool {
+    local_team(space, props)
+        && (space.folder.is_empty()
+            || props["project"] == space.folder
+            || props["project"]
+                .as_str()
+                .is_some_and(|p| super::workspace_folder::previous(space, p)))
+}
+
+fn team_props(node: &Node) -> Option<&Value> {
     let Content::Mod { name, props } = node.content()? else {
         return None;
     };
-    (name == "herdr-cn"
-        && props["page"] == "team"
-        && space.machine.is_none()
-        && props["space"] == space.id
-        && props["team"].as_str().is_some_and(|id| !id.is_empty())
-        && (space.folder.is_empty() || props["project"] == space.folder))
-        .then_some(props)
+    (name == "herdr-cn" && props["page"] == "team").then_some(props)
+}
+
+fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
+    team_props(node).filter(|props| in_workspace(space, props))
 }
 
 pub(super) fn check_open(name: &str, props: &Value) -> Result<(), String> {
@@ -67,7 +85,11 @@ pub(super) fn prune_deleted(
     for space in &model.spaces {
         for tab in &space.tabs {
             for node in tab.root.panes() {
-                if let Some(p) = scope(space, node)
+                // A folder change can forget a project whose last team was
+                // deleted before the window processed the deletion. Only
+                // the exact committed record permits pruning that pane.
+                if let Some(p) = team_props(node)
+                    && local_team(space, p)
                     && let Some((owner, project)) = p["team"].as_str().and_then(&deleted)
                     && owner == space.id
                     && p["project"] == project
@@ -113,6 +135,8 @@ pub(super) fn role_terminal(record: &Value) -> bool {
 #[derive(Clone, PartialEq)]
 pub(super) struct TeamRoute {
     split: Option<team_layout::TeamSplit>,
+    space: String,
+    project: String,
     owner: String,
     member: String,
     agent: String,
@@ -162,6 +186,8 @@ impl TeamRoute {
         };
         Some(Self {
             split: None,
+            space: snapshot["team"]["space"].as_str()?.to_owned(),
+            project: snapshot["team"]["project"].as_str()?.to_owned(),
             owner: session["owner"]
                 .as_str()
                 .filter(|s| !s.is_empty())?
@@ -177,6 +203,11 @@ impl TeamRoute {
     }
 
     fn matches(&self, record: &Value, team: &Value, core: &Value) -> bool {
+        // Two valid folders in one workspace must not let a changed layout
+        // carry an existing terminal into a different project.
+        if team["space"] != self.space || team["project"] != self.project {
+            return false;
+        }
         let labels = &record["labels"];
         if self.agent == "@shell" {
             return team_panes::local_shell(record, team, core)
@@ -220,7 +251,8 @@ impl AppWindow {
                     (name == "herdr-cn"
                         && old["space"] == s.id
                         && old["page"] == page
-                        && old["team"] == *team)
+                        && old["team"] == *team
+                        && (page != "team" || old["project"] == props["project"]))
                         .then(|| (tab.id.clone(), node.id.clone()))
                 })
             })
@@ -443,6 +475,36 @@ mod deletion_tests {
     }
 
     #[test]
+    fn folder_change_after_last_team_deletion_uses_committed_project() {
+        let mut model = Model::default();
+        model.add_space(
+            "s",
+            "",
+            "new-root",
+            Tab::with_pane("tb", "last", pane("p", "gone")),
+        );
+        let space = model.space("s").unwrap();
+        assert!(scope(space, space.tabs[0].root.find("p").unwrap()).is_none());
+        assert!(!prune_deleted(&mut model, |_| Some((
+            "s".into(),
+            "new-root".into()
+        ))));
+        assert!(!prune_deleted(&mut model, |_| Some((
+            "other".into(),
+            "local".into()
+        ))));
+        assert!(prune_deleted(&mut model, deleted));
+        let node = model.tab("tb").unwrap().root.find("p").unwrap();
+        let Some(Content::Mod { props, .. }) = node.content() else {
+            panic!("the workspace must remain open")
+        };
+        assert_eq!(
+            props,
+            &json!({"page":"create","space":"s","project":"new-root"})
+        );
+    }
+
+    #[test]
     fn last_slot_is_reused_only_on_positive_local_deletion_evidence() {
         let mut model = Model::default();
         model.add_space(
@@ -479,14 +541,18 @@ mod deletion_tests {
 
 #[test]
 fn member_view_rejects_recycled_terminals() {
-    let team = json!({"team":"a"});
+    let team = json!({"team":"a","space":"s","project":"/a"});
     let record = json!({"state":"live","labels":{"herdr-cn.core":"c","herdr-cn.route":"r",
         "herdr-cn.mission":"a","herdr-cn.task":"@team","herdr-cn.member":"dev","herdr-cn.agent":"codex"}});
-    let mut snapshot = json!({"team":{"crew":{"members":[{"id":"dev","agent":"codex"}]}},
+    let mut snapshot = json!({"team":{"space":"s","project":"/a","crew":{"members":[{"id":"dev","agent":"codex"}]}},
         "conversations":[{"terminal":"t2","owner":"r","member":"dev"}]});
     let route = TeamRoute::from_snapshot(&snapshot, "t2").unwrap();
     assert!(route.matches(&record, &team, &json!("c")));
-    assert!(!route.matches(&record, &json!({"team":"b"}), &json!("c")));
+    for field in ["team", "space", "project"] {
+        let mut moved = team.clone();
+        moved[field] = json!("other");
+        assert!(!route.matches(&record, &moved, &json!("c")));
+    }
     assert!(!route.matches(&record, &team, &json!("other")));
     for field in [
         "herdr-cn.route",

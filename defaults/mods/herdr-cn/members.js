@@ -101,7 +101,7 @@ export function switchAgent(m,agent,prefs) {
 
 export function member(view,key,seed) {
   const t = view.t;
-  const agent = seed?.agent ?? (key === 2 ? "claude" : "codex");
+  const agent = seed?.agent ?? "claude";
   const inherited = defaults(agent,view.preferences);
   const input = fields({
     id:seed?.id,display_name:seed?.display_name,role:seed?.role ?? t.l(key === 2 ? "Reviewer" : "Developer"),
@@ -130,7 +130,7 @@ function roles(view,t) {
 
 // Keep option lists outside the measured disclosure and the two-column row.
 // Re-measure the trigger when the sidebar or window changes size.
-export function picker(form,t,id,trigger,options,popupWidth) {
+export function picker(form,t,id,trigger,options,popupWidth,above=false) {
   const key = id+"-width";
   // Both regions receive outside presses during capture. Only dismiss a press
   // outside both, so pressing the arrow again reaches its own toggle handler.
@@ -146,7 +146,7 @@ export function picker(form,t,id,trigger,options,popupWidth) {
       if (form.menu === id) cx.notify();
     }
   });
-  const popup=Popup.new("cn-popup-"+id,trigger).w_full().anchor("top_left");
+  const popup=Popup.new("cn-popup-"+id,trigger).w_full().anchor(above?"bottom_left":"top_left");
   if (form.menu!==id) return popup;
   const viewport=globalThis.window?.viewport_size?.(), zoom=t.zoom || 1;
   const width=popupWidth ?? (form[key] ? form[key]/zoom : 220);
@@ -155,7 +155,8 @@ export function picker(form,t,id,trigger,options,popupWidth) {
   return popup.content(column().id("cn-options-"+id)
     .w(viewport?.width ? Math.min(width,Math.max(1,viewport.width/zoom-24)) : width)
     .when(viewport?.height,el=>el.max_h(Math.max(1,viewport.height/zoom-24)).overflow_y_scrollbar().mode("hover"))
-    .mt(4).gap(2).p(5).rounded(12).border_1().border_color(t.border)
+    .when(above,el=>el.mb(4)).when(!above,el=>el.mt(4))
+    .gap(2).p(5).rounded(12).border_1().border_color(t.border)
     .bg(t.surface).shadow_md().on_scroll_wheel((_e,cx) => cx.stop_propagation())
     .on_mouse_down_out(dismiss)
     .child(options()));
@@ -191,8 +192,9 @@ export function rolePicker(view,t,m,k) {
           .aria_selected(current === name).w_full().flex_none().justify_start().rounded(8).px(8)))));
 }
 
-export function workspaceFolders() {
-  const local = spaces().filter(s => !s.machine);
+export function workspaceFolders(preferred) {
+  const local = spaces().filter(s => !s.machine)
+    .sort((a,b)=>Number(b.id===preferred)-Number(a.id===preferred));
   const tabs = new Set(local.flatMap(s => (s.tabs ?? []).map(tab => tab.id)));
   return [...new Set([...local.map(s => s.folder),...panes().filter(p => tabs.has(p.tab)).map(p => p.cwd)].filter(Boolean))];
 }
@@ -248,7 +250,7 @@ export function directoryPicker(view,t,m,k,tree) {
     if (open) return;
     f.aux.query.ref.set_value("");
     f.aux.query.ref.focus();
-    if (!tree) { f.paths = workspaceFolders(); return; }
+    if (!tree) { f.paths = workspaceFolders(f.target?.space || view.scope?.space); return; }
     f.paths = [];
     if (!root || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(root)) { f.treeStatus = l("Choose a working directory first."); return; }
     f.treeStatus = l("Loading…");

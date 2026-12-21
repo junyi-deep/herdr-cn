@@ -16,11 +16,15 @@ import { roleActions } from "./role-actions.js";
 import { interactions } from "./interactions.js";
 import { mentions } from "./mentions.js";
 import { teamLayout } from "./team-layout.js";
+import { layoutFrame } from "./layout-frame.js";
 
 const zh = {
   "Session layout":"会话布局", "Edit layout":"编辑布局", "Reset":"重置", "Tab":"标签页",
   "Drag a card to move it. Drag a divider to resize, or double-click it to split equally.":"拖动卡片移动会话，拖动分隔线调整大小，双击分隔线恢复等分。",
   "Resize columns":"调整左右宽度", "Resize rows":"调整上下高度",
+  "Resize layout editor width":"调整布局弹窗宽度", "Resize layout editor height":"调整布局弹窗高度",
+  "Resize layout editor":"调整布局弹窗宽高",
+  "Drag or use arrow keys. Double-click or press Enter to restore the default size.":"拖动或用方向键调整，双击或按回车恢复默认尺寸。",
   "Drag or use arrow keys. Double-click to split equally.":"拖动或用方向键微调，双击恢复等分。",
   "Rename tab":"重命名标签页", "Double-click to rename":"双击重命名", "Tab name":"标签页名称",
   "Move into tab":"移入标签页", "New tab":"新标签页", "Default layout":"默认布局",
@@ -167,7 +171,7 @@ export default class Workbench extends View {
           this.sent = false;
           this.data = next;
         }
-      } else this.data = cn({op:"templates"});
+      } else this.data = cn({op:"templates",...(this.page==="create" ? this.scope : {})});
       this.unavailable = "";
     } catch(e) { this.unavailable = String(e.message ?? e); }
     this.cache = key;
@@ -269,6 +273,7 @@ export default class Workbench extends View {
     const colors = theme();
     const t = this.t = {...colors,rail:colors.canvas || colors.hover,zoom:settings().zoom || 1,...this.words()};
     if (!checking()) this.read();
+    if (this.page==="create" || this.form?.target) this.syncLaunchPermission();
     if (this.review && !this.reviewCurrent()) this.review = null;
     const {l} = t;
     const team = this.page==="team" && !!this.data.team && (this.view?.terminal || !this.form);
@@ -306,7 +311,7 @@ export default class Workbench extends View {
         } else return;
         cx.stop_propagation();cx.notify();
       });
-    if (this.layoutDialog) return root.child(this.layoutEditor(t));
+    if (this.layoutDialog) return layoutFrame(this,t,root.child(this.layoutEditor(t)));
     if (team) {
       root.child(this.activityTabs(t));
       if (this.view?.terminal) return root;

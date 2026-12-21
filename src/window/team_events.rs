@@ -53,6 +53,7 @@ impl AppWindow {
 
     pub(in crate::window) fn publish_team_state(&self, focused: Option<&str>) -> bool {
         let mut changed = mods::publish_team_views(self.team_views());
+        changed |= super::super::workspace_folder::publish(&self.model);
         changed |= mods::publish_team_panes(self.team_header_panes(focused));
         changed |=
             mods::team_attention::publish(&self.model, &self.live, &self.core.hello["core"]["id"]);
@@ -117,6 +118,19 @@ impl AppWindow {
     ) -> Result<Value, String> {
         let mut props = args["props"].clone();
         let target = if module == "herdr-cn" && props["page"] == "team" {
+            let space = Self::arg(args, "space")
+                .map_or_else(|| self.model.active_space(), |id| self.model.space(id))
+                .filter(|s| super::in_workspace(s, &props))
+                .ok_or("小队不属于当前工作区 / Team does not belong to this workspace")?;
+            // Verify sidebar targets and historical projects before opening
+            // or changing focus. A directory alone never identifies a team.
+            if props["project"] != space.folder || props.get("team_target").is_some() {
+                crate::cn::call(
+                    json!({"op":"team_snapshot","space":space.id,
+                        "project":props["project"],"id":props["team"],"size":1}),
+                    false,
+                )?;
+            }
             props.as_object_mut().and_then(|p| p.remove("team_target"))
         } else {
             None

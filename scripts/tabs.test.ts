@@ -259,6 +259,7 @@ test("the context menu targets the clicked seat only while its owning pane is in
     class {}, () => [{ address: "t2" }], () => [{ pane: "parent" }]);
   const menu = (pane: string, teamSeat?: string) => items({ tab: "pane", target: { pane, teamSeat, terminal: "t2" } });
   expect(menu("parent", "seat-b")).toEqual([
+    ["Rename pane", "pane.rename", { pane: "seat-b" }],
     ["Split right", "pane.split", { direction: "right", pane: "seat-b" }],
     ["Split down", "pane.split", { direction: "down", pane: "seat-b" }],
     ["Zoom", "pane.zoom", { pane: "seat-b" }],
@@ -317,19 +318,18 @@ function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
   };
 }
 
-function panelHarness(initial = "files") {
-  let selected = "shell";
+function panelHarness(initial = "files", storage: Record<string, string> = { panels: '{"s1":"files","s2":"changes"}' }) {
+  let selected = "shell", space = "s1";
   const nodes: Record<string, { active?: string; hidden?: boolean }> = {
     panel: { hidden: false }, "panel-body": { active: initial }, "herdr-cn": {},
   };
   const changes: string[] = [];
-  const storage = { panels: '{"s1":"files","s2":"changes"}' };
   const sheet = sheetTabs([], undefined, {
     checking: () => false,
-    spaces: () => [{ id: "s1", active: true, tabs: [{ id: selected, active: true }] }],
+    spaces: () => [{ id: space, active: true, tabs: [{ id: selected, active: true }] }],
     findNode: (_root: unknown, id: string) => nodes[id],
-    cn: () => [{ tab: selected, active: selected !== "shell", page: selected === "create" ? "create" : "team" }],
-    localStorage: { getItem: () => storage.panels, setItem: (_key: string, value: string) => { storage.panels = value; } },
+    cn: () => [{ space, tab: selected, active: selected !== "shell", page: selected === "create" ? "create" : "team" }],
+    localStorage: { getItem: (key: string) => storage[key], setItem: (key: string, value: string) => { storage[key] = value; } },
     run(command: string, { child }: { child?: string }) {
       if (command === "layout.select") nodes["panel-body"].active = child;
       else nodes.panel.hidden = command === "layout.hide";
@@ -338,14 +338,38 @@ function panelHarness(initial = "files") {
   });
   return {
     storage, nodes, changes,
-    render(id = selected) { selected = id; return sheet.render(); },
+    render(id = selected, workspace = space) { selected = id; space = workspace; return sheet.render(); },
     click(root: Element, id: string) {
       (root.findById("panel-" + id)!.calls.on_click[0] as (e: unknown, cx: unknown) => void)(null, sheet.cx);
     },
   };
 }
 
-test("team panels open once per tab and never replace the workspace's saved choice", () => {
+test("team panels restore open, hidden and alternate panels independently for each workspace", () => {
+  const h = panelHarness();
+  h.render("team-a");
+  h.click(h.render(), "herdr-cn");
+  expect(h.nodes.panel.hidden).toBe(true);
+  // Switch immediately, before a repaint acknowledges the hide.
+  h.render("team-b", "s2");
+  expect(h.nodes.panel.hidden).toBe(false);
+  h.render("team-c", "s1");
+  expect(h.nodes.panel.hidden).toBe(true);
+  const restored = panelHarness("herdr-cn", h.storage);
+  restored.render("team-a");
+  expect(restored.nodes.panel.hidden).toBe(true);
+  h.click(h.render(), "herdr-cn");
+  h.render("team-b", "s2");
+  h.click(h.render(), "changes");
+  h.render("team-a", "s1");
+  expect(h.nodes.panel.hidden).toBe(false);
+  expect(h.nodes["panel-body"].active).toBe("herdr-cn");
+  h.render("team-b", "s2");
+  expect(h.nodes["panel-body"].active).toBe("changes");
+  expect(JSON.parse(h.storage.panels)).toEqual({ s1: "files", s2: "changes" });
+});
+
+test("team panels never replace the workspace's saved choice for ordinary tabs", () => {
   const h = panelHarness();
   expect(h.render().findById("panel-herdr-cn")).toBeUndefined();
   expect(h.render("create").findById("panel-herdr-cn")).toBeUndefined();
@@ -366,6 +390,25 @@ test("team panels open once per tab and never replace the workspace's saved choi
   expect(h.changes.slice(-2)).toEqual(["files", "layout.show"]);
   h.click(h.render(), "changes");
   expect(JSON.parse(h.storage.panels)).toEqual({ s1: "changes", s2: "changes" });
+});
+
+test("the role panel's own hide command is remembered across ordinary tabs and reloads", () => {
+  const h = panelHarness();
+  h.render("team-a");
+  h.render();
+  h.nodes.panel.hidden = true;
+  h.render();
+  h.render("shell");
+  expect(h.nodes["panel-body"].active).toBe("files");
+  expect(h.nodes.panel.hidden).toBe(false);
+  h.render("team-a");
+  expect(h.nodes.panel.hidden).toBe(true);
+  const restored = panelHarness("files", h.storage);
+  restored.render("team-b");
+  expect(restored.nodes.panel.hidden).toBe(true);
+  restored.render("team-a", "s2");
+  expect(restored.nodes.panel.hidden).toBe(false);
+  expect(restored.nodes["panel-body"].active).toBe("herdr-cn");
 });
 
 test("a restored role panel yields to the workspace and layouts without a role panel stay unchanged", () => {

@@ -40,7 +40,7 @@ function items(p, git) {
       return [
         ...(inTab
           ? [
-              ...(tg.teamSeat ? [] : [["Rename", "pane.rename", { pane }]]),
+              [tg.teamSeat ? "Rename pane" : "Rename", "pane.rename", { pane }],
               ["Split right", "pane.split", { direction: "right", pane }],
               ["Split down", "pane.split", { direction: "down", pane }],
               ["Zoom", "pane.zoom", { pane }],

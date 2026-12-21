@@ -137,6 +137,20 @@ pub fn set_offline_permission(
     Ok(offline)
 }
 
+pub(crate) fn no_pending(db: &Connection, owner: &str) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE owner=? AND
+          (state IN ('pending','delivering','written','received','uncertain')
+           OR (kind='team_question' AND state='open')))",
+            [owner],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "请先处理该角色的未完成消息或问题 / Resolve pending deliveries and questions first"
+    );
+    Ok(())
+}
+
 pub fn mutate(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     let op = required(req, "op")?;
     if op == "team_rename" {
@@ -153,16 +167,7 @@ pub fn mutate(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     let t = teams::current(db, m, member)?;
     ensure!(req["id"] == t.mission, "小队已变更 / Team changed");
     let (status, checked) = reviewed(db, &t, req)?;
-    ensure!(
-        !db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM messages WHERE owner=? AND
-          (state IN ('pending','delivering','written','received','uncertain')
-           OR (kind='team_question' AND state='open')))",
-            [&t.ownership],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "请先处理该角色的未完成消息或问题 / Resolve pending deliveries and questions first"
-    );
+    no_pending(db, &t.ownership)?;
     if op == "team_remove" {
         ensure!(
             stopped(&status),

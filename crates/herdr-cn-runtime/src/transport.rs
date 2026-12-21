@@ -239,6 +239,10 @@ pub struct SessionSource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
     pub mission: String,
+    /// Display label captured when the team route was created. Older routes
+    /// have no label and must keep working without a synthesized title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team_name: String,
     pub task: String,
     #[serde(default)]
     pub permission: Permission,

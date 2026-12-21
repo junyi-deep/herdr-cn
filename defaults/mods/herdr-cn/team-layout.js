@@ -146,10 +146,10 @@ function edge({local_position:p,bounds:b}) {
   return Math.min(x,1-x)<=Math.min(y,1-y) ? (x<.5?"left":"right") : (y<.5?"top":"bottom");
 }
 const inside=(p,b)=>b && p.x>=b.x && p.y>=b.y && p.x<b.x+b.width && p.y<b.y+b.height;
-function open(props,zoom) {
-  const viewport=globalThis.window?.viewport_size?.();
-  const width=viewport && viewport.width/zoom>1100 ? 1000:0.91;
-  openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width,height:0.83,props:{page:"layout-edit",...props}});
+function open(props) {
+  // Native overlay dimensions are fixed at open. Resize our own surface
+  // within the transparent modal so the live draft and inputs stay mounted.
+  openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:1,height:1,props:{page:"layout-edit",...props}});
 }
 
 function previewIcon(t,tree) {
@@ -232,7 +232,7 @@ export const teamLayout = {
       this.review=this.menu=null;
       if (this.form) this.form.menu=null;
       d.token=cn({op:"layout_draft.begin"});
-      open({draft:{token:d.token,template,tree:d.tree,names:d.names,members:members.map(m=>profile(t,m))}},t.zoom);
+      open({draft:{token:d.token,template,tree:d.tree,names:d.names,members:members.map(m=>profile(t,m))}});
     };
     const name=l(template ? (d.applied?"Layout draft":"Default layout") : "Session layout");
     const count=d.tree.length, thumbnails=this.narrowRoles?0:this.smallRoles?1:this.wide?5:2;
@@ -248,7 +248,7 @@ export const teamLayout = {
 
   openLayout(team) {
     this.review=this.menu=null;
-    open({...this.scope,team:team.id,pane:this.view.pane},this.t.zoom);
+    open({...this.scope,team:team.id,pane:this.view.pane});
   },
 
   initLayoutEditor() {
@@ -521,7 +521,7 @@ export const teamLayout = {
           null,template?l("Apply to the draft, then save the template to keep this layout."):undefined)
           .flex_none())
         .child(close))
-      .when(!!this.error,el=>el.child(column().id("cn-layout-error").max_h(62).overflow_y_scrollbar().mode("hover")
+      .when(!!this.error,el=>el.child(column().id("cn-layout-error").w_auto().mr(8).max_h(62).overflow_y_scrollbar().mode("hover")
         .child(text(this.error,t.blocked).px(16).py(5).flex_none())))
       .child(h_flex().w_full().min_w(0).items_stretch().flex_1().min_h(0).overflow_hidden()
         .when(this.wide,el=>el.child(v_flex().w(192).flex_none().min_h(0).p(10).gap(5).border_r(1).border_color(t.border)
@@ -532,7 +532,7 @@ export const teamLayout = {
           .child(tabBar)
           .child(div().id("cn-layout-canvas").flex_1().min_h(0).min_w(0).overflow_scrollbar().mode("hover")
             .child(h_flex().size_full().min_w(canvas.width).min_h(canvas.height).items_stretch().child(canvas.el)))))
-      .child(h_flex().w_full().min_w(0).flex_none().items_center().gap(8).px(this.wide?18:10).py(9)
+      .child(h_flex().w_full().min_w(0).flex_none().items_center().gap(8).pl(this.wide?18:10).pr(38).py(9)
         .border_t(1).border_color(t.border)
         .child(label(t,this.wide || dragSide || d.resize?hint:compactHint)
           .flex_1().truncate().tooltip(hint).text_color(dragSide || d.resize?t.accent:t.muted)));

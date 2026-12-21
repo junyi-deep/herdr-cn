@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { cn } from "herdr";
+import { teamTip } from "./workspace-folders.js";
 import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, teamStatus, contextMenu, teamMenu } from "./teams.js";
 
 export function withTeamAgents(native, sp, grouped) {
@@ -75,7 +76,7 @@ export function teamRows(t, agent, foldedTeams, ageFor, byPriority) {
   const selected = activity || (folded && roles.some(a=>a.focused));
   const status = byPriority ? agent.role.status : teamStatus(team);
   const toggle = cn({op:"translate",text:folded ? "Expand roles" : "Collapse roles"})+" · "+team.name;
-  const title = [cn({op:"translate",text:"Open team activity"}),team.name,roleLabel(status)].join(" · ");
+  const title = teamTip(workspace,team,[cn({op:"translate",text:"Open team activity"}),team.name,roleLabel(status)].join(" · "));
   const button = (suffix,tip,action)=>h_flex().id(id+suffix).role("button").tab_index(0)
     .accessibility_label(tip).tooltip(tip).items_center().rounded(7).cursor_pointer()
     .border_1().border_color("#00000000").focus(s=>s.border_color(t.accent))
@@ -100,7 +101,7 @@ export function roleRow(t, a, rail, ageFor, branch) {
   const {role,team,workspace} = a;
   const nested = !!branch;
   const name = role.display_name || "@"+role.member;
-  const tip = [workspace.name,team.name,role.display_name,"@"+role.member,roleLabel(role.status)].filter(Boolean).join(" · ");
+  const tip = teamTip(workspace,team,[workspace.name,team.name,role.display_name,"@"+role.member,roleLabel(role.status)].filter(Boolean).join(" · "));
   return contextMenu(h_flex(),teamMenu(team,role)).id("agent-role-"+workspace.id+"-"+team.id+"-"+role.member).role("button").tab_index(0)
     .accessibility_label(tip).tooltip(tip).h(30).px(rail?2:8).gap(rail?3:7).rounded(7)
     .when(nested,el=>el.pl(12).child(div().w(12).h(branch==="last"?15:30).self_start().flex_none()
@@ -115,4 +116,29 @@ export function roleRow(t, a, rail, ageFor, branch) {
       .when(!nested,e=>e.child(div().min_w(0).flex_1().truncate().text_color(t.dim).child("· "+team.name)))
       .child(div().text_size(11).text_color(t.dim).flex_none().child(ageFor(a))))
     .child(div().size(7).rounded_full().flex_none().bg(roleColor(t,role.status)));
+}
+
+// Capture only the sections and live helper families represented by this
+// view. Preserve Core's native ordering, helper ownership and forced alerts.
+export function agentFolder(view,groups,helpers,readChoices,writeChoices) {
+  return closed => {
+    if (!closed) view.folded.clear();
+    for (const {id,state,members} of groups) {
+      if (state === "idle") {
+        view.autoIdle = false;
+        view.idleOpen = !closed;
+        if (view.persist) localStorage.setItem("idle.open",String(!closed));
+      } else if (closed) view.folded.add(id);
+      if (closed) for (const {agent} of members) {
+        if (agent.roles?.length > 1) view.folded.add("agent-team-"+agent.workspace.id+"-"+agent.team.id);
+      }
+    }
+    const choices = readChoices();
+    let changed = false;
+    for (const [address,kids] of helpers) if (kids.length && choices[address] !== closed) {
+      choices[address] = closed;
+      changed = true;
+    }
+    if (changed && view.persist) writeChoices(choices);
+  };
 }

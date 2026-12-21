@@ -4,6 +4,7 @@ use crate::layout::Edge;
 
 pub(super) struct PaneDrag {
     pane: String,
+    team: Option<teams::TeamDrag>,
     tab: String,
     down: Point<Pixels>,
     moving: bool,
@@ -11,7 +12,7 @@ pub(super) struct PaneDrag {
 }
 
 /// The outer quarter of a pane chooses its nearest edge; the middle swaps.
-fn drop_zone(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Option<Edge>> {
+pub(super) fn drop_zone(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Option<Edge>> {
     if !bounds.contains(&at) || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
         return None;
     }
@@ -25,7 +26,7 @@ fn drop_zone(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Option<Edge>> 
 /// The top row of a pane without a top header.
 const STRIP: f32 = 18.;
 
-fn top_strip(mut bounds: Bounds<Pixels>, row: f32, at: Point<Pixels>) -> bool {
+pub(super) fn top_strip(mut bounds: Bounds<Pixels>, row: f32, at: Point<Pixels>) -> bool {
     bounds.size.height = bounds.size.height.min(settings::z(row));
     bounds.contains(&at)
 }
@@ -37,11 +38,13 @@ fn inherited_movable(root: &Node, id: &str) -> Option<bool> {
 impl AppWindow {
     pub(super) fn pane_movable(&self, pane: &str) -> bool {
         let Some(tab) = self.model.active_tab() else { return false };
-        if tab.zoomed.is_some() || tab.root.panes().len() < 2 || !tab.root.find(pane).is_some_and(Node::is_pane) {
+        let id = teams::owner_pane(pane);
+        let movable = if id == pane { tab.root.panes().len() >= 2 } else { self.team_pane_movable(id, pane) };
+        if tab.zoomed.is_some() || !movable || !tab.root.find(id).is_some_and(Node::is_pane) {
             return false;
         }
         let owner = self.shown_chrome().visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Context { .. })));
-        inherited_movable(&tab.root, pane)
+        inherited_movable(&tab.root, id)
             .or_else(|| owner.and_then(|n| inherited_movable(self.shown_chrome(), &n.id)))
             .unwrap_or(true)
     }
@@ -53,7 +56,8 @@ impl AppWindow {
         let dragging = self.pane_drag.as_ref().is_some_and(|d| d.pane == pane);
         if self.pane_grip_hover.as_deref() != Some(pane) && !dragging { return None; }
         let pane = pane.to_owned();
-        Some(div().id(SharedString::from(format!("grip-{pane}")))
+        let grip = crate::cn::control(SharedString::from(format!("grip-{pane}")), "Drag to an edge to move this pane or to the center to swap.");
+        Some(self.team_header_menu(grip, &pane, cx)
             .absolute().top(settings::z((row - 18.) / 2.)).left(relative(0.5)).ml(-settings::z(14.))
             .w(settings::z(28.)).h(settings::z(18.)).rounded(settings::z(4.))
             .bg(c("background").opacity(0.85))
@@ -77,6 +81,7 @@ impl AppWindow {
             let rows = self.pane_grip_rows.borrow();
             tab.shown().visible_blocks().into_iter().find_map(|n| {
                 let b = bounds.get(&n.id)?;
+                if b.contains(&at) && let Some(slot) = self.team_grip_at(&n.id, at) { return Some(slot); }
                 let row = rows.get(&n.id).copied().unwrap_or(STRIP);
                 (self.pane_movable(&n.id) && top_strip(*b, row, at)).then(|| n.id.clone())
             })
@@ -89,8 +94,10 @@ impl AppWindow {
 
     pub(super) fn pane_press(&mut self, pane: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
         if self.pane_movable(pane) {
+            let team = self.team_drag_start(pane);
+            if teams::owner_pane(pane) != pane && team.is_none() { return; }
             self.pane_drag = Some(PaneDrag {
-                pane: pane.to_owned(), tab: self.model.active_tab().unwrap().id.clone(),
+                pane: pane.to_owned(), tab: self.model.active_tab().unwrap().id.clone(), team,
                 down: at, moving: false, target: None,
             });
             cx.notify();
@@ -100,6 +107,7 @@ impl AppWindow {
     fn pane_target(&self, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
         let d = self.pane_drag.as_ref()?;
         let tab = self.model.active_tab().filter(|t| t.id == d.tab && t.zoomed.is_none())?;
+        if let Some(team) = &d.team { return self.team_drag_target(team, at); }
         let bounds = self.bounds.borrow();
         tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != d.pane)
             .find_map(|n| Some((n.id.clone(), drop_zone(*bounds.get(&n.id)?, at)?)))
@@ -133,7 +141,9 @@ impl AppWindow {
             cx.notify();
             return true;
         }
-        if self.pane_movable(&d.pane)
+        if let Some(team) = d.team {
+            self.team_drag_release(team, target, window, cx);
+        } else if self.pane_movable(&d.pane)
             && let Some((target, edge)) = target
             && self.model.move_pane(&d.pane, &target, edge)
         {

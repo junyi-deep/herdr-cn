@@ -1,7 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
-import { withTeamAgents, helperTerminals, groupRoleRows, teamRows, roleRow } from "./team-agents.js";
+import { agentFolder, withTeamAgents, helperTerminals, groupRoleRows, teamRows, roleRow } from "./team-agents.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1, unreported: 0.5 };
 const urgency = status => rank[status] ?? 0;
@@ -315,6 +315,7 @@ export class AgentList {
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(item);
       else groups.push({ id, label: byPriority ? sections[section] : agent.space_name, members: [item], state: byPriority ? section : null });
     }
+    this.foldAll = agentFolder(this, groups, helpers, helperChoices, saveHelperChoices);
     return groups.flatMap(({ id, label, members, state }) => {
       const idle = state === "idle";
       const open = idle ? this.idleOpen || (this.autoIdle && members.some(m=>m.agent.role)) : !this.folded.has(id);

@@ -1,6 +1,7 @@
 import { cn, checking, openOverlay, run } from "herdr";
 import { h_flex, v_flex } from "gpui-base";
 import { avatar } from "./portraits.js";
+import { belongsToWorkspace, localWorkspace, previousFolders } from "./workspace-folders.js";
 
 // Both sidebar instances are independent VMs. Cache only display metadata
 // for visible local workspaces. Never read the feed or guess by pane title.
@@ -9,20 +10,22 @@ export function readTeams(sp) {
   const result = new Map();
   if (checking() || typeof cn !== "function") return result;
   const revision = cn({op:"revision",roles:true});
+  const history = previousFolders();
   for (const w of sp) {
     if (w.machine) continue;
-    const project = w.folder || "";
+    const folders = history[w.id] ?? [];
+    const scope = JSON.stringify([w.folder,folders]);
     const prior = cache.get(w.id);
-    if (prior?.revision === revision && prior?.project === project) {
+    if (prior?.revision === revision && prior?.scope === scope) {
       result.set(w.id,prior.items);
       continue;
     }
     try {
-      const data = cn({op:"teams",space:w.id,project,roles:true});
+      const data = cn({op:"teams",space:w.id,project:folders.length ? "" : w.folder || "",roles:true});
       const items = (data.teams ?? []).filter(team => team.id && team.space === w.id &&
-        team.project && (!project || team.project === project))
+        belongsToWorkspace(w,team.project,history))
         .map(team => ({...team,roles:(team.roles ?? []).map(displayRole)}));
-      cache.set(w.id,{revision,project,items});
+      cache.set(w.id,{revision,scope,items});
       result.set(w.id,items);
     } catch { /* A database error must not disable normal tab switching. */ }
   }
@@ -38,8 +41,9 @@ function displayRole(role) {
     ? {...role,status:display_status} : role;
 }
 
-export function openTeam(w,team,role) {
-  if (w.machine || (team && (team.space!==w.id || (w.folder && team.project!==w.folder)))) return;
+export function openTeam(row,team,role) {
+  const w = !row.machine && localWorkspace(row.id);
+  if (!w || (team && (team.space!==w.id || !belongsToWorkspace(w,team.project)))) return;
   const props = {page:team?"team":"create",space:w.id,project:team?.project ?? w.folder ?? ""};
   const args = {space:w.id,mod:"herdr-cn",name:team?.name ?? cn({op:"translate",text:"New team"}),props};
   if (team) {
@@ -86,7 +90,9 @@ export function teamMenu({id,space,project,name},role) {
 export function contextMenu(el,options) {
   const show=cx=>{
     cx.stop_propagation();
-    openOverlay({mod:"sheet-side",kind:"popup",width:216,height:options.menu==="space"?286:84,props:options});
+    const space = options.menu==="space";
+    const category = options.menu==="category";
+    openOverlay({mod:"sheet-side",kind:"popup",width:category?284:space?228:216,height:category?120:space?310:84,props:options});
   };
   return el.on_mouse_down("right",(_e,cx)=>show(cx))
     .on_key_down((e,cx)=>{

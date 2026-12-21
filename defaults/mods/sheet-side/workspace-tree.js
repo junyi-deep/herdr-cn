@@ -1,8 +1,29 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, cn, run } from "herdr";
+import { checking, cn, run, shared, setShared } from "herdr";
+import { SpaceCategories } from "./categories.js";
+import { teamTip } from "./workspace-folders.js";
 import { editTeam } from "./team-actions.js";
 import { openTeam, readTeams, roleAvatar, roleColor, roleLabel, teamStatus, contextMenu, teamMenu } from "./teams.js";
+
+const sessionFilterKey = "cn.workspace.filter";
+const sessionTypes = ["teams","agents","commands"];
+
+export function sessionFilter() {
+  // Previous versions stored either "all" or the single selected type.
+  // An explicit empty array means hide all sessions, retaining workspace rows.
+  const value = shared(sessionFilterKey);
+  const types = Array.isArray(value) ? value : [value];
+  const selected = new Set(types.every(v => sessionTypes.includes(v)) ? types : sessionTypes);
+  return {selected,all:selected.size === sessionTypes.length};
+}
+
+export function toggleSessionType(type) {
+  const {selected,all} = sessionFilter();
+  if (type === "all") return setShared(sessionFilterKey,all ? [] : sessionTypes);
+  if (selected.has(type)) selected.delete(type); else selected.add(type);
+  setShared(sessionFilterKey,sessionTypes.filter(value => selected.has(value)));
+}
 
 function spaceButton(t, id, label, glyph, action) {
   return h_flex().id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
@@ -52,17 +73,32 @@ const indent = tree => tree ? 54 : 32;
 export class WorkspaceTree {
   constructor(save) {
     this.save = save;
+    this.categories = new SpaceCategories(save);
     try { this.foldedTeams = new Set(JSON.parse(localStorage.getItem("teams.folded") ?? "[]")); } catch { this.foldedTeams = new Set(); }
     try { this.foldedRoles = new Set(JSON.parse(localStorage.getItem("roles.folded") ?? "[]")); } catch { this.foldedRoles = new Set(); }
   }
 
+  foldAll(closed,sp) {
+    this.foldedTeams = new Set(closed ? sp.map(w => w.id) : []);
+    this.save("teams.folded",[...this.foldedTeams]);
+    if (!closed) this.foldedRoles.clear();
+    if (!closed && this.categories.visible) {
+      this.save("roles.folded",[]);
+      this.categories.folded.clear();
+      this.save("categories.folded",[]);
+    }
+  }
+
   // Index the same pane snapshot used for git grouping once for all machines.
   snapshot(t, sp, ps) {
+    this.categories.refresh();
+    const {selected:types,all} = sessionFilter();
     const teams = readTeams(sp);
     const teamViews = new Map(), leads = new Map();
     for (const p of ps) {
       const current = leads.get(p.tab);
-      if (!current || (!current.program?.agent && p.program?.agent)) leads.set(p.tab, p);
+      if (!current || (!current.program?.agent && p.program?.agent) ||
+          (!current.terminal && p.terminal && !current.program?.agent)) leads.set(p.tab, p);
     }
     const views = checking() ? [] : cn({op:"team_views"});
     for (const view of views ?? []) {
@@ -72,14 +108,23 @@ export class WorkspaceTree {
     }
     return ({w, tree}) => {
       const local = w.machine ? [] : teams.get(w.id) ?? [];
-      const entries = this.foldedTeams.has(w.id) ? [] : this.branches(w, local, teamViews);
+      // Filter whole tab branches, never individual roles. A split containing
+      // an agent is an agent tab. Standalone mod tabs stay under All.
+      const folded = this.foldedTeams.has(w.id);
+      const visible = folded && all ? [] : this.branches(w, local, teamViews).filter(entry => {
+        if (all) return true;
+        if (entry.team) return types.has("teams");
+        const lead = leads.get(entry.tab.id);
+        return lead?.program?.agent ? types.has("agents") : types.has("commands") && !!lead?.terminal;
+      });
+      const entries = folded ? [] : visible;
       const children = entries.map(({tab, team, role, selected}) => {
         if (tab) return this.tabRow(t, tree, tab, leads.get(tab.id), selected, w.id);
         if (role) return this.roleRow(t, w, tree, team, role, selected);
         return this.teamRow(t, w, tree, team, selected);
       });
       return {
-        hasChildren: local.length > 0 || w.tabs?.length > 0,
+        hasChildren: all ? local.length > 0 || w.tabs?.length > 0 : visible.length > 0,
         selectedAt: entries.findIndex(child => child.selected),
         children,
       };
@@ -148,9 +193,9 @@ export class WorkspaceTree {
     const id = "space-team-"+w.id+"-"+team.id;
     const folded = this.foldedRoles.has(team.id);
     const status = teamStatus(team);
-    const title = team.name+" · "+roleLabel(status);
+    const title = teamTip(w,team,team.name+" · "+roleLabel(status));
     const remove = () => editTeam(team, "remove");
-    const label = cn({op:"translate",text:"Delete team"})+" · "+team.name;
+    const label = teamTip(w,team,cn({op:"translate",text:"Delete team"})+" · "+team.name);
     return branchSurface(h_flex(), t, selected)
       .h(28).pl(indent(tree)-24).pr(3).items_center().flex_none().min_w(0).rounded(7)
       .when(team.roles.length > 0, el => el.child(spaceButton(t,id+"-toggle",
@@ -169,7 +214,7 @@ export class WorkspaceTree {
 
   roleRow(t, w, tree, team, role, selected) {
     const name = role.display_name || "@"+role.member;
-    const label = [role.display_name,"@"+role.member,roleLabel(role.status)].filter(Boolean).join(" · ");
+    const label = teamTip(w,team,[role.display_name,"@"+role.member,roleLabel(role.status)].filter(Boolean).join(" · "));
     return contextMenu(branchLink(t,"space-role-"+w.id+"-"+team.id+"-"+role.member,label,selected,() => openTeam(w,team,role)),teamMenu(team,role))
       .h(27).pl(indent(tree)+20).pr(9).flex_none()
       .child(roleAvatar(t,role,19)).child(caption(name)).child(lamp(t,role.status));
