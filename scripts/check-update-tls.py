@@ -12,6 +12,8 @@ real profile. Only public host names and test stages are printed.
 import argparse
 import json
 import os
+import re
+import sys
 from pathlib import Path
 import select
 import socket
@@ -79,15 +81,24 @@ class Tunnel(socketserver.BaseRequestHandler):
             while True:
                 ready = select.select([client, origin], [], [], 30)[0]
                 check(ready, "Tunnel timeout")
-                for src in ready:
-                    data = src.recv(65536)
-                    if not data:
-                        return
-                    (origin if src is client else client).sendall(data)
+                try:
+                    for src in ready:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        (origin if src is client else client).sendall(data)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as closed:
+                    # WinHTTP can close a redirect without draining its body.
+                    # Only the client can decide if the response was complete:
+                    # require the exact CONNECT sequence and verified bytes below.
+                    print("Tunnel closed:", type(closed).__name__, closed.errno)
+                    return
 
 
 class Proxy(socketserver.ThreadingTCPServer):
     def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        print("Tunnel error:", type(error).__name__, getattr(error, "errno", None))
         self.failed = True  # Do not dump exceptions with connection details.
 
 
@@ -132,6 +143,11 @@ def winhttp(peer, reject):
             ], capture_output=True, env=env, timeout=420)
         finally:
             proxy.shutdown()
+    print("WinHTTP test exit", result.returncode, "CONNECT count", len(proxy.hosts))
+    if result.returncode != 0:
+        # Preserve stage and numeric failures only, never URLs, headers or raw stderr.
+        print("WinHTTP status", re.findall(r"Win32 \d+|0x[0-9A-Fa-f]{8}|HTTP \d{3}",
+                                           result.stderr.decode("utf-8", "replace")))
     check(not proxy.failed, "Unexpected WinHTTP proxy request or retry")
     if reject is None:
         check(result.returncode == 0 and b"1 passed" in result.stdout,
