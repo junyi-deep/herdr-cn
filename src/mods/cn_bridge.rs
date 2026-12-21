@@ -210,7 +210,11 @@ impl Scope {
         {
             return Err("team rename requires its workspace dialog");
         }
-        if op == "team_delete" && !self.delete.as_ref().is_some_and(matches_team) {
+        if op == "team_delete"
+            && !self.delete.as_ref().is_some_and(|team| {
+                matches_team(team) && req.get("release").is_none_or(|r| r["name"] == team["name"])
+            })
+        {
             return Err("team deletion requires its workspace confirmation");
         }
         Ok(())
@@ -448,6 +452,12 @@ mod tests {
         let mut req = json!({"space":"s","project":"/p","id":"a","op":"team_delete"});
         assert!(delete.authorize(&req).is_ok());
         assert!(rename.authorize(&req).is_err());
+        req["release"] = json!({"name":"other"});
+        assert!(delete.authorize(&req).is_err());
+        req["release"]["name"] = json!("old");
+        assert!(delete.authorize(&req).is_ok());
+        assert!(rename.authorize(&req).is_err());
+        req.as_object_mut().unwrap().remove("release");
         assert!(
             scope("sheet-side", json!({"deleteTeam":team}))
                 .authorize(&req)

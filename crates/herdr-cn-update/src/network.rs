@@ -12,8 +12,8 @@ use std::{
 };
 use url::Url;
 
-#[cfg(windows)]
-mod revocation;
+mod release;
+pub(crate) use release::release_download;
 mod system;
 
 const KEYCHAIN: &str = "无法使用系统凭据库，请重新保存代理密码 / Cannot access system credential store; save the proxy password again";
@@ -582,16 +582,8 @@ fn transfer_with_policy(
             "--output",
         ])
         .arg(out);
-        let mut send = || start(&mut c, &config)?.wait_with_output().map_err(io);
-        #[cfg(windows)]
-        let response = if hop == 0 && url == crate::MANIFEST {
-            revocation::first_hop(s, proxy, &mut send, revocation::head)?
-        } else {
-            send()?
-        };
-        #[cfg(not(windows))]
-        let response = send()?;
-        match check_output(url, target.as_str(), !proxy.is_empty(), &response)? {
+        let response = start(&mut c, &config)?.wait_with_output().map_err(io)?;
+        match check_output(target.as_str(), !proxy.is_empty(), &response)? {
             Some(next) => {
                 // A 3xx body never becomes a downloaded update.
                 let _ = fs::remove_file(out);
@@ -609,13 +601,11 @@ fn transfer_with_policy(
 }
 
 fn check_output(
-    url: &str,
     target: &str,
     proxy: bool,
     response: &std::process::Output,
 ) -> Result<Option<Url>, String> {
     verify_response(
-        url,
         target,
         proxy,
         response.status.code().unwrap_or(-1),
@@ -627,7 +617,6 @@ fn check_output(
 // A successful proxy CONNECT or an earlier HTTP 200 cannot override an
 // unsuccessful TLS handshake. Never copy raw curl diagnostics into the UI.
 fn verify_response(
-    url: &str,
     target: &str,
     proxy: bool,
     code: i32,
@@ -663,13 +652,6 @@ fn verify_response(
         } else {
             diagnose(code, err, proxy)
         };
-        let resource = if url == crate::MANIFEST {
-            "更新清单 / Manifest"
-        } else if url.starts_with(crate::REPO) && url.ends_with(".tar.gz") {
-            "更新归档 / Update archive"
-        } else {
-            "下载 / Download"
-        };
         let phase = if hops > 0 || code == 47 {
             format!("重定向后 / Redirect {hops}")
         } else {
@@ -691,7 +673,7 @@ fn verify_response(
             (false, _) => "直连 / Direct".to_owned(),
         };
         return Err(format!(
-            "{resource} · {phase}{host} · {route} · {reason} (curl {code}, HTTP {status})"
+            "下载 / Download · {phase}{host} · {route} · {reason} (curl {code}, HTTP {status})"
         ));
     }
     Ok(None)
@@ -987,8 +969,7 @@ mod tests {
             "",
         ] {
             let error = verify_response(
-                crate::MANIFEST,
-                crate::MANIFEST,
+                "https://github.com/",
                 false,
                 0,
                 &format!("0 302 000\n{next}"),
@@ -998,15 +979,8 @@ mod tests {
             assert!(error.contains("重定向") && !error.contains("secret"));
         }
         let status = "0 302 200\nhttps://example.invalid/?secret";
-        let error = verify_response(
-            crate::MANIFEST,
-            crate::MANIFEST,
-            true,
-            60,
-            status,
-            "untrusted",
-        )
-        .unwrap_err();
+        let error =
+            verify_response("https://github.com/", true, 60, status, "untrusted").unwrap_err();
         assert!(error.contains("curl 60") && !error.contains("secret"));
     }
 
@@ -1158,26 +1132,19 @@ mod tests {
 
     #[test]
     fn failed_schannel_check_never_accepts_http_or_tunnel_success() {
-        let archive = format!("{}/v0.2.0/example.tar.gz", crate::REPO);
-        for (url, label, stats) in [
-            (crate::MANIFEST, "更新清单", "0 000 200"),
-            (archive.as_str(), "更新归档", "2 200 200"),
-        ] {
+        let url = "https://github.com/";
+        for stats in ["0 000 200", "2 200 200"] {
             for code in ["0x80092012", "0x80092013", "0x80092010", "0x800b0109"] {
                 let diagnostic =
                     format!("schannel: {code} https://private.invalid/path?signed=secret");
-                let error = verify_response(url, url, true, 35, stats, &diagnostic).unwrap_err();
-                assert!(error.contains(label) && error.contains("curl 35"));
+                let error = verify_response(url, true, 35, stats, &diagnostic).unwrap_err();
+                assert!(error.contains("curl 35"));
                 assert_eq!(error.contains("重定向"), stats.starts_with('2'));
                 assert!(!error.contains("private.invalid") && !error.contains("secret"));
             }
         }
-        assert!(
-            verify_response(crate::MANIFEST, crate::MANIFEST, true, 0, "1 000 200", "").is_err()
-        );
-        assert!(
-            verify_response(crate::MANIFEST, crate::MANIFEST, true, 0, "1 200 200", "").is_ok()
-        );
+        assert!(verify_response(url, true, 0, "1 000 200", "").is_err());
+        assert!(verify_response(url, true, 0, "1 200 200", "").is_ok());
     }
 
     #[test]

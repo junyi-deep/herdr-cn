@@ -26,7 +26,7 @@ fn main() -> Result<(), String> {
     }
     result?;
     println!(
-        "{} · Ed25519 manifest and complete archive SHA-256 verified",
+        "{} · Release API, Ed25519 manifest, signed checksums and complete archive SHA-256 verified",
         herdr_cn_update::TARGET
     );
     Ok(())

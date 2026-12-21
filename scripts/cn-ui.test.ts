@@ -76,7 +76,13 @@ function bridge(req:any) {
     case "preferences.save": return {...prefs,...req};
     case "team_views": return views;
     case "team_shell": if(failure) throw Error(failure);return {terminal:"t9"};
-    case "team_sources": return data.slow && !req.ticket ? {ticket:"lookup"} :
+    case "team_sources": if(req.peek) {
+      if (failure) throw Error(failure);
+      if (data.emptyPeek) return {};
+      if (data.slowPeek && !req.ticket) return {ticket:"preview"};
+      return {terminal:"t8"};
+    }
+    return data.slow && !req.ticket ? {ticket:"lookup"} :
       {sources:data.sources ?? [],truncated:!!data.truncated};
     case "teams": return {teams:data.teams ?? []};
     case "templates":case "team_snapshot": return structuredClone(data);
@@ -314,6 +320,43 @@ test("team deletion requires explicit confirmation and cannot drift onto another
   expect(sent("tab.close")).toHaveLength(0);
 });
 
+test("release and delete only stops reviewed idle roles, with no retry or silent fallback",()=>{
+  const role={owner:"one",member:"qa",status:"idle",terminal:"t1"};
+  const offline={owner:"two",member:"dev",status:"offline",terminal:""};
+  const team={...scope,id:"m1",name:"测试组",roles:[role,offline]};
+  data.teams=[team];
+  const open=()=>{
+    const dialog=new DeleteTeam({overlay:"o",deleteTeam:{...scope,id:team.id,name:team.name}},cx);
+    view={render:()=>dialog.render(colors)};
+    return draw();
+  };
+  const release="team-delete-release";
+  const stale=open().buttons.get(release)!;
+  role.terminal="t2";
+  stale({},cx);
+  expect(sent("team_delete")).toHaveLength(0);
+  role.status="working";
+  expect(open().buttons.has(release)).toBeFalse();
+  role.status="unreported";
+  const manual=open();
+  expect(manual.labels.join(" ")).toContain("Verified idle");
+  expect(manual.labels.join(" ")).toContain("@qa");
+  failure="exit unknown";
+  const close=manual.buttons.get(release)!;
+  close({},cx);close({},cx);
+  expect(sent("team_delete")).toHaveLength(1);
+  expect(sent("team_delete")[0].release).toEqual({name:team.name,roles:[role,offline],confirm_idle:true});
+  expect(draw().buttons.has("team-delete-confirm")).toBeFalse();
+  expect(sent("closeOverlay")).toHaveLength(0);
+  failure="";role.status="idle";
+  open().buttons.get(release)!({},cx);
+  expect(sent("team_delete")[1]).toEqual({...scope,op:"team_delete",id:"m1",operation_id:"team-delete-m1",
+    release:{name:team.name,roles:[role,offline],confirm_idle:false}});
+  open().buttons.get("team-delete-confirm")!({},cx);
+  expect(sent("team_delete")[2]).not.toHaveProperty("release");
+  expect(sent("terminal.kill")).toHaveLength(0);
+});
+
 test("proxy editor submits a masked credential only to the host and scrubs failed attempts",()=>{
   const settings:any={...cnPage};
   settings.loadProxy(cx);
@@ -373,9 +416,10 @@ test("app network modes show their scope and test only the update download",()=>
   const press=(id:string)=>draw().buttons.get("st-"+id)!({},cx);
   const initial=labels();
   for(const text of ["应用网络设置","新开的本地终端和小队 CLI","代理地址和绕过列表","不传递用户名或密码",
-    "标准代理环境变量","TLS 证书验证和吊销检查","更新清单和更新包验证通过"]) expect(initial).toContain(text);
+    "标准代理环境变量","系统 TLS 验证证书和主机名","更新清单和更新包验证通过"]) expect(initial).toContain(text);
   press("policy-Use system proxy");
   const system=labels();
+  expect(system).toContain("系统和环境变量");
   expect(system).toContain("HTTP 和 HTTPS");
   expect(system).toContain("PAC、WPAD");
   expect(system).not.toContain("验证通过");
@@ -390,7 +434,7 @@ test("app network modes show their scope and test only the update download",()=>
   press("policy-Manual HTTP");
   const manual=labels();
   expect(manual).toContain("代理密码");
-  expect(manual).toContain("仅下载并验证带签名的更新清单和完整更新包");
+  expect(manual).toContain("验证签名清单、校验表和完整更新包");
   press("proxy-test");
   expect(sent("proxy.test")).toEqual([{op:"proxy.test"}]);
   expect(labels()).toContain("正在测试");
@@ -832,6 +876,40 @@ test("native session choices are explicit per role, and a busy session can only 
   expect(sent("team_sources")).toHaveLength(2);
 });
 
+test("retained sessions require a fresh host check before preview and stay locked until the CLI exits",()=>{
+  const id="99b7271d-e8e7-49f7-b9b1-7c10652d6ab6";
+  data.sources=[{id,updated:10,busy:true,busyReason:"terminal",retained:"old-team-key"}];
+  data.crews=[crew]; start("create");
+  click("choose-crew1");click("source-1");
+  const stale=draw().buttons.get("cn-source-1-peek-0")!;
+  expect(draw().buttons.has("cn-source-1-resume-0")).toBeFalse();
+  failure="terminal changed";
+  stale({},cx);
+  expect(draw().labels).toContain("terminal changed");
+  expect(sent("terminal.peek")).toHaveLength(0);
+  failure="";
+  let late:Function=()=>{};
+  data.emptyPeek=true;
+  stale({},cx);
+  expect(draw().labels.join(" ")).toMatch(/请重新打开会话列表|Reopen the session list/);
+  data.emptyPeek=false;
+  data.slowPeek=true;
+  stale({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  view.filter.ref.set_value("other");
+  view.filter.ref.set_value("");
+  late(cx);
+  expect(sent("terminal.peek")).toHaveLength(0);
+  data.slowPeek=false;
+  click("source-1-peek-0");
+  expect(sent("team_sources").at(-1)).toMatchObject({...scope,origin:"p1",member:{agent:"claude"},peek:{id,key:"old-team-key"}});
+  expect(sent("terminal.peek")).toEqual([{op:"terminal.peek",terminal:"t8"}]);
+  expect(sent("terminal.kill")).toHaveLength(0);
+  data.sources=[{id,updated:10,busy:false}];click("source-1");
+  stale({},cx);expect(sent("terminal.peek")).toHaveLength(1);
+  click("source-1-resume-0");click("create");
+  expect(sent("team_create")[0].sources).toEqual({qa:{id,mode:"resume"}});
+});
+
 test("a team cannot resume the same native session twice and choosing new clears its reservation",()=>{
   data.crews=[{...crew,members:crew.members.map(m=>({...m,agent:"codex"}))}];
   data.sources=[{id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",updated:10}];
@@ -1097,7 +1175,41 @@ test("empty teams can update their default without making a session",()=>{
   expect(sent("team_permission")[0]).toMatchObject({roles:[],permission:"collaboration"});
   expect(sent("terminal.show")).toHaveLength(0);
 });
-test("role permissions require a confirmed new session and never terminate the existing one",()=>{
+test("Claude confirmation distinguishes restart from Codex replacement and expires with the original session",()=>{
+  team("roles");data.team.permission="collaboration";
+  const qa=data.conversations[1];
+  Object.assign(qa,{status:"idle",terminal:"t8",session:"original"});
+  click("team-permission");click("team-permission-full");
+  const review=draw();
+  expect(review.labels).toContain("继续原 Claude 会话 · @qa");
+  expect(review.labels).toContain("将新建会话 · @dev");
+  expect(review.labels.join(" ")).toContain("沿用原会话 ID");
+  qa.session="changed"; revision++;draw();
+  review.buttons.get("cn-team-confirm")!({},cx);
+  expect(sent("team_permission")).toHaveLength(0);
+  click("team-permission");click("team-permission-full");click("team-confirm");
+  expect(sent("team_permission")[0]).toMatchObject({confirm_resume:true,confirm_full:true,confirm_replace:true});
+  expect(sent("team_permission")[0].roles[1]).not.toHaveProperty("session");
+  click("permission-qa");click("permission-qa-full");
+  expect(draw().labels).toContain("完全授权并继续原会话");
+  click("replace-confirm");
+  expect(sent("team_edit")[0]).toMatchObject({member:"qa",owner:"old",confirm_resume:true,confirm_full:true});
+  expect(sent("terminal.kill")).toHaveLength(0);
+});
+
+test("offline and uninitialized Claude roles only save permissions and require no restart consent",()=>{
+  team("roles");data.team.permission="collaboration";
+  data.conversations[0].status="offline";data.conversations[0].terminal="";
+  click("team-permission");click("team-permission-full");
+  expect(draw().labels).toContain("仅保存权限，不启动角色 · @dev, @qa");
+  click("team-confirm");
+  expect(sent("team_permission")[0]).not.toHaveProperty("confirm_resume");
+  click("permission-qa");click("permission-qa-full");click("replace-confirm");
+  expect(sent("team_edit")[0]).not.toHaveProperty("confirm_resume");
+  expect(sent("team_edit")[0].confirm_full).toBeTrue();
+});
+
+test("Codex permissions require a confirmed new session and never terminate the existing one",()=>{
   team("roles");data.team.permission="collaboration";
   views[0].terminal="t7";
   click("permission-dev");

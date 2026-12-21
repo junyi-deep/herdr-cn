@@ -197,6 +197,33 @@ fn shell(core: &Core, r: &Value) -> Result<Value, String> {
     Ok(json!({"terminal":address}))
 }
 
+pub(super) fn permission(req: Value) -> Result<Value, String> {
+    let rt = runtime()?;
+    if req["confirm_replace"] != true {
+        return rt.request(req);
+    }
+    let _guard = TRANSITION
+        .try_lock()
+        .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
+    let mode = serde_json::from_value(req["permission"].clone())
+        .map_err(|_| "小队权限无效 / Invalid team permission")?;
+    // Keep one Core generation for both probes and stops. Pure settings
+    // changes (e.g. offline roles) do not require a connection.
+    let connection = adapter::connection();
+    let core = || connection.as_deref().map_err(Clone::clone);
+    rt.request_with_restart(
+        req,
+        |t| {
+            let state = adapter::inspect(core()?, t)?;
+            if t.member.agent == "claude" && matches!(state, Probe::Live(_)) {
+                adapter::check_restart(t, mode).map_err(|e| format!("@{} · {e}", t.member.id))?;
+            }
+            Ok(state)
+        },
+        |t, expected| stop(core()?, t, expected),
+    )
+}
+
 pub(super) fn action(req: Value) -> Result<Value, String> {
     let _guard = TRANSITION
         .try_lock()
@@ -206,6 +233,9 @@ pub(super) fn action(req: Value) -> Result<Value, String> {
     let op = req["op"].as_str().unwrap_or("");
     if op == "team_shell" {
         return shell(&core, &req);
+    }
+    if op == "team_delete" {
+        return rt.delete_releasing_roles(req, |t, status| stop(&core, t, status));
     }
     let mut stopped = false;
     let mut result = if matches!(op, "team_close" | "team_offline") {

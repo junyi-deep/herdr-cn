@@ -108,7 +108,8 @@ pub fn check_online(db: &Connection, t: &Target, req: &Value) -> Result<()> {
     Ok(())
 }
 
-// A team-wide permission change must not start a deliberately offline role.
+// A permission change must not wake an offline role or create a conversation
+// for a failed Claude launch. Its original (possibly absent) source stays put.
 pub fn set_offline_permission(
     db: &Connection,
     t: &mut Target,
@@ -116,8 +117,12 @@ pub fn set_offline_permission(
     mode: crate::Permission,
 ) -> Result<bool> {
     let offline: bool = db.query_row(
-        "SELECT status IN ('offline','closed') FROM sessions WHERE owner=?",
-        [&t.ownership],
+        "SELECT status IN ('offline','closed') OR (status='failed' AND ?)
+           FROM sessions WHERE owner=?",
+        params![
+            t.member.agent == "claude" && t.terminal.is_empty() && t.session.is_empty(),
+            t.ownership
+        ],
         |row| row.get(0),
     )?;
     if offline {

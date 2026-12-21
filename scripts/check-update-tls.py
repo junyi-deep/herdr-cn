@@ -4,13 +4,16 @@ Build with cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.tom
 then run python3 scripts/check-update-tls.py PATH_TO_PROBE [--live].
 The default checks only a local untrusted TLS peer. --live also downloads the
 public signed release twice and fails each individual TLS hop in turn.
+The probe uses reqwest with native TLS and its normal system trust settings.
 Requires Python 3.11+ and OpenSSL 3+. Never installs certificates or uses a
 real profile. Only public host names and test stages are printed.
 """
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import socketserver
@@ -19,15 +22,12 @@ import subprocess
 import tempfile
 import threading
 
+API = "api.github.com"
 GITHUB = "github.com"
-ASSETS = "release-assets.githubusercontent.com"
-STAGES = [
-    (GITHUB, "Manifest", "Initial request"),
-    (GITHUB, "Manifest", "Redirect 1"),
-    (ASSETS, "Manifest", "Redirect 2"),
-    (GITHUB, "Update archive", "Initial request"),
-    (ASSETS, "Update archive", "Redirect 1"),
-]
+CDNS = ("release-assets.githubusercontent.com", "objects.githubusercontent.com")
+HOSTS = (API, GITHUB, *CDNS)
+DISCOVERY = (API, "Release discovery", "Initial request")
+RESOURCES = ("Manifest", "Checksums", "Checksum signature", "Update archive")
 
 
 def check(ok, message):
@@ -35,12 +35,28 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
+def stages(hosts):
+    # Each browser_download_url is either served by github.com or redirected
+    # once to a release CDN. Learn optional hops from a verified transfer.
+    check(hosts and hosts[0] == API, "Missing release discovery")
+    result = [DISCOVERY]
+    for resource in RESOURCES:
+        index = len(result)
+        check(index < len(hosts) and hosts[index] == GITHUB, f"Missing {resource} request")
+        result.append((GITHUB, resource, "Initial request"))
+        if len(result) < len(hosts) and hosts[len(result)] in CDNS:
+            result.append((hosts[len(result)], resource, "Redirect 1"))
+    check(len(hosts) == len(result), "Unexpected CONNECT after the archive")
+    return result
+
+
 def untrusted_peer(folder):
     cert, key = folder / "test.pem", folder / "key.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
         "-subj", "/CN=herdr.invalid", "-addext", "basicConstraints=critical,CA:FALSE",
-        "-addext", f"subjectAltName=DNS:{GITHUB},DNS:{ASSETS}", "-keyout", key, "-out", cert,
+        "-addext", "subjectAltName=" + ",".join(f"DNS:{host}" for host in HOSTS),
+        "-keyout", key, "-out", cert,
     ], check=True, stderr=subprocess.DEVNULL)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
@@ -60,7 +76,7 @@ class Tunnel(socketserver.BaseRequestHandler):
         check(b"authorization:" not in request.lower(), "Unexpected credentials")
         method, address, _ = request.split(b"\r\n")[0].split()
         host, port = address.decode("ascii").split(":")
-        check(method == b"CONNECT" and host in (GITHUB, ASSETS) and port == "443", "Unexpected target")
+        check(method == b"CONNECT" and host in HOSTS and port == "443", "Unexpected target")
         server = self.server
         server.hosts.append(host)
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -68,7 +84,7 @@ class Tunnel(socketserver.BaseRequestHandler):
             try:
                 with server.peer.wrap_socket(client, server_side=True) as tls:
                     check(not tls.recv(1), "Request sent to an untrusted server")
-            except (ssl.SSLError, ConnectionResetError):
+            except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError):
                 pass
             return
         check(server.reject is None or len(server.hosts) < server.reject, "Unexpected retry")
@@ -77,11 +93,16 @@ class Tunnel(socketserver.BaseRequestHandler):
             while True:
                 ready = select.select([client, origin], [], [], 30)[0]
                 check(ready, "Tunnel timeout")
-                for src in ready:
-                    data = src.recv(65536)
-                    if not data:
-                        return
-                    (origin if src is client else client).sendall(data)
+                try:
+                    for src in ready:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        (origin if src is client else client).sendall(data)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                    # A client can close a redirect without reading its body.
+                    # The route and verified bytes are checked below.
+                    return
 
 
 class Proxy(socketserver.ThreadingTCPServer):
@@ -89,33 +110,44 @@ class Proxy(socketserver.ThreadingTCPServer):
         self.failed = True  # Do not dump exceptions with connection details.
 
 
-def exercise(probe, folder, peer, reject):
+def exercise(probe, folder, peer, expected=None, *, system=False):
+    reject = len(expected) if expected else None
     with Proxy(("127.0.0.1", 0), Tunnel) as proxy:
         proxy.hosts, proxy.peer, proxy.reject, proxy.failed = [], peer, reject, False
         address = f"http://127.0.0.1:{proxy.server_address[1]}"
-        config = {"mode": "http", "address": address}
+        config = {"mode": "system"} if system else {"mode": "http", "address": address}
         (folder / "update-network.json").write_text(json.dumps(config), encoding="utf-8")
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         try:
-            env = dict(os.environ, NO_PROXY="*", HTTPS_PROXY="http://127.0.0.1:1",
-                       CURL_CA_BUNDLE=str(folder / "test.pem"))
+            # Only the system mode may use the proxy from the environment.
+            credentials = "unused-proxy-user:unused-proxy-key"
+            bogus = f"http://{credentials}@127.0.0.1:1"
+            endpoint, bypass = (address, "") if system else (bogus, "*")
+            env = dict(os.environ, NO_PROXY=bypass, no_proxy=bypass, HTTPS_PROXY=endpoint, https_proxy=endpoint)
             p = subprocess.run([probe, "--profile", folder], env=env, capture_output=True, timeout=180)
         finally:
             proxy.shutdown()
     check(not proxy.failed, "Proxy failure or unexpected retry")
-    check(proxy.hosts == [host for host, *_ in STAGES[:reject]], "Unexpected proxy route")
     check(not list(folder.glob(".update-probe-*")), "Unremoved download files")
+    output = (p.stdout + p.stderr).decode("utf-8", "replace")
+    forbidden = (*credentials.split(":"), base64.b64encode(credentials.encode()).decode(),
+                 "127.0.0.1", "://", "?", "Authorization:", str(folder))
+    check(not any(x in output for x in forbidden), "Unredacted diagnostic")
     if reject is None:
-        check(p.returncode == 0 and b"verified" in p.stdout, "Signed update via proxy failed")
-        print("Verified manifest and archive through HTTP CONNECT")
-        return
-    host, resource, phase = STAGES[reject - 1]
+        check(p.returncode == 0 and b"signed checksums" in p.stdout and b"verified" in p.stdout,
+              "Signed update via proxy failed")
+        route = stages(proxy.hosts)
+        print("Verified release API, manifest, signed checksums and archive through HTTP CONNECT",
+              proxy.hosts)
+        return route
+    check(proxy.hosts == [host for host, *_ in expected], "Unexpected proxy route")
+    host, resource, phase = expected[-1]
     err = p.stderr.decode("utf-8", "replace")
-    check(p.returncode != 0 and all(x in err for x in (host, resource, phase, "CONNECT 200", "HTTP 000")),
+    check(p.returncode != 0 and re.search(r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])", err)
+          and all(x in err for x in (resource, phase, "TLS")),
           "Untrusted certificate failure missing or misclassified")
-    check(any(code in err for code in ("curl 60", "curl 35")), "Expected TLS rejection")
-    check(not any(x in err for x in (address, "https://", "?", "127.0.0.1")), "Unredacted diagnostic")
-    print(f"Rejected untrusted TLS peer · {resource} · {phase} · {host}")
+    mode = "system" if system else "manual"
+    print(f"Rejected untrusted TLS peer · {mode} · {resource} · {phase} · {host}")
 
 
 if __name__ == "__main__":
@@ -127,11 +159,14 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="herdr-tls-") as tmp:
         folder = Path(tmp)
         peer = untrusted_peer(folder)
-        exercise(probe, folder, peer, 1)
+        exercise(probe, folder, peer, [DISCOVERY])
+        exercise(probe, folder, peer, [DISCOVERY], system=True)
         if args.live:
-            check(subprocess.run([probe], capture_output=True, timeout=180).returncode == 0,
+            bogus = "http://127.0.0.1:1"
+            env = dict(os.environ, NO_PROXY="", no_proxy="", HTTPS_PROXY=bogus, https_proxy=bogus)
+            check(subprocess.run([probe], env=env, capture_output=True, timeout=180).returncode == 0,
                   "Signed direct update failed")
-            print("Verified manifest and archive directly")
-            exercise(probe, folder, peer, None)
-            for reject in range(2, len(STAGES) + 1):
-                exercise(probe, folder, peer, reject)
+            print("Verified release API, manifest, signed checksums and archive directly")
+            route = exercise(probe, folder, peer)
+            for reject in range(2, len(route) + 1):
+                exercise(probe, folder, peer, route[:reject])

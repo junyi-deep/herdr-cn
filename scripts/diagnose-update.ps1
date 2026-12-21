@@ -1,8 +1,18 @@
-# Windows PowerShell 5.1 or PowerShell 7. Only the public manifest's initial
-# HTTPS request or, with -AssetHost, a TLS-only check of the release CDN.
+# Optional Windows PowerShell 5.1 or PowerShell 7 diagnostics. Check the
+# release API or only TLS on one public download host. SslStream requests
+# online revocation data separately from the app's native TLS defaults.
 # No redirect, retry, credentials, PAC execution or route fallback.
-[CmdletBinding()]
-param([string]$ProfileDir, [switch]$AssetHost)
+[CmdletBinding(DefaultParameterSetName='Discovery')]
+param(
+    [Parameter(ParameterSetName='Discovery')]
+    [Parameter(ParameterSetName='Assets')]
+    [Parameter(ParameterSetName='Download')]
+    [Parameter(ParameterSetName='Objects')]
+    [string]$ProfileDir,
+    [Parameter(ParameterSetName='Assets')][switch]$AssetHost,
+    [Parameter(ParameterSetName='Download')][switch]$DownloadHost,
+    [Parameter(ParameterSetName='Objects')][switch]$ObjectsHost
+)
 
 $ErrorActionPreference = 'Stop'
 try {
@@ -17,7 +27,7 @@ try {
     }
     if ([string]::IsNullOrWhiteSpace($ProfileDir)) { throw 'Missing profile' }
     $ProfileDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileDir)
-    if (-not ('HerdrUpdateProbeV2' -as [type])) {
+    if (-not ('HerdrUpdateProbeV4' -as [type])) {
         $options = @{}
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             $options.ReferencedAssemblies = @('System.Runtime.Serialization.dll', 'System.Xml.dll')
@@ -37,8 +47,8 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 
-public static class HerdrUpdateProbeV2 {
-    const string Manifest = "/junyi-deep/herdr-cn/releases/latest/download/latest.json";
+public static class HerdrUpdateProbeV4 {
+    const string Discovery = "/repositories/1500909362/releases/latest";
 
     [DataContract] class Profile {
         [DataMember(Name="mode", IsRequired=true)] public string Mode { get; set; }
@@ -64,13 +74,10 @@ public static class HerdrUpdateProbeV2 {
         if (String.IsNullOrEmpty(value) || !Regex.IsMatch(value, @"\Ahttp://(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:]+\])(?::[0-9]+)?/?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
             || !Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Port < 1)
             throw new InvalidDataException();
-        // libcurl's HTTP proxy default differs from System.Uri's HTTP port.
-        if (!Regex.IsMatch(value, @":[0-9]+/?\z")) return new UriBuilder(uri) { Port = 1080 }.Uri;
         return uri;
     }
 
-    // Mirror the current-user static policy in network/system.rs for this host.
-    // An unreadable or unsupported selected proxy is never treated as direct.
+    // Probe Windows user settings only. Do not run PAC or import credentials.
     static Uri SystemRoute(StringBuilder log, string host) {
         UserConfig cfg;
         if (!WinHttpGetIEProxyConfigForCurrentUser(out cfg)) {
@@ -127,7 +134,9 @@ public static class HerdrUpdateProbeV2 {
             finally { GlobalFree(cfg.Server); GlobalFree(cfg.Exceptions); }
         }
         Uri selected = app.Mode == "system" ? system : app.Mode == "http" ? Proxy(app.Address, false) : null;
-        log.AppendLine("Herdr mode=" + app.Mode + " initial route=" + (selected == null ? "direct" : "HTTP proxy")
+        if (app.Mode == "system")
+            log.AppendLine("System mode: diagnostic checks static Windows settings only. App route may differ.");
+        log.AppendLine("Herdr mode=" + app.Mode + " diagnostic route=" + (selected == null ? "direct" : "HTTP proxy")
             + " matches Windows user route=" + (known ? (selected == system).ToString() : "unknown"));
         return selected;
     }
@@ -183,10 +192,18 @@ public static class HerdrUpdateProbeV2 {
         throw new InvalidDataException();
     }
 
-    public static int Run(string folder, StringBuilder log, bool assetHost) {
+    public static int Run(string folder, StringBuilder log, string destination) {
         string stage = "configuration";
         try {
-            string host = assetHost ? "release-assets.githubusercontent.com" : "github.com";
+            string host;
+            switch (destination) {
+                case "Discovery": host = "api.github.com"; break;
+                case "Download": host = "github.com"; break;
+                case "Assets": host = "release-assets.githubusercontent.com"; break;
+                case "Objects": host = "objects.githubusercontent.com"; break;
+                default: throw new InvalidDataException();
+            }
+            log.AppendLine("Optional .NET online revocation diagnostic. App native TLS policy may differ.");
             log.AppendLine("Public destination=" + host);
             Uri proxy = Route(folder, log, host);
             stage = proxy == null ? "initial TCP" : "proxy TCP";
@@ -212,15 +229,15 @@ public static class HerdrUpdateProbeV2 {
                     (s, h, local, remote, issuers) => null)) {
                     try { tls.AuthenticateAsClient(host, new X509CertificateCollection(), SslProtocols.None, true); }
                     finally { if (!sawChain) log.AppendLine("Chain unavailable"); }
-                    if (assetHost) {
-                        log.AppendLine("Asset TLS verified (no HTTP request)");
+                    if (destination != "Discovery") {
+                        log.AppendLine("Download host TLS verified (no HTTP request)");
                         return 0;
                     }
                     stage = "initial HTTP";
-                    int code = Status(tls, "GET " + Manifest + " HTTP/1.1\r\nHost: " + host
-                        + "\r\nUser-Agent: Herdr-CN-Diagnostics\r\nConnection: close\r\n\r\n", false);
+                    int code = Status(tls, "GET " + Discovery + " HTTP/1.1\r\nHost: " + host
+                        + "\r\nAccept: application/vnd.github+json\r\nUser-Agent: Herdr-CN-Diagnostics\r\nConnection: close\r\n\r\n", false);
                     log.AppendLine("Initial HTTP=" + code + " (redirects not followed)");
-                    return code >= 200 && code < 400 ? 0 : 1;
+                    return code == 200 ? 0 : 1;
                 }
             }
         } catch (Exception ex) {
@@ -233,7 +250,7 @@ public static class HerdrUpdateProbeV2 {
 '@
     }
     $report = New-Object System.Text.StringBuilder
-    $result = [HerdrUpdateProbeV2]::Run($ProfileDir, $report, $AssetHost.IsPresent)
+    $result = [HerdrUpdateProbeV4]::Run($ProfileDir, $report, $PSCmdlet.ParameterSetName)
     Write-Output $report.ToString().TrimEnd()
     exit $result
 } catch {

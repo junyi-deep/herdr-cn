@@ -444,3 +444,73 @@ fn retrying_an_exited_role_preserves_the_question_but_revokes_its_answer() {
     old["answers"] = json!([{"selected":[1],"custom":""}]);
     assert!(f.rt.request(old).is_err());
 }
+
+fn release_request(f: &Fixture) -> Value {
+    let id = f.scope["id"].as_str().unwrap();
+    json!({"op":"team_delete","id":id,"space":"s","project":f.home.path(),
+        "operation_id":format!("team-delete-{id}"), "release":{"name":"测试","roles":[
+            {"member":MEMBER,"owner":f.owner,"status":"idle","terminal":"t1b"}
+        ],"confirm_idle":false}})
+}
+
+#[test]
+fn release_checks_the_review_then_frees_only_the_confirmed_session() {
+    let f = Fixture::new();
+    let req = release_request(&f);
+    let reject = |_: &Target, _: &str| panic!("stale or replayed stop");
+    for field in ["owner", "member", "terminal", "status"] {
+        let mut stale = req.clone();
+        stale["release"]["roles"][0][field] = json!("changed");
+        assert!(f.rt.delete_releasing_roles(stale, reject).is_err());
+    }
+    for field in ["id", "space", "project", "operation_id", "unexpected"] {
+        let mut stale = req.clone();
+        stale[field] = json!("changed");
+        assert!(f.rt.delete_releasing_roles(stale, reject).is_err());
+    }
+    let mut wrong = req.clone();
+    wrong["release"]["name"] = json!("renamed");
+    assert!(f.rt.delete_releasing_roles(wrong, reject).is_err());
+    assert!(f.rt.reserved_sessions("codex").unwrap().contains(SESSION));
+    let mut count = 0;
+    let reply =
+        f.rt.delete_releasing_roles(req.clone(), |t, status| {
+            assert_eq!(status, "idle");
+            assert_eq!(t.terminal, "t1b");
+            assert_eq!(t.ownership, f.owner);
+            assert_eq!(t.session, SESSION);
+            assert_eq!(
+                f.rt.request(f.scope.clone())?["conversations"][0]["status"],
+                "closing"
+            );
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reply["id"], f.scope["id"]);
+    assert_eq!(count, 1);
+    assert!(!f.rt.reserved_sessions("codex").unwrap().contains(SESSION));
+    assert!(f.rt.delete_releasing_roles(req, reject).is_err());
+    let remaining = f.rt.request(json!({"op":"teams","space":"s"})).unwrap();
+    assert_eq!(remaining["teams"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["teams"][0]["id"], f.other);
+}
+
+#[test]
+fn release_does_not_delete_or_repeat_an_unconfirmed_stop_after_restart() {
+    let mut f = Fixture::new();
+    let req = release_request(&f);
+    assert!(
+        f.rt.delete_releasing_roles(req.clone(), |_, _| Err("lost response".into()))
+            .is_err()
+    );
+    f.restart(true);
+    assert!(
+        f.rt.delete_releasing_roles(req, |_, _| panic!("stop replayed"))
+            .is_err()
+    );
+    let role = &f.rt.request(f.scope.clone()).unwrap()["conversations"][0];
+    assert_eq!(role["owner"], f.owner);
+    assert_eq!(role["session"], SESSION);
+    assert_eq!(role["status"], "exited");
+}

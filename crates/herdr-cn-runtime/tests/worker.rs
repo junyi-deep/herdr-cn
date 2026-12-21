@@ -11,6 +11,7 @@ use std::{
 use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(10);
+const CLAUDE_SESSION: &str = "82d4a77f-3dc4-400f-9171-c457c53505e3";
 const SESSION: &str = "12dc11c9-049c-4389-9a65-f199356ebbb8";
 
 struct Mock {
@@ -29,7 +30,11 @@ impl Mock {
         Receipt {
             terminal: format!("t{}", target.member.id),
             status: status.into(),
-            session: String::new(),
+            session: if target.member.agent == "claude" {
+                CLAUDE_SESSION.into()
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -309,33 +314,48 @@ fn team_permission_probes_every_changed_role_before_committing_the_batch() {
         .collect::<Vec<_>>();
     let req = json!({"op":"team_permission","operation_id":"batch","id":team["id"],
         "space":"s","project":home.path(),"roles":review,"expected_crew":crew,
-        "expected_permission":"collaboration","permission":"inherit","confirm_replace":true});
+        "expected_permission":"collaboration","permission":"inherit","confirm_replace":true,"confirm_resume":true});
     assert!(rt.request(req.clone()).is_err());
     let mut invalid = req.clone();
     invalid["op"] = json!(" team_permission ");
     assert!(rt.request(invalid).is_err());
     for (terminal, status) in [("t1", "idle"), ("t2", "waiting_input"), ("t2", "done")] {
         let mut seen = Vec::new();
-        let rejected = rt.request_with_probe(req.clone(), |t| {
-            assert_eq!(snapshot()["conversations"], json!(roles));
-            seen.push(t.member.id.clone());
-            let mut r = Mock::role_receipt(t, "idle");
-            if t.member.id == "2" {
-                r.terminal = terminal.into();
-                r.status = status.into();
-            }
-            Ok(Probe::Live(r))
-        });
+        let rejected = rt.request_with_restart(
+            req.clone(),
+            |t| {
+                assert_eq!(snapshot()["conversations"], json!(roles));
+                seen.push(t.member.id.clone());
+                let mut r = Mock::role_receipt(t, "idle");
+                if t.member.id == "2" {
+                    r.terminal = terminal.into();
+                    r.status = status.into();
+                }
+                Ok(Probe::Live(r))
+            },
+            |_, _| panic!("never stop without checking the full roster"),
+        );
         assert!(rejected.is_err());
         assert_eq!(seen, ["1", "2"]);
         assert_eq!(snapshot()["conversations"], json!(roles));
         assert!(rx.try_recv().is_err());
     }
+    let mut stopped = Vec::new();
     let result = rt
-        .request_with_probe(req.clone(), |t| {
-            Ok(Probe::Live(Mock::role_receipt(t, "idle")))
-        })
+        .request_with_restart(
+            req.clone(),
+            |t| Ok(Probe::Live(Mock::role_receipt(t, "idle"))),
+            |t, status| {
+                assert_eq!(status, "idle");
+                assert_eq!(t.ownership, roles[1]["owner"]);
+                assert_eq!(t.session, CLAUDE_SESSION);
+                assert!(rx.try_recv().is_err());
+                stopped.push(t.member.id.clone());
+                Ok(())
+            },
+        )
         .unwrap();
+    assert_eq!(stopped, ["2"]);
     assert_eq!(result["replaced"], json!(["1", "2"]));
     assert_eq!(rt.request(req).unwrap(), result);
     let mut launched = Vec::new();
@@ -343,6 +363,13 @@ fn team_permission_probes_every_changed_role_before_committing_the_batch() {
         let (new, _) = rx.recv_timeout(LIMIT).unwrap();
         assert!(roles.iter().all(|r| r["owner"] != new.ownership));
         assert_eq!(new.permission, herdr_cn_runtime::Permission::Inherit);
+        if new.member.agent == "claude" {
+            let source = new.source.unwrap();
+            assert_eq!(source.mode, herdr_cn_runtime::SourceMode::Resume);
+            assert_eq!(source.id, CLAUDE_SESSION);
+        } else {
+            assert!(new.source.is_none());
+        }
         launched.push(new.member.id);
     }
     launched.sort();

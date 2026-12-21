@@ -331,15 +331,66 @@ fn codex_index(
     Ok(result)
 }
 
+// Claude may leave sessions/<pid>.json after an abrupt exit. Only disregard
+// it on positive evidence of exit. Permission errors and PID reuse must
+// remain conservative. Never modify the registry or signal the process.
+#[cfg(unix)]
+fn process_exited(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only tests for a single positive PID.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn process_exited(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: request only wait access, poll without blocking, then close
+    // our own handle. Terminated processes may still have an open handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
+}
+
 fn claude_busy(home: &Path) -> HashSet<String> {
+    #[derive(Deserialize)]
+    struct Registration {
+        #[serde(rename = "sessionId")]
+        session: String,
+        #[serde(default)]
+        pid: serde_json::Value,
+    }
     files(&home.join("sessions"), false)
         .into_iter()
         .filter_map(|path| {
-            if path.extension()? != "json" || path.file_stem()?.to_str()?.parse::<u32>().is_err() {
+            if path.extension()? != "json" {
                 return None;
             }
-            let rec: Header = serde_json::from_reader(File::open(path).ok()?.take(65536)).ok()?;
-            valid_id(&rec.session?)
+            let pid = path.file_stem()?.to_str()?.parse::<u32>().ok()?;
+            let rec: Registration =
+                serde_json::from_reader(File::open(path).ok()?.take(65536)).ok()?;
+            let id = valid_id(&rec.session)?;
+            if (rec.pid.is_null() || rec.pid.as_u64() == Some(u64::from(pid)))
+                && process_exited(pid)
+            {
+                return None;
+            }
+            Some(id)
         })
         .collect()
 }
@@ -360,17 +411,18 @@ fn codex_busy(home: &Path, id: &str) -> bool {
 
 /// A source is only usable in the same CLI home and canonical working directory.
 pub fn sessions(agent: &str, home: &Path, cwd: &Path) -> Result<Vec<Session>> {
-    scan(agent, home, cwd, true)
+    scan(agent, home, cwd, None)
 }
 
 /// Startup checks identity and availability only, without reading display titles.
 pub fn check_session(agent: &str, home: &Path, cwd: &Path, id: &str) -> Result<Option<Session>> {
-    Ok(scan(agent, home, cwd, false)?
+    Ok(scan(agent, home, cwd, Some(id))?
         .into_iter()
         .find(|s| s.id == id))
 }
 
-fn scan(agent: &str, home: &Path, cwd: &Path, names: bool) -> Result<Vec<Session>> {
+fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<Session>> {
+    let names = only.is_none();
     ensure!(
         home.is_absolute() && cwd.is_absolute() && cwd.is_dir(),
         "Invalid session directory"
@@ -431,6 +483,18 @@ fn scan(agent: &str, home: &Path, cwd: &Path, names: bool) -> Result<Vec<Session
             .collect()
     };
     for path in paths {
+        // A permission change checks each Claude UUID before and after exit.
+        // Avoid opening every transcript in the project on each pass. Keep
+        // files()'s symlink filtering and read_metadata's identity checks.
+        if claude
+            && let Some(id) = only
+            && !path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(id))
+        {
+            continue;
+        }
         if path.extension().is_some_and(|v| v == "jsonl")
             && let Some(mut item) = read_metadata(&path, &project, claude, names)
         {
@@ -565,16 +629,86 @@ mod tests {
             )
             .unwrap();
         }
-        fs::create_dir(tmp.path().join("sessions")).unwrap();
-        fs::write(
-            tmp.path().join("sessions/123.json"),
-            json!({"sessionId":id}).to_string(),
-        )
-        .unwrap();
+        let registry = tmp.path().join("sessions");
+        fs::create_dir(&registry).unwrap();
+        let live = registry.join(format!("{}.json", std::process::id()));
+        fs::write(&live, json!({"sessionId":id}).to_string()).unwrap();
         let list = sessions("claude", tmp.path(), &project).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, id);
         assert!(list[0].busy);
+        assert_eq!(
+            check_session("claude", tmp.path(), &project, &id)
+                .unwrap()
+                .unwrap(),
+            list[0]
+        );
+        for file in files(&folder, false) {
+            let stem = file.file_stem().unwrap().to_str().unwrap();
+            if stem != id {
+                assert!(
+                    check_session("claude", tmp.path(), &project, stem)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_registry_after_exit_releases_both_picker_and_start_without_changing_files() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let project = home.join("project");
+        fs::create_dir(&project).unwrap();
+        let slug = project
+            .to_string_lossy()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let folder = home.join("projects").join(slug);
+        fs::create_dir_all(&folder).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let transcript = folder.join(format!("{id}.jsonl"));
+        let metadata = json!({"cwd":project,"sessionId":id}).to_string();
+        fs::write(&transcript, &metadata).unwrap();
+        let registry = home.join("sessions");
+        fs::create_dir(&registry).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stale = registry.join(format!("{}.json", child.id()));
+        let record = json!({"sessionId":id,"pid":child.id()}).to_string();
+        fs::write(&stale, &record).unwrap();
+        assert!(child.wait().unwrap().success());
+        drop(child);
+        let check = |expected| {
+            let listed = sessions("claude", home, &project).unwrap();
+            let verified = check_session("claude", home, &project, &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(listed[0].busy, expected);
+            assert_eq!(verified.busy, expected);
+        };
+        check(false);
+        let live = registry.join(format!("{}.json", std::process::id()));
+        fs::write(&live, json!({"sessionId":id}).to_string()).unwrap();
+        check(true);
+        fs::remove_file(live).unwrap();
+        check(false);
+        assert_eq!(fs::read_to_string(&stale).unwrap(), record);
+        assert_eq!(fs::read_to_string(transcript).unwrap(), metadata);
+        // Legacy entries may omit the PID, but a contradictory one must
+        // never let us ignore a possible live writer.
+        fs::write(&stale, json!({"sessionId":id}).to_string()).unwrap();
+        check(false);
+        fs::write(
+            &stale,
+            json!({"sessionId":id,"pid":std::process::id()}).to_string(),
+        )
+        .unwrap();
+        check(true);
+        assert!(!process_exited(0));
     }
 
     #[test]

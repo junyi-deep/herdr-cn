@@ -1,0 +1,27 @@
+name: Windows update network check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.99.0"
+      - name: Verify the public release and reject an untrusted certificate at each hop
+        shell: bash
+        run: |
+          cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example probe
+          python -B -u scripts/check-update-tls.py crates/herdr-cn-update/target/debug/examples/probe.exe --live

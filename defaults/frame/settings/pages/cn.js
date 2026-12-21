@@ -191,16 +191,16 @@ export const cnPage = {
     }
     if (this.proxyMode === "system")
       fields.push(div().px(14).py(10).text_size(12).line_height("17px").text_color(t.muted)
-        .child("Uses the Windows static proxy for each protocol (HTTP or HTTPS). Connects directly if no proxy applies or only PAC or WPAD is configured."));
+        .child("Updates use the system and environment proxy settings. Other tools use the Windows static proxy settings for HTTP and HTTPS. PAC and WPAD are not supported."));
     // Keep the result beside the action even when the page is scrolled to the bottom.
     const result = !testing && !this.proxyDirty && test;
     const error = this.proxyError || (result && result !== "ok" ? String(result) : "");
     const title = !error && result === "ok" ? "Update manifest and archive verified."
       : !error && this.proxySaved && !testing ? "Settings saved." : "Update connection test";
-    fields.push(this.row(t,title,error ? this.notice(t,error) : "Downloads and verifies only the signed update manifest and the full update archive.",
+    fields.push(this.row(t,title,error ? this.notice(t,error) : "Checks the latest release and verifies the signed update manifest, checksums and full update archive without installing.",
       h_flex().gap(8).flex_wrap()
         .child(this.button(t,"st-proxy-save","Save",testing ? null : (_e,cx) => this.saveProxy(cx,"save")))
         .child(this.primaryButton(t,"st-proxy-test",testing ? "Testing…" : "Save and test",testing ? null : (_e,cx) => this.saveProxy(cx,"test")))));
-    return this.group(t,"App network",fields,"Updates always use system TLS certificate verification and revocation checks.");
+    return this.group(t,"App network",fields,"Updates verify the hostname. TLS certificate verification and revocation checks follow the native client’s default policy.");
   },
 };

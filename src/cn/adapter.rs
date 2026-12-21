@@ -648,6 +648,37 @@ pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     }))
 }
 
+// Check history and launch arguments before consenting to a terminal stop.
+// The current process is expected to own this UUID. launch() rechecks both
+// the saved transcript and exclusive use after Core has confirmed its exit.
+pub(super) fn check_restart(t: &Target, permission: Permission) -> Result<(), String> {
+    let (_, home) = super::sources::profile("claude")?;
+    let cwd = Path::new(folder(&t.member));
+    if !herdr_cn_runtime::native::check_session("claude", &home, cwd, &t.session)
+        .is_ok_and(|item| item.is_some())
+    {
+        return Err("未找到当前目录的 Claude 原会话历史，已保留终端。首次对话保存后再试 / No saved Claude history in this folder. Terminal kept. Retry after the session is saved.".into());
+    }
+    if permission != Permission::Inherit && !reporter()?.is_file() {
+        return Err("缺少随包小队通信程序 / Missing bundled team helper".into());
+    }
+    let mut next = t.clone();
+    next.permission = permission;
+    next.terminal.clear();
+    next.source = Some(herdr_cn_runtime::SessionSource {
+        mode: SourceMode::Resume,
+        id: std::mem::take(&mut next.session),
+    });
+    command(
+        &next,
+        Launch::Standby {
+            key: "",
+            spool: &crate::mods::app_dir().join("mission/spool"),
+        },
+    )?;
+    Ok(())
+}
+
 fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, DeliveryError> {
     let (argv, session) = command(t, mode).map_err(Failed)?;
     let new = !matches!(mode, Launch::Resume);
@@ -1083,6 +1114,40 @@ mod tests {
                 assert!(command(&t, launch).is_err());
             }
         }
+    }
+
+    #[test]
+    fn full_permission_restart_resumes_exactly_one_claude_session_without_a_prompt() {
+        let mut t = target();
+        t.task = "@team".into();
+        t.member.agent = "claude".into();
+        t.permission = Permission::Full;
+        t.terminal.clear();
+        let original = std::mem::take(&mut t.session);
+        t.source = Some(herdr_cn_runtime::SessionSource {
+            mode: SourceMode::Resume,
+            id: original.clone(),
+        });
+        let (args, session) = command(
+            &t,
+            Launch::Standby {
+                key: "test",
+                spool: Path::new("spool"),
+            },
+        )
+        .unwrap();
+        assert_eq!(session, original);
+        assert!(args.ends_with(&[
+            "--dangerously-skip-permissions".into(),
+            "--resume".into(),
+            original
+        ]));
+        assert_eq!(args.iter().filter(|v| *v == "--resume").count(), 1);
+        assert!(
+            !args
+                .iter()
+                .any(|v| matches!(v.as_str(), "--session-id" | "--fork-session" | "--continue"))
+        );
     }
 
     #[test]

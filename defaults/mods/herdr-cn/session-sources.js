@@ -1,5 +1,5 @@
 import {h_flex} from "gpui-base";
-import {cn} from "herdr";
+import {cn, run} from "herdr";
 import {button, column, label, text, agentIcon, time} from "./controls.js";
 import {creationOrigin} from "./workspaces.js";
 import {closeSearch, current, searchMenu, startSearch, toggleDetail} from "./search-picker.js";
@@ -67,6 +67,17 @@ function busy(draft,index,agent,item) {
     i!==index && choice.agent===agent && choice.mode==="resume" && choice.id===item.id);
 }
 
+function busyHint(t,item) {
+  const en=t.en;
+  if (!item.busy) return en?"Another role in this form already selected this session.":"本次创建的其他角色已选中此会话。";
+  switch (item.busyReason) {
+    case "terminal": return en?"Exit the original role terminal, then reopen this list.":"原终端仍在运行。退出原终端后，重新打开列表即可继续。";
+    case "reserved": return en?"Another team role owns this session.":"其他小队角色已绑定此会话。";
+    case "native": return en?"Exit the original CLI, then reopen this list.":"请先退出占用会话的 CLI，再重新打开列表。";
+    default: return en?"Could not confirm the session is free.":"暂时无法确认会话已空闲。";
+  }
+}
+
 // A long, unbroken native title can exceed the window even as a tooltip.
 // The title button opens the entire original text in a scrollable field.
 const preview = value => value.length>192 ? [...value].slice(0,186).join("")+"…" : value;
@@ -84,7 +95,7 @@ function sessionDetails(t,panel) {
     },"icon","x",t.en?"Close session details":"关闭会话详情"));
 }
 
-function openSession(view,draft,id,i,m,key,cx) {
+function openSession(view,t,draft,id,i,m,key,cx) {
   const creating=draft===view;
   const origin=creating && creationOrigin(view);
   if (creating && !origin) return view.fail(view.scope.project ? "The workspace is unavailable." : "Choose a working directory first.");
@@ -102,7 +113,29 @@ function openSession(view,draft,id,i,m,key,cx) {
     else draft.sourceChoices.delete(i);
   });
   panel.key=key;
+  panel.peek=(item,cx)=>{
+    const lookup={...request,peek:{id:item.id,key:item.retained}};
+    panel.preview=lookup;
+    const read=cx=>{
+      if (!current(panel) || panel.preview!==lookup || panel.items[item.index]!==item || !item.retained ||
+          key!==context(view.scope,m) || !item.search.includes(panel.query)) return;
+      try {
+        const {terminal,ticket}=cn(lookup);
+        if (ticket) {
+          lookup.ticket=ticket;
+          cx.timer.after(90,read);
+          return;
+        }
+        if (!terminal) throw Error(t.en?"Reopen the session list.":"请重新打开会话列表。");
+        closeSearch(panel);
+        run("terminal.peek",{terminal});
+      } catch(e) { panel.list.error=String(e.message ?? e); }
+      cx.notify();
+    };
+    read(cx);
+  };
   panel.changed=cx=>{
+    panel.preview=null;
     if (!panel.remote) return;
     const next=panel.list={};
     panel.items=[];
@@ -128,7 +161,7 @@ export function sourcePickers(view,t,draft,members) {
         (selection.mode==="resume" ? resume:fork)+" · "+(selection.name || "…"+selection.id.slice(-8));
       const toggle=cx=>{
         if(open) {closeSearch(view.search);return;}
-        openSession(view,draft,id,i,m,key,cx);
+        openSession(view,t,draft,id,i,m,key,cx);
       };
       const tip=heading+" · "+identity+" · "+preview(caption)+(selection ? " · "+selection.id:"");
       const stacked=view.smallRoles && selection && !stale;
@@ -173,7 +206,9 @@ export function sourcePickers(view,t,draft,members) {
               .flex_1().flex_col().gap(0).h(46).px(0).items_start()
               .child(text(title,t.foreground,12.5).font_medium().truncate())
               .child(label(t,item.id.slice(-8)+" · "+time(item.updated)).truncate()))
-            .child(busy(draft,i,m.agent,item) ? label(t,en?"In use":"占用中").flex_none():action(resume,"resume"))
+            .child(item.retained ? button(t,id+"-peek-"+item.index,en?"View":"查看",cx=>panel.peek(item,cx),"plain",null,
+              (en?"View the running terminal from the deleted team. Exit the CLI to resume.":"查看已删除小队仍占用此会话的终端。退出原 CLI 后可继续。")+" · "+detail).px(6).flex_none()
+              : busy(draft,i,m.agent,item) ? label(t,en?"In use":"占用中").tooltip(busyHint(t,item)).flex_none():action(resume,"resume"))
             .child(action(fork,"fork"));
         },{before,after,height:50});
       },view.narrowRoles?258:view.smallRoles?316:410);

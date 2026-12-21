@@ -38,8 +38,13 @@ function permissionReview(t,level,heading) {
 }
 
 export const currentPermission = (team,role) => role?.permission ?? team.permission ?? "inherit";
-const canReplace = role => !!role.owner && (["failed","exited"].includes(role.status) ||
+const canReplace = role => !!role.owner && (["failed","exited","offline"].includes(role.status) ||
   (["idle","done","unreported"].includes(role.status) && !!role.terminal));
+function permissionEffect(member,role) {
+  if (role.status==="offline" || (member.agent==="claude" && role.status==="failed" && !role.session))
+    return "save";
+  return member.agent==="claude" ? "resume" : "new";
+}
 const matchesView = (r,pane) => cn({op:"team_views"}).some(v => v.active && v.page==="team" &&
   v.pane===pane && v.id===r.id && v.space===r.space && v.project===r.project);
 
@@ -103,7 +108,7 @@ export const permissions = {
     return team.crew.members.map(p=>{
       const role = this.role(p.id);
       return {member:p.id,owner:role.owner,permission:currentPermission(team,role),
-        expected_status:role.status,terminal:role.terminal};
+        expected_status:role.status,terminal:role.terminal,session:role.session,effect:permissionEffect(p,role)};
     });
   },
 
@@ -113,7 +118,7 @@ export const permissions = {
     const blocked = changed.filter(r=>!canReplace(this.role(r.member)));
     if (blocked.length) return this.fail(blocked.map(r=>"@"+r.member).join(", ")+" · "+
       this.t.l("Wait for the role to become idle before changing permissions."));
-    const roles = roster.map(({terminal,...r})=>r);
+    const roles = roster.map(({member,owner,permission,expected_status})=>({member,owner,permission,expected_status}));
     const request = {op:"team_permission",...this.scope,id:team.id,expected_crew:team.crew,
       expected_permission:currentPermission(team),permission,roles};
     this.review = {request,roster,changed,pane:this.view.pane,terminal:this.view.terminal};
@@ -124,13 +129,20 @@ export const permissions = {
     const review = this.review, {request:r,changed} = review, {l} = t;
     const [name] = levels[r.permission];
     const manual = changed.filter(p=>p.expected_status==="unreported");
+    const resume = changed.filter(p=>p.effect==="resume");
+    const saved = changed.filter(p=>p.effect==="save");
+    const fresh = changed.filter(p=>p.effect==="new");
     const full = r.permission==="full";
     const caption = l(full ? "Grant full access to all" : "Apply to all roles");
     const names = items => items.map(p=>"@"+p.member).join(", ");
     return permissionReview(t,r.permission,l("Team permissions")+" → "+l(name))
       .child(text(l("Sets the default for new roles and replaces individual overrides."),t.muted,12))
-      .when(changed.length>0,el=>el
-        .child(text(l("New sessions")+" · "+names(changed),t.foreground,12))
+      .when(resume.length>0,el=>el
+        .child(text(l("Resume original Claude sessions")+" · "+names(resume),t.foreground,12))
+        .child(text(l("Claude Code will restart with the same conversation ID. Save any unsent input first."),t.muted,12)))
+      .when(saved.length>0,el=>el.child(text(l("Save without starting")+" · "+names(saved),t.foreground,12)))
+      .when(fresh.length>0,el=>el
+        .child(text(l("New sessions")+" · "+names(fresh),t.foreground,12))
         .child(text(l("Previous terminals keep their permissions and history outside the team."),t.muted,12)))
       .when(manual.length>0,el=>el.child(text(l("Check these terminals are idle first.")+" "+names(manual),t.blocked,12)))
       .child(footer()
@@ -141,7 +153,7 @@ export const permissions = {
             return this.fail("Details changed. Review permissions again.");
           this.review=null;
           const roles = r.roles.map(p=>manual.some(m=>m.member===p.member)?{...p,confirm_idle:true}:p);
-          this.mutate({...r,roles,confirm_replace:true,...(full?{confirm_full:true}:{})},result=>{
+          this.mutate({...r,roles,confirm_replace:true,...(resume.length?{confirm_resume:true}:{}),...(full?{confirm_full:true}:{})},result=>{
             if (review.terminal && changed.some(p=>p.terminal===review.terminal && result.replaced?.includes(p.member)))
               run("terminal.show",{pane:review.pane});
           });
@@ -153,7 +165,7 @@ export const permissions = {
     const request = {op:"team_edit",...this.scope,id:team.id,expected_crew:team.crew,member:member.id,
       owner:role.owner,display_name:member.display_name ?? "",prompt:member.prompt ?? "",permission};
     this.review = {request,pane:this.view.pane,terminal:this.view.terminal,from:currentPermission(team,role),
-      status:role.status,roleTerminal:role.terminal};
+      status:role.status,roleTerminal:role.terminal,session:role.session,effect:permissionEffect(member,role)};
     if (!this.reviewCurrent()) this.fail("Details changed. Review permissions again.");
   },
 
@@ -161,11 +173,16 @@ export const permissions = {
     const review = this.review, r = review.request, {l} = t;
     const [name] = levels[r.permission];
     const manual = review.status==="unreported";
-    const action = manual
+    const resume = review.effect==="resume", save = review.effect==="save";
+    const action = save ? l(r.permission==="full" ? "Save full access" : "Save permissions")
+      : resume ? (manual?l("Verified idle")+" · ":"")+l(r.permission==="full" ? "Grant full access and resume" : "Resume original session")
+      : manual
       ? l(r.permission==="full" ? "Verified idle, grant full access" : "Verified idle, start session")
       : l(r.permission==="full" ? "Grant full access and start a new session" : "Start new session");
     return permissionReview(t,r.permission,"@"+r.member+" → "+l(name))
-      .child(text(l("Changes apply to a new session. The previous terminal and history stay available, but the old session leaves the team."),t.muted,12))
+      .child(text(l(save ? "Save without starting" : resume ?
+        "Claude Code will restart with the same conversation ID. Save any unsent input first." :
+        "Changes apply to a new session. The previous terminal and history stay available, but the old session leaves the team."),t.muted,12))
       .when(manual,el=>el.child(text(l("Core has no activity information. Check the terminal first. Continue only if the role is idle."),t.blocked,12)))
       .child(footer()
         .child(button(t,"replace-cancel",l("Cancel"),() => {this.review=null;}))
@@ -175,7 +192,7 @@ export const permissions = {
           this.review = null;
           const active = review.terminal && this.role(r.member).terminal===review.terminal;
           this.mutate({...r,confirm_replace:true,expected_status:review.status,...(manual ? {confirm_idle:true} : {}),
-            ...(r.permission==="full" ? {confirm_full:true} : {})},result=>{
+            ...(resume ? {confirm_resume:true} : {}),...(r.permission==="full" ? {confirm_full:true} : {})},result=>{
             if (active && result.replaced) run("terminal.show",{pane:review.pane});
           });
         },r.permission==="full" ? "danger" : "confirm",null,action+" · @"+r.member)));
@@ -206,7 +223,7 @@ export const permissions = {
     const role = this.role(r.member);
     if (!r.owner || r.owner!==role.owner) return false;
     if (r.op==="team_edit") return canReplace(role) && role.status===review.status &&
-      role.terminal===review.roleTerminal && currentPermission(team,role)===review.from &&
+      role.terminal===review.roleTerminal && role.session===review.session && currentPermission(team,role)===review.from &&
       JSON.stringify(team.crew)===JSON.stringify(r.expected_crew);
     return role.retryable && currentPermission(team,role)==="full";
   },

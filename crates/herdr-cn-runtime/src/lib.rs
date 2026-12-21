@@ -10,11 +10,13 @@ mod questions;
 
 mod model;
 pub mod native;
+mod permission_restart;
 mod scheduler;
 mod sidebar;
 mod store;
 mod team_layout;
 mod team_lifecycle;
+mod team_release;
 mod teams;
 mod transport;
 
@@ -142,6 +144,27 @@ impl Runtime {
         request: Value,
         mut probe: impl FnMut(&Target) -> Result<Probe, String>,
     ) -> Result<Value, String> {
+        self.request_with_restart(
+            request,
+            |t| {
+                if t.member.agent == "claude" {
+                    return Err("请通过本地终端恢复 Claude / Local Claude restart required".into());
+                }
+                probe(t)
+            },
+            |_, _| Err("Local Claude restart unavailable".into()),
+        )
+    }
+
+    /// The host checks that a live Claude role has saved history before any
+    /// stop. Its stop callback must verify ownership and idleness again and
+    /// return success only after the exact terminal has exited.
+    pub fn request_with_restart(
+        &self,
+        request: Value,
+        mut probe: impl FnMut(&Target) -> Result<Probe, String>,
+        stop: impl FnMut(&Target, &str) -> Result<(), String>,
+    ) -> Result<Value, String> {
         if matches!(request["op"].as_str(), Some("team_offline" | "team_close")) {
             return Err("请通过本地终端核对状态 / Use request_stop".into());
         }
@@ -168,7 +191,8 @@ impl Runtime {
                 guard = self.0.shared.lock()?;
                 // A concurrent idempotent request may already have retired
                 // these owners. Never replace a live route we did not probe.
-                for (current, _) in live(guard.as_ref().ok_or(STOPPED)?)? {
+                let mut restarts = Vec::new();
+                for (current, status) in live(guard.as_ref().ok_or(STOPPED)?)? {
                     if !reviewed.iter().any(|(t, _)| {
                         t.ownership == current.ownership
                             && t.terminal == current.terminal
@@ -176,6 +200,12 @@ impl Runtime {
                     }) {
                         return Err("会话已变更 / Session changed".into());
                     }
+                    if current.member.agent == "claude" {
+                        restarts.push((current, status));
+                    }
+                }
+                if !restarts.is_empty() {
+                    return self.restart_claude(guard, &request, &restarts, stop);
                 }
             }
             // Store::request checks the current owner, profile, status and all

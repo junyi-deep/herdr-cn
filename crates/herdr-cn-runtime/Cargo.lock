@@ -134,11 +134,13 @@ name = "herdr-cn-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

@@ -30,7 +30,7 @@ Windows 支持原生 `.exe` 和官方 npm 全局入口（`.cmd`、`.ps1`、无�
 
 ## 配置与更新
 
-- “设置 → 更新 → 应用网络设置”可选不使用代理、手动 HTTP 或 Windows 系统静态代理。更新、反馈和扩展 HTTP 请求共用连接策略。新开的本地终端和小队 CLI 只继承无凭据代理变量。更新始终验证证书、吊销状态和签名，详见[适用范围与企业网络排查](docs/cn-release.md#更新与代理)。
+- “设置 → 更新 → 应用网络设置”可选直连、手动 HTTP 或 Windows 系统代理。更新用系统 TLS 后端验证证书链和主机名，吊销检查遵循客户端默认策略，并验证更新签名和 SHA-256。新开的本地终端和小队 CLI 只继承无凭据代理变量。详见[更新与代理](docs/cn-release.md#更新与代理)。
 - 默认数据目录是 `~/.config/herdr-cn`，也可通过 `XDG_CONFIG_HOME` 选择配置根或 `HERDR_CN_HOME` 直接指定。程序、用户扩展和小队数据分开存放。升级前请处理仍在执行或待核对的操作。卸载会保留本地数据。
 - [安装、升级、证书诊断与回退](docs/cn-release.md) · [安全边界与数据位置](docs/security.md) · [角色通信和故障恢复](crates/herdr-cn-runtime/README.md)
 

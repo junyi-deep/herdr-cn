@@ -3,12 +3,24 @@ import { h_flex } from "gpui-base";
 import { teamDialog, teamButton } from "./teams.js";
 import { closeOverlay, cn, spaces } from "herdr";
 
+function review({id, space, project, name}) {
+  const current = cn({op:"teams",space,project,roles:true}).teams.find(t => t.id===id);
+  if (!current || current.name!==name || current.space!==space || current.project!==project)
+    throw Error("Team changed");
+  const roles = (current.roles ?? []).map(({member,owner,status,terminal})=>({member,owner,status,terminal}));
+  const live = roles.filter(r=>!["failed","offline","exited"].includes(r.status));
+  const manual = live.filter(r=>r.status==="unreported");
+  const ready = live.length && live.every(r=>r.owner && r.terminal && ["idle","done","unreported"].includes(r.status));
+  return {live,manual,release:ready ? {name,roles,confirm_idle:manual.length>0} : null};
+}
+
 // Bind the confirmation to the row that opened it, never to the active tab.
 export class DeleteTeam {
   constructor(options, cx) {
     this.team = options.deleteTeam;
     this.overlay = options.overlay;
     this.workspace = spaces().find(w => w.id === this.team.space)?.name;
+    try { this.review = review(this.team); } catch { this.failed = true; }
     this.focus = cx.focus_handle();
     this.focus.focus();
   }
@@ -18,25 +30,31 @@ export class DeleteTeam {
     closeOverlay(this.overlay);
   }
 
-  confirm(cx) {
-    if (this.closed) return;
+  confirm(cx, release) {
+    if (this.closed || this.releaseFailed || this.committing) return;
+    this.committing = true;
     const {id, space, project} = this.team;
     try {
       if (!spaces().some(w => w.id === space && !w.machine && (!w.folder || w.folder === project)))
         throw Error("Workspace changed");
-      const current = cn({op:"teams",space,project}).teams.find(t => t.id === id);
-      if (!current || current.name !== this.team.name || current.project !== project)
+      const current = review(this.team);
+      if (release && (release!==this.review?.release || JSON.stringify(release)!==JSON.stringify(current.release)))
         throw Error("Team changed");
-      const reply = cn({op:"team_delete",id,space,project,operation_id:"team-delete-"+id});
+      const reply = cn({op:"team_delete",id,space,project,operation_id:"team-delete-"+id,...(release?{release}:{})});
       if (reply?.id !== id) throw Error("Unexpected reply");
       this.close();
     } catch {
-      this.failed = true;
+      if (release) this.releaseFailed = true;
+      else this.failed = true;
       cx.notify();
+    } finally {
+      this.committing = false;
     }
   }
 
   render(t) {
+    const {live=[],manual=[],release} = this.review ?? {};
+    const names = roles => roles.map(r=>"@"+r.member).join(", ");
     return teamDialog(t,"team-delete-dialog",this.focus,()=>this.close(),body=>body
       .child(div().font_semibold().text_size(16).child("Delete this team?"))
       .child(h_flex().min_w(0).gap(8).items_center()
@@ -45,10 +63,22 @@ export class DeleteTeam {
           .child(div().flex_none().text_color(t.dim).child("/")))
         .child(div().min_w(0).truncate().tooltip(this.team.name).font_medium().child(this.team.name)))
       .child(div().text_color(t.muted).line_height("20px")
-        .child("Activity, role links and unsent messages will be permanently removed. Your workspace, templates, sessions and terminal history will be kept. Running terminals will keep running."))
+        .child("This permanently removes team activity, role links and unsent messages. Your workspace, templates and saved conversations are kept."))
+      .when(!!live.length,el=>el.child(div().line_height("20px")
+        .child("Keeping role terminals running keeps their sessions in use.")))
+      .when(!!release,el=>el
+        .child(div().line_height("20px").child("To resume these sessions in another team, stop the roles when deleting. Unsaved input will be lost."))
+        .child(div().whitespace_normal().text_color(t.muted).child(names(live))))
+      .when(!!manual.length && !!release,el=>el.child(div().text_color(t.blocked).whitespace_normal()
+        .child("Check these terminals are idle first.").child(" "+names(manual))))
+      .when(!!live.length && !release,el=>el.child(div().text_color(t.muted).child("To stop roles, wait until all are idle and reopen this dialog.")))
       .when(this.failed, el => el.child(div().text_color(t.blocked).child("Could not delete this team. Check the workspace and try again.")))
+      .when(this.releaseFailed,el=>el.child(div().text_color(t.blocked)
+        .child("Deletion not confirmed. Some roles may have stopped. Check the team and terminals before trying again.")))
       .child(h_flex().pt(5).justify_end().gap(8).flex_wrap()
         .child(teamButton(t,"team-delete-cancel","Cancel",() => this.close()))
-        .child(teamButton(t,"team-delete-confirm","Delete team",cx => this.confirm(cx),"danger"))));
+        .when(!this.releaseFailed,el=>el.child(teamButton(t,"team-delete-confirm",live.length?"Keep running and delete":"Delete team",cx=>this.confirm(cx),"danger")))
+        .when(!!release && !this.releaseFailed,el=>el.child(teamButton(t,"team-delete-release",
+          manual.length?"Verified idle, stop and delete":"Stop roles and delete",cx=>this.confirm(cx,release),"danger")))));
   }
 }

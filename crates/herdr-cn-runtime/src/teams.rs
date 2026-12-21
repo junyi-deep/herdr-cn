@@ -81,11 +81,15 @@ pub fn deleted_team(db: &Connection, id: &str) -> Result<Option<(String, String)
         .optional()?)
 }
 
+pub(crate) fn deletion_request(m: &Mission) -> Value {
+    json!({"op":"team_delete","operation_id":format!("team-delete-{}",m.id),
+        "id":m.id,"project":m.project,"space":m.space})
+}
+
 fn delete(db: &Connection, m: &Mission, req: &Value) -> Result<()> {
     crate::team_lifecycle::no_stops(db, Some(&m.id))?;
     ensure!(
-        req == &json!({"op":"team_delete","operation_id":format!("team-delete-{}",m.id),
-            "id":m.id,"project":m.project,"space":m.space}),
+        req == &deletion_request(m),
         "删除请求不匹配 / Invalid team deletion request"
     );
     // Remove imported payloads before the message keys, then follow foreign
@@ -209,8 +213,21 @@ fn sources(req: &Value, members: &[Member]) -> Result<HashMap<String, SessionSou
     Ok(map)
 }
 
-fn initialize(db: &Connection, m: &Mission, member: &Member) -> Result<()> {
-    initialize_with_source(db, m, member, None)
+// A Claude permission change can replace its process and team route, never
+// the conversation. In particular a fork's source ID belongs to its parent.
+fn permission_source(t: &Target, req: &Value) -> Result<Option<SessionSource>> {
+    if t.member.agent != "claude" {
+        return Ok(None);
+    }
+    ensure!(
+        req["confirm_resume"] == true,
+        "请确认重启 Claude 并恢复原会话 / Confirm restarting Claude with its original session"
+    );
+    ensure!(
+        !t.session.is_empty(),
+        "未确认 Claude 原会话 ID，权限未更改 / Original Claude session ID unavailable. Permissions unchanged"
+    );
+    crate::team_lifecycle::relaunch_source(t, req)
 }
 
 fn initialize_with_source(
@@ -360,10 +377,11 @@ fn edit(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     ensure!(req["owner"] == t.ownership, "会话已变更 / Session changed");
     let mode = permission(req, t.permission)?;
     let mut replaced = mode != t.permission;
+    let mut source = None;
     if replaced {
         ensure!(
             req["confirm_replace"] == true,
-            "请确认新建角色会话 / Confirm replacement of the role session"
+            "请确认更改角色权限 / Confirm the role permission change"
         );
         confirm_launch(req, mode)?;
         // A known launch conflict must not disconnect a working team member.
@@ -371,6 +389,7 @@ fn edit(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
         if crate::team_lifecycle::set_offline_permission(db, &mut t, req, mode)? {
             replaced = false;
         } else {
+            source = permission_source(&t, req)?;
             retire(db, &t, Some(req))?;
         }
         set_permission(m, id, mode);
@@ -401,15 +420,13 @@ fn edit(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     save(db, m)?;
     let member = m.crew.member(id)?;
     if replaced {
-        initialize(db, m, member)?;
+        initialize_with_source(db, m, member, source)?;
         event(
             db,
             &m.id,
             TEAM_NOTE,
             "",
-            &format!(
-                "@{id} · 权限已变更，正在新建会话 / Starting a new session with updated permissions"
-            ),
+            &format!("@{id} · 权限已变更，正在重启角色 / Restarting role with updated permissions"),
             false,
         )?;
     } else {
@@ -424,7 +441,7 @@ fn edit(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
 
 /// A team-wide confirmation covers exactly the reviewed roster. Validate
 /// against the old default and overrides before changing either. Retiring,
-/// saving and queuing empty sessions share the operation's SQL transaction.
+/// saving and queuing launches share the operation's SQL transaction.
 fn team_permission(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     check_members(m, req)?;
     ensure!(
@@ -441,7 +458,7 @@ fn team_permission(db: &Connection, m: &mut Mission, req: &Value) -> Result<Valu
         roles.len() == m.crew.members.len() && req["expected_permission"] == json!(m.permission),
         "小队权限或成员已变更 / Team permission or members changed"
     );
-    let mut replaced = Vec::new();
+    let mut replacements = Vec::new();
     for (member, role) in m.crew.members.iter().zip(roles) {
         let id = &member.id;
         let mut t = current(db, m, id)?;
@@ -456,15 +473,19 @@ fn team_permission(db: &Connection, m: &mut Mission, req: &Value) -> Result<Valu
             if crate::team_lifecycle::set_offline_permission(db, &mut t, role, mode)? {
                 continue;
             }
+            let source = permission_source(&t, req).with_context(|| format!("@{id}"))?;
             retire(db, &t, Some(role)).with_context(|| format!("@{id}"))?;
-            replaced.push(id.as_str());
+            replacements.push((id, source));
         }
     }
     m.permission = mode;
     m.role_permissions.clear();
     save(db, m)?;
-    for id in &replaced {
-        initialize(db, m, m.crew.member(id)?).with_context(|| format!("@{id}"))?;
+    let mut replaced = Vec::new();
+    for (id, source) in replacements {
+        initialize_with_source(db, m, m.crew.member(id)?, source)
+            .with_context(|| format!("@{id}"))?;
+        replaced.push(id);
     }
     event(
         db,

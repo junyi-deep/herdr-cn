@@ -1,4 +1,8 @@
-use crate::{SCHEMA_VERSION, Target, model::*};
+use crate::{
+    SCHEMA_VERSION, Target,
+    model::*,
+    permission_restart::{self, Phase},
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OptionalExtension, Params, Row, params};
 use serde_json::{Value, json};
@@ -157,12 +161,21 @@ impl Store {
                 "Session changed"
             );
             crate::teams::validate_route(&self.db, &m, &t)?;
+            if req["op"] == "team_edit"
+                && (req.get("permission").is_none() || req["permission"] == json!(t.permission))
+            {
+                continue;
+            }
             live.push((t, reviewed));
         }
         Ok(live)
     }
 
     pub fn request(&mut self, req: &Value) -> Result<Value> {
+        self.request_phase(req, Phase::Normal)
+    }
+
+    pub(crate) fn request_phase(&mut self, req: &Value, phase: Phase<'_>) -> Result<Value> {
         let op = required(req, "op")?;
         // The host's capability checks and the live probe gate match exact
         // operation names. Never accept a trimmed alias after either gate.
@@ -236,8 +249,11 @@ impl Store {
             raw.len() <= 2 * 1024 * 1024,
             "请求过大 / Request exceeds 2 MiB"
         );
-        let tx = self.db.transaction()?;
+        let mut tx = self.db.transaction()?;
         let key = field(req, "operation_id");
+        if let Phase::Complete(roles) = phase {
+            permission_restart::complete(&tx, key, &raw, roles)?;
+        }
         ensure!(
             !key.starts_with("team-delete-") || op == "team_delete",
             "删除操作编号不可复用 / Reserved deletion operation ID"
@@ -271,7 +287,11 @@ impl Store {
             }
             return Ok(result);
         }
-        let result = crate::commands::apply(&tx, req)?;
+        let result = if let Phase::Prepare(roles) = phase {
+            permission_restart::prepare(&mut tx, req, roles)?
+        } else {
+            crate::commands::apply(&tx, req)?
+        };
         if !key.is_empty() {
             tx.execute(
                 "INSERT INTO operations VALUES(?,?,?)",
@@ -279,7 +299,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        if op == "team_delete" {
+        if let Phase::Prepare(roles) = phase {
+            for (t, _) in roles {
+                self.role_poll.retire(&t.ownership);
+            }
+        } else if op == "team_delete" {
             self.role_poll.forget(field(req, "id"));
         } else if matches!(
             op,

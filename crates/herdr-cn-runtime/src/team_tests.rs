@@ -45,7 +45,15 @@ impl Transport for Roles {
         if self.lose_launch_address && t.member.id == "前端" {
             return Err(DeliveryError::Uncertain("No terminal address".into()));
         }
-        Ok(receipt(t))
+        let mut result = receipt(t);
+        if t.member.agent == "claude" {
+            result.session = t
+                .source
+                .as_ref()
+                .filter(|s| s.mode == crate::SourceMode::Resume)
+                .map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.id.clone());
+        }
+        Ok(result)
     }
 
     fn probe(&mut self, t: &Target) -> Result<Probe, String> {
@@ -252,6 +260,55 @@ fn deletion(scope: &Value) -> Value {
     let id = scope["id"].as_str().unwrap();
     json!({"op":"team_delete","operation_id":format!("team-delete-{id}"),
         "id":id,"space":scope["space"],"project":scope["project"]})
+}
+
+#[test]
+fn release_rejects_stale_last_member_and_keeps_the_team_on_partial_failure() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open(dir.path());
+    let scope = create(&mut store);
+    let mut f = Roles::default();
+    run(&mut store, &mut f);
+    run(&mut store, &mut f);
+    let before = store.request(&scope).unwrap();
+    let mut req = deletion(&scope);
+    let roster = before["conversations"].as_array().unwrap().iter().map(|r| {
+        json!({"member":r["member"],"owner":r["owner"],"terminal":r["terminal"],"status":r["status"]})
+    }).collect::<Vec<_>>();
+    req["release"] = json!({"name":before["team"]["name"],"roles":roster});
+    drop(store);
+    let rt = crate::Runtime::start_teams(dir.path().into(), f).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.request(scope.clone()).unwrap()["conversations"] != before["conversations"] {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut stale = req.clone();
+    stale["release"]["roles"][1]["owner"] = json!("stale");
+    assert!(
+        rt.delete_releasing_roles(stale, |_, _| panic!("must check all members first"))
+            .is_err()
+    );
+    let mut stops = Vec::new();
+    let error = rt
+        .delete_releasing_roles(req.clone(), |t, _| {
+            stops.push(t.terminal.clone());
+            if stops.len() == 2 {
+                return Err("exit unknown".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(stops, ["t1b", "t2"]);
+    assert_eq!(error, "exit unknown");
+    let after = rt.request(scope).unwrap();
+    assert_eq!(after["team"], before["team"]);
+    assert_eq!(after["conversations"][0]["closed"], true);
+    assert!(
+        rt.delete_releasing_roles(req, |_, _| panic!("no replay"))
+            .is_err()
+    );
+    rt.shutdown();
 }
 
 #[test]
@@ -850,6 +907,50 @@ fn deleting_a_team_is_scoped_persistent_and_does_not_retain_late_reports() {
         )
         .unwrap();
     assert_eq!(redacted, 2);
+}
+
+#[test]
+fn deleting_a_team_releases_only_its_own_session_for_recreation() {
+    for agent in ["claude", "codex"] {
+        let dir = TempDir::new().unwrap();
+        let mut s = open(dir.path());
+        s.request(
+            &json!({"op":"save_crew","crew":{"id":"one","name":"开发","members":[
+                {"id":"a","agent":agent,"role":"Dev"}
+            ]}}),
+        )
+        .unwrap();
+        let template = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
+        let first = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let request = |operation: &str, id: &str| {
+            json!({"op":"team_create","operation_id":operation,
+            "space":"s1","project":dir.path(),"origin":"pane-1","name":"同名","template":template,
+            "sources":{"a":{"mode":"resume","id":id}}})
+        };
+        let team = s.request(&request("first", &first)).unwrap();
+        s.request(&request("other", &other)).unwrap();
+        let replacement = request("replacement", &first);
+        assert!(s.request(&replacement).is_err());
+        let remove = deletion(&json!({"space":"s1","project":dir.path(),"id":team["id"]}));
+        s.request(&remove).unwrap();
+        drop(s);
+        let mut s = open(dir.path());
+        let reserved = |s: &Store| crate::native::reserved(&s.db, agent).unwrap();
+        assert_eq!(
+            reserved(&s),
+            std::collections::HashSet::from([other.clone()])
+        );
+        assert!(s.request(&request("conflict", &other)).is_err());
+        let new = s.request(&replacement).unwrap();
+        assert_ne!(team["id"], new["id"]);
+        // A delayed duplicate delete must not release the new reservation.
+        s.request(&remove).unwrap();
+        assert_eq!(
+            reserved(&s),
+            std::collections::HashSet::from([first, other])
+        );
+    }
 }
 
 #[test]
@@ -1475,7 +1576,304 @@ fn permission_request(data: &Value, level: &str) -> Value {
         .collect::<Vec<_>>();
     json!({"op":"team_permission","operation_id":"all","space":team["space"],"project":team["project"],
         "id":team["id"],"expected_crew":team["crew"],"roles":roles,"expected_permission":team["permission"],
-        "permission":level,"confirm_replace":true,"confirm_full":level=="full"})
+        "permission":level,"confirm_replace":true,"confirm_resume":true,"confirm_full":level=="full"})
+}
+
+#[test]
+fn claude_permission_restart_preserves_the_child_uuid_and_never_replays_the_stop() {
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new().unwrap();
+    let rt = crate::Runtime::start_teams(dir.path().into(), Roles::default()).unwrap();
+    let parent = uuid::Uuid::new_v4().to_string();
+    rt.request(
+        json!({"op":"save_crew","crew":{"id":"pair","name":"两人","members":[
+            {"id":"前端","agent":"codex","role":"开发"},
+            {"id":"后端","agent":"claude","role":"审阅"}
+        ]}}),
+    )
+    .unwrap();
+    let template = rt.request(json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let team = rt
+        .request(json!({"op":"team_create","space":"s","project":dir.path(),
+        "name":"测试","template":template,"sources":{"后端":{"mode":"fork","id":parent}}}))
+        .unwrap();
+    let scope = json!({"op":"team_snapshot","space":"s","project":dir.path(),"id":team["id"]});
+    let wait = || {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let data = rt.request(scope.clone()).unwrap();
+            if data["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == "idle")
+            {
+                return data;
+            }
+            assert!(Instant::now() < until, "timeout: {data}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let before = wait();
+    let claude = &before["conversations"][1];
+    let child = claude["session"].as_str().unwrap();
+    assert_ne!(child, parent);
+    let req = permission_request(&before, "full");
+    let probe = |t: &Target| Ok(Probe::Live(receipt(t)));
+    for key in [
+        "confirm_full",
+        "confirm_resume",
+        "operation_id",
+        "expected_crew",
+    ] {
+        let mut bad = req.clone();
+        bad[key] = Value::Null;
+        assert!(
+            rt.request_with_restart(bad, probe, |_, _| panic!("no stop without {key}"))
+                .is_err()
+        );
+    }
+    for failure in ["missing history", "busy", "changed session"] {
+        assert!(
+            rt.request_with_restart(
+                req.clone(),
+                |t| {
+                    if t.member.agent != "claude" {
+                        return probe(t);
+                    }
+                    match failure {
+                        "busy" => Ok(Probe::Live(Receipt {
+                            status: "working".into(),
+                            ..receipt(t)
+                        })),
+                        "changed session" => Ok(Probe::Live(Receipt {
+                            session: parent.clone(),
+                            ..receipt(t)
+                        })),
+                        _ => Err(failure.into()),
+                    }
+                },
+                |_, _| panic!("no stop when {failure}")
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(rt.request(scope.clone()).unwrap(), before);
+    let mut stops = 0;
+    let applied = rt
+        .request_with_restart(req.clone(), probe, |t, status| {
+            assert_eq!(t.session, child);
+            assert_eq!(t.terminal, "t2");
+            assert_eq!(t.ownership, claude["owner"]);
+            assert_eq!(status, "idle");
+            let staged = rt.request(scope.clone()).unwrap();
+            assert_eq!(staged["team"]["permission"], "collaboration");
+            assert_eq!(staged["conversations"][1]["status"], "stopping");
+            assert!(
+                rt.request_with_restart(req.clone(), probe, |_, _| panic!("duplicate stop"))
+                    .is_err()
+            );
+            stops += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stops, 1);
+    assert_eq!(applied["replaced"], json!(["前端", "后端"]));
+    assert_eq!(rt.request(req).unwrap(), applied);
+    let after = wait();
+    let current = &after["conversations"][1];
+    assert_eq!(current["session"], child);
+    assert_eq!(current["permission"], "full");
+    assert_ne!(current["owner"], claude["owner"]);
+    let edit = json!({"op":"team_edit","space":"s","project":dir.path(),"id":team["id"],
+        "member":"后端","expected_crew":template,"owner":current["owner"],
+        "expected_status":"idle","permission":"inherit","operation_id":"switch-back",
+        "confirm_replace":true,"confirm_resume":true});
+    rt.request_with_restart(edit, probe, |t, _| {
+        assert_eq!(t.session, child);
+        assert_eq!(t.source.as_ref().unwrap().mode, crate::SourceMode::Resume);
+        assert_eq!(t.source.as_ref().unwrap().id, child);
+        Ok(())
+    })
+    .unwrap();
+    let restored = wait();
+    assert_eq!(restored["conversations"][1]["session"], child);
+    assert_eq!(restored["conversations"][1]["permission"], "inherit");
+    rt.shutdown();
+    let mut s = open(dir.path());
+    assert_eq!(
+        s.request(&scope).unwrap()["conversations"][1]["session"],
+        child
+    );
+    assert_eq!(
+        s.db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind='message'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn partial_claude_stop_failure_retains_the_roster_permissions_and_conversation_ids() {
+    let dir = TempDir::new().unwrap();
+    let mut s = open(dir.path());
+    s.request(
+        &json!({"op":"save_crew","crew":{"id":"two","name":"A","members":[
+            {"id":"前端","agent":"claude","role":"Dev"},{"id":"后端","agent":"claude","role":"QA"}
+        ]}}),
+    )
+    .unwrap();
+    let crew = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let team = s
+        .request(&json!({"op":"team_create","name":"test","space":"s1",
+        "project":s.root,"template":crew}))
+        .unwrap();
+    let scope = json!({"op":"team_snapshot","space":"s1","project":s.root,"id":team["id"]});
+    let mut f = Roles::default();
+    run(&mut s, &mut f);
+    run(&mut s, &mut f);
+    let before = s.request(&scope).unwrap();
+    let req = permission_request(&before, "full");
+    drop(s);
+    let rt = crate::Runtime::start_teams(dir.path().into(), f).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.request(scope.clone()).unwrap()["conversations"] != before["conversations"] {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let err = rt
+        .request_with_restart(
+            req.clone(),
+            |t| Ok(Probe::Live(receipt(t))),
+            |t, _| {
+                if t.member.id == "后端" {
+                    Err("unknown exit".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("unknown exit"));
+    let data = rt.request(scope.clone()).unwrap();
+    assert_eq!(data["team"], before["team"]);
+    assert_eq!(data["conversations"][0]["status"], "exited");
+    for i in 0..2 {
+        for key in ["session", "owner", "permission"] {
+            assert_eq!(
+                data["conversations"][i][key],
+                before["conversations"][i][key]
+            );
+        }
+    }
+    assert!(
+        rt.request_with_restart(
+            req,
+            |t| Ok(Probe::Live(receipt(t))),
+            |_, _| panic!("repeat stop")
+        )
+        .is_err()
+    );
+    rt.shutdown();
+    let mut s = open(dir.path());
+    assert_eq!(
+        s.request(&scope).unwrap()["conversations"][0]["status"],
+        "exited"
+    );
+    assert_eq!(
+        s.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn claude_interrupted_permission_change_never_relaunches_or_repeats_a_stop() {
+    let dir = TempDir::new().unwrap();
+    let mut s = open(dir.path());
+    let scope = create(&mut s);
+    let mut f = Roles::default();
+    run(&mut s, &mut f);
+    run(&mut s, &mut f);
+    let before = s.request(&scope).unwrap();
+    let original = &before["conversations"][1];
+    let req = permission_request(&before, "full");
+    let role = target(&s.db, original["owner"].as_str().unwrap()).unwrap();
+    s.request_phase(
+        &req,
+        crate::permission_restart::Phase::Prepare(&[(role, "idle")]),
+    )
+    .unwrap();
+    drop(s); // no terminal outcome
+    let mut s = open(dir.path());
+    let after = s.request(&scope).unwrap();
+    assert_eq!(after["team"]["permission"], "collaboration");
+    assert_eq!(after["conversations"][1]["owner"], original["owner"]);
+    assert_eq!(after["conversations"][1]["status"], "disconnected");
+    for _ in 0..2 {
+        run(&mut s, &mut f);
+    }
+    assert_eq!(s.request(&scope).unwrap(), before);
+    assert!(
+        s.request(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("Check terminal status")
+    );
+    assert_eq!(f.launched.len(), 2);
+    assert!(f.sent.is_empty());
+}
+
+#[test]
+fn claude_failed_launch_only_saves_permissions_and_exited_roles_require_an_original_id() {
+    for status in ["failed", "exited"] {
+        let dir = TempDir::new().unwrap();
+        let mut s = open(dir.path());
+        let scope = create(&mut s);
+        let mut f = Roles::default();
+        run(&mut s, &mut f);
+        run(&mut s, &mut f);
+        let initial = s.request(&scope).unwrap();
+        let role = &initial["conversations"][1];
+        let owner = role["owner"].as_str().unwrap();
+        let original = target(&s.db, owner).unwrap();
+        s.db.execute(
+            "UPDATE sessions SET status=?,checked=0,
+            target=json_set(target,'$.session','','$.terminal','') WHERE owner=?",
+            [status, owner],
+        )
+        .unwrap();
+        let data = s.request(&scope).unwrap();
+        let req = permission_request(&data, "full");
+        if status == "failed" {
+            let result = s.request(&req).unwrap();
+            assert_eq!(result["replaced"], json!(["前端"]));
+            let unchanged = target(&s.db, owner).unwrap();
+            assert!(unchanged.terminal.is_empty() && unchanged.session.is_empty());
+            assert_eq!(unchanged.permission, Permission::Full);
+            assert_eq!(
+                s.request(&scope).unwrap()["conversations"][0]["status"],
+                "failed"
+            );
+        } else {
+            assert!(s.request(&req).is_err());
+            assert_eq!(s.request(&scope).unwrap(), data);
+            s.db.execute(
+                "UPDATE sessions SET target=? WHERE owner=?",
+                rusqlite::params![serde_json::to_string(&original).unwrap(), owner],
+            )
+            .unwrap();
+            s.request(&req).unwrap();
+            run(&mut s, &mut f);
+            run(&mut s, &mut f);
+            let after = s.request(&scope).unwrap();
+            assert_eq!(after["conversations"][1]["session"], original.session);
+            assert_eq!(after["conversations"][1]["permission"], "full");
+        }
+    }
 }
 
 #[test]

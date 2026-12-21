@@ -43,44 +43,53 @@ Windows 使用 `Get-FileHash -Algorithm SHA256 .\herdr-cn-*-windows-amd64.exe`�
 
 打开设置的更新页面。自动模式每小时检查、下载并在正常退出或主动重启时应用。仅通知模式由用户发起下载和应用。关闭模式仍可手动检查。启动时设置 `HERDR_APP_NO_UPDATE=1` 可禁用自动和手动升级。源码构建默认不自更新。
 
-打开“设置 → 更新 → 应用网络设置”。“不使用代理”“使用系统代理”（Windows）和“手动 HTTP”互斥。手动地址例如 `http://127.0.0.1:7890`，用户名和密码单独填写。切换模式保留上次保存的手动设置，在其他模式不使用这些凭据。只想改变路由时点“保存”。“保存并测试”会跟随 HTTPS 重定向、下载真实更新清单及当前平台完整归档，校验签名和 SHA-256 后删除临时文件。它不执行安装，也不验证模型供应商或其他工具的认证。
+打开“设置 → 更新 → 应用网络设置”。“不使用代理”“使用系统代理”（Windows）和“手动 HTTP”互斥。手动地址例如 `http://127.0.0.1:7890`，用户名和密码单独填写。切换模式保留手动设置。只想改变路由时点“保存”。“保存并测试”读取最新正式版，验证清单和校验表的签名，再下载当前平台完整归档，核对大小与 SHA-256 后删除临时文件。它不执行安装，也不验证模型授权。
 
 | 入口 | 生效方式 |
 |---|---|
-| 更新检查、更新归档、更新说明媒体和下载测试 | 使用系统 curl。每个请求固定代理和绕过规则，重定向仅允许 HTTPS。初始 URL 和重定向后的错误分开显示。安装器 EXE、DMG 由浏览器下载时遵循浏览器设置。 |
+| 更新检查、更新归档和下载测试 | 使用 reqwest 与系统 TLS 后端。直连与手动模式忽略环境代理。系统模式按客户端默认策略读取环境变量与系统设置。只接受受信任主机的 HTTPS 跳转。 |
+| 更新说明媒体 | 继续使用系统 curl。安装器 EXE、DMG 由浏览器下载时遵循浏览器设置。 |
 | 可选的应用内反馈 | 配置反馈服务后，用户主动发送的 JSON 与图片表单采用同一策略。未配置时不会启用新服务。遥测在 CN 版本中保持关闭。 |
 | 扩展 `fetch` 和 Git HTTP(S) 依赖镜像 | 新请求或拉取重新读取地址和绕过规则，扩展仍须通过目标及重定向权限检查。Git 自身的配置可能覆盖环境变量。 |
 | 新开的本地终端、分屏、小队 CLI 与实际重启的角色 | 每次启动通过 Core 的 `terminal.run` 注入大小写两种 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`，清空 `ALL_PROXY`。直连清空代理值并设置 `NO_PROXY=*`。只影响支持标准环境变量的工具。已运行的会话和仅重新接入的终端不变。 |
 
 应用不修改 Windows 代理、全局 Shell 配置、CC Switch 或模型设置。Shell 启动脚本和子工具可自行覆盖配置。远程终端、外部 `hc`、任意扩展运行的命令、外部浏览器、SSH、原始 TCP 与 WebSocket 不由该设置接管。本地 Core 的管道或套接字不走 HTTP。回环主机、IPv4 回环段和 IPv6 环回地址列入绕过规则，具体支持取决于客户端的 `NO_PROXY` 解析能力。
 
-系统模式通过 `WinHttpGetIEProxyConfigForCurrentUser` 只读获取当前用户静态设置。按目标协议优先选用 `http=` 或 `https=` 配置，其次取通用代理。仅支持 HTTP 代理服务器。没有对应代理或只有 PAC/WPAD 时直连，不执行脚本、不做自动登录。读取失败或不支持的代理协议会报错。绕过列表支持 IPv4、普通域名、`*.example.org` 和全局 `*`。更新器按同一份设置逐跳匹配目标，`example.org` 只匹配该主机，`*.example.org` 只匹配子域。子进程仍接收可移植的 `NO_PROXY` 后缀，其匹配范围取决于客户端。不转换 `<local>`、带端口、IPv6 系统例外和复杂通配符。
+在系统代理模式下，更新器像 Simple Snip 一样使用 reqwest 的系统代理功能。请同时核对进程的 `HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和 Windows 代理设置。手动模式限定显式代理，直连禁用自动代理。
 
-沿用数据目录中的 `update-network.json`。密码只由系统凭据库存储，绑定代理地址、用户名及随机引用。只对受控的手动代理 curl 请求通过匿名管道传递，命令行中没有凭据。用户名及地址未变时留空密码会保留原凭据。扩展、Git、终端和角色 CLI 只接收无凭据路由，需要认证的工具应使用其自身支持的安全方式。HTTP 代理基本认证应只用于可信的代理链路。
+其他入口通过 `WinHttpGetIEProxyConfigForCurrentUser` 只读获取当前用户静态设置。按目标协议优先选用 `http=` 或 `https=` 配置，其次取通用代理。仅支持 HTTP 代理服务器。没有对应代理或只有 PAC/WPAD 时直连，不执行脚本。绕过列表支持 IPv4、普通域名、`*.example.org` 和全局 `*`。媒体下载中 `example.org` 只匹配该主机，`*.example.org` 只匹配子域。子进程接收可移植的 `NO_PROXY` 后缀，其匹配范围取决于客户端。
+
+沿用数据目录中的 `update-network.json`。密码只由系统凭据库存储，绑定代理地址、用户名及随机引用。更新客户端通过 HTTP 代理认证使用凭据，媒体和反馈通过 curl 匿名管道传递，命令行中没有密码。用户名及地址未变时留空密码会保留原凭据。扩展、Git、终端和角色 CLI 只接收无凭据路由。HTTP 代理基本认证应只用于可信的代理链路。
 
 ### Windows 企业证书与吊销排障
 
-清单首跳发生 Schannel 吊销状态未知或离线错误，而且尚未收到 HTTP 响应时，应用只在能确认使用同一线路的情况下进行一次 [WinHTTP 吊销检查](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)。它对同一清单发送 HEAD，禁用重定向、身份验证和 Cookie。成功后只允许原 curl 请求按相同参数再验证一次。WinHTTP 不提供更新内容，也不保证能修复缺失的吊销信息。需要手动代理凭据、无法确认代理隧道、已吊销、信任链失败、重定向和归档失败均不触发此复核。
+从 0.3.5 起，更新使用与 Simple Snip 相同的 reqwest 0.13.5 和 native-tls 0.2.18 默认 HTTPS 策略。Windows 后端 [schannel 0.1.30](https://docs.rs/schannel/0.1.30/src/schannel/tls_stream.rs.html#678-754) 验证证书链和主机名，使用缓存的吊销信息，可能接受吊销状态未知的证书。应用不再另行要求在线全链吊销确认，不切回 curl 或发起 WinHTTP 复核。没有关闭证书验证的设置。更新签名独立验签。
 
-在受影响账户下，将 [diagnose-update.ps1](../scripts/diagnose-update.ps1) 保存到本地并按组织策略运行。无需管理员权限。也可以用 `-ProfileDir` 指定独立的 Herdr 数据目录。
+使用 0.3.5 或更新版本，在受影响账户下使用相同代理点击“保存并测试”。记录公开域名、资源、阶段和错误码即可。旧版本无法自更新时，先从正式版页面下载安装包并按上文验签。
+
+无需运行脚本。组织策略允许时可选用 [diagnose-update.ps1](../scripts/diagnose-update.ps1) 辅助检查 TLS 和证书链。它使用自己的诊断策略，结果可能与应用不同。
 
 ```powershell
 powershell.exe -NoProfile -File .\diagnose-update.ps1
+powershell.exe -NoProfile -File .\diagnose-update.ps1 -DownloadHost
 powershell.exe -NoProfile -File .\diagnose-update.ps1 -AssetHost
+powershell.exe -NoProfile -File .\diagnose-update.ps1 -ObjectsHost
 ```
 
-第一条命令按已保存配置检查 GitHub 清单首跳，第二条仅检查 `release-assets.githubusercontent.com` 的 TLS 握手。两次探测都不跟随重定向，不取凭据，不输出证书主体、代理地址或路径。遇到 407 时未检查到远端证书。首跳返回 302 只代表此时清单入口可访问。链中第 0 层是服务器证书，CRL 和 OCSP 标记仅表示存在相关信息，不能据此确定可达性或缓存命中情况。若状态是 `RevocationStatusUnknown` 或 `OfflineRevocation`，请管理员结合失败时间和链层级核对 Windows 实际的吊销访问路径。
+第一条命令检查 GitHub API 正式版入口，预期返回 200。其余命令只检查 `github.com` 及两个可能的分发主机的 TLS 握手。探测不跟随重定向，不取凭据。遇到 407 时未检查到远端证书。CRL 和 OCSP 标记只表示存在相关信息，无法据此确定可达性或缓存命中。
 
-开发回归使用 Python 3.11+ 和 OpenSSL 3+。在仓库根目录构建探针，随后运行隔离检查。默认仅连接临时本机代理和不受信任的测试端点。追加 `--live` 会联网直连和经代理分别下载完整的公开版本，再对清单和归档逐跳注入无效证书。脚本只允许预期的两个公开主机，GitHub 调整重定向顺序或跳数时须先复核测试期望。
+开发回归使用 Python 3.11+ 和 OpenSSL 3+。在仓库根目录构建探针，随后运行隔离检查。默认仅连接临时本机代理和不受信任的测试端点。追加 `--live` 会联网直连和经代理分别下载完整的公开版本，再对版本发现、四个资产及其实际重定向逐跳注入无效证书。
 
 ```sh
 cargo build --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example probe
 python3 scripts/check-update-tls.py crates/herdr-cn-update/target/debug/examples/probe
 ```
 
-更新程序固定使用 `System32\curl.exe`，忽略用户 curl 配置、进程代理和环境 CA 覆盖。使用 [Schannel 的系统信任策略](https://curl.se/docs/sslcerts.html)，保留主机名、证书链、吊销和独立的更新签名检查。旧版自定义 CA 和关闭校验字段会被忽略。程序不把失败连接提供的证书加入信任库，也不导入新的根。
+从 Actions 手动运行 [Windows update network check](../.github/workflows/update-network.yml) 可在 Windows x64 上对指定提交执行 `--live`。它仅有仓库读取权限，使用隔离代理和已公开的最新版，不需要发布密钥，不安装程序，也不会替代受影响电脑的同机复验。
 
-`curl 35` 表示 TLS 握手失败，`HTTP 000` 表示该次请求没有收到有效 HTTP 状态码。先看错误中的清单或归档、初始连接或重定向阶段和具体 Windows 错误。[微软的证书链状态说明](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_policy_status)可用于区分以下情况。
+程序不会将失败连接返回的证书加入信任库。企业 CA 应由管理员按组织策略核验并部署。
+
+旧版诊断中的 `curl 35` 表示 TLS 握手失败，`HTTP 000` 表示未收到有效 HTTP 状态码。当前版本请先核对资源、请求阶段和主机名。
 
 1. 请管理员核对失败主机和时间。如果有企业 HTTPS 检查设备，按企业可信渠道核验根 CA、签发链和 SHA-256 指纹，确保代理返回完整中间链。通过[受管证书分发](https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/distribute-certificates-group-policy)将批准的根部署到“受信任的根证书颁发机构”，中间 CA 部署到“中间证书颁发机构”。在受影响用户或计算机实际生效的证书存储中核对，禁止把服务器叶证书当根。
 2. 在受影响用户上下文中，管理员可在获准的网络中对已核验来源的公开证书文件运行 `certutil -verify -urlfetch .\server.cer`。该命令会访问证书列出的地址。结合 Windows CAPI2 操作日志核对具体失败的链节点、AIA、中间证书、CRL 分发点、OCSP 响应以及有效期。不要在工单中粘贴带签名查询参数的链接或认证信息。
@@ -107,7 +116,7 @@ cargo run --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example p
 
 ## 更新事务和恢复
 
-1. 客户端只从 [固定清单地址](https://github.com/junyi-deep/herdr-cn/releases/latest/download/latest.json) 发现版本。用编译进程序的公钥验证 `signature` 对 `signed` 的原始 UTF-8 字节的签名，将签名内容与外层公开字段逐项比对。清单内含更新说明、版本、源码和 mods 提交、schema、两个目标、安装包和归档哈希。升级 URL 必须精确指向本仓库对应版本 tag。拒绝降级。
+1. 通过[固定数字仓库 ID](https://api.github.com/repositories/1500909362/releases/latest) 发现最新正式版。按 Release 的 `browser_download_url` 从 `github.com` 下载 `latest.json`、`SHA256SUMS`、`SHA256SUMS.sig` 和当前平台更新归档。URL 必须精确匹配本仓库、标签和资产名。版本发现禁止重定向，资产只允许 HTTPS 443 跳转至 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`。使用内置公钥验证清单中 `signed` 的原始 UTF-8 字节及独立校验表，核对公开字段、标签、原始清单摘要及归档摘要。下载时沿用检查时的版本链接，拒绝降级。
 2. 临时下载到安装目录同级，校验归档 SHA-256 后解压，再验证所有文件的相对路径与内容摘要、产品版本、Core 版本、必需组件和 macOS 签名。已验证的目录以 `.new` 保存，签名清单保存在 `.new.json`。macOS 还会追加 `.noindex`。恢复和交换前均重新验证目录摘要，篡改暂存程序不能触发执行。
 3. 升级仅在确认运行时可用且已安全暂停后交换。macOS 使用 `renamex_np(RENAME_SWAP)` 原子交换，保留上一目录为 `.old`。Windows 先移动旧目录，再放入新目录，短暂共享冲突有界重试，失败尝试还原旧目录。Windows 两次移动之间断电可能导致快捷方式失效。此时退出所有实例，从同级 `.old` 还原程序目录，或重新安装同一目标版本。不要删除数据目录。
 4. 重启时核对记录的产品 Core ID 及隔离端点，需要切换 Core 时用 `server restart` 让原 holder 维持终端。程序从原数据目录执行 schema 检查、迁移、恢复和会话核对。已确认数据库、主窗口和 Core 健康后才清理旧程序。仍有句柄占用时旧目录可能保留。下载中崩溃将重新下载，完整暂存包在下次正常退出或显式重启时重试。手动暂停和不确定投递仍按运行时策略处置。

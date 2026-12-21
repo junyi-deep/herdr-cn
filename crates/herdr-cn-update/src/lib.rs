@@ -1,5 +1,6 @@
 //! Signed, repository-pinned releases. Update I/O is independent of the
 //! runtime/database and cannot select or install a separate Core version.
+mod api;
 mod credential;
 mod network;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -15,8 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MANIFEST: &str =
-    "https://github.com/junyi-deep/herdr-cn/releases/latest/download/latest.json";
+// Canonical release prefix for signed receipts and browser download URLs.
 const REPO: &str = "https://github.com/junyi-deep/herdr-cn/releases/download";
 const BAD: &str = "升级清单无效、签名错误或目标不符 / Invalid update manifest, signature or target";
 const INTEGRITY: &str =
@@ -39,6 +39,8 @@ pub struct Release {
     pub receipt: Vec<u8>,
     pub core: String,
     tree: String,
+    size: Option<u64>,
+    archive: Option<api::Asset>,
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -55,6 +57,13 @@ fn io(err: impl std::fmt::Display) -> String {
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn valid_version(version: &str) -> bool {
+    version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|s| s.parse::<u32>().is_ok() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The plain fields are for release tools. Check their equality against the
@@ -79,11 +88,7 @@ fn verify(bytes: &[u8], public: &[u8], target: &str) -> Result<Release, String> 
         return Err(BAD.into());
     }
     let version = m["version"].as_str().ok_or(BAD)?;
-    if version.split('.').count() != 3
-        || version
-            .split('.')
-            .any(|s| s.parse::<u32>().is_err() || !s.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !valid_version(version) {
         return Err(BAD.into());
     }
     let asset = &m["targets"][target];
@@ -105,10 +110,12 @@ fn verify(bytes: &[u8], public: &[u8], target: &str) -> Result<Release, String> 
         receipt: bytes.to_owned(),
         tree: tree.into(),
         core: m["core"].as_str().ok_or(BAD)?.into(),
+        size: asset["size"].as_u64(),
+        archive: None,
     })
 }
 
-pub fn manifest(bytes: &[u8]) -> Result<Release, String> {
+fn public_key() -> Result<[u8; 32], String> {
     let pem = include_str!("../../../packaging/update-ed25519.pub");
     let der = B64
         .decode(pem.lines().nth(1).ok_or(BAD)?)
@@ -116,7 +123,11 @@ pub fn manifest(bytes: &[u8]) -> Result<Release, String> {
     if der.len() != 44 {
         return Err(BAD.into());
     }
-    verify(bytes, &der[12..], TARGET)
+    der[12..].try_into().map_err(|_| BAD.into())
+}
+
+pub fn manifest(bytes: &[u8]) -> Result<Release, String> {
+    verify(bytes, &public_key()?, TARGET)
 }
 
 /// Use the same deterministic digest as packaging/release.py. Verify all
@@ -173,12 +184,9 @@ impl Release {
         Ok(())
     }
     pub fn fetch(&self, dir: &Path, out: &Path) -> Result<(), String> {
-        download(dir, &self.url, out, 512 * 1024 * 1024)?;
-        if hex(&file_hash(out)?) != self.sha {
-            let _ = fs::remove_file(out);
-            return Err(INTEGRITY.into());
-        }
-        Ok(())
+        api::fetch(self, out, |url, path, limit, resource| {
+            network::release_download(dir, url, path, limit, resource)
+        })
     }
 }
 
@@ -197,10 +205,7 @@ fn scratch(dir: &Path) -> Result<Scratch, String> {
     Ok(Scratch(path))
 }
 pub fn latest(dir: &Path) -> Result<Release, String> {
-    let work = scratch(dir)?;
-    let file = work.0.join("latest.json");
-    download(dir, MANIFEST, &file, 2 * 1024 * 1024)?;
-    manifest(&fs::read(file).map_err(io)?)
+    api::latest(dir, &public_key()?, TARGET)
 }
 pub fn test_connection(dir: &Path) -> Result<(), String> {
     let work = scratch(dir)?;
@@ -234,7 +239,7 @@ mod tests {
         let mut corrupt: Value = serde_json::from_slice(&valid).unwrap();
         corrupt["targets"][t]["sha256"] = json!(hash(b"malicious"));
         assert!(verify(&serde_json::to_vec(&corrupt).unwrap(), key, t).is_err());
-        data["targets"][t]["url"] = json!(MANIFEST);
+        data["targets"][t]["url"] = json!(api::LATEST);
         assert!(verify(&bytes(&data), key, t).is_err());
     }
     #[test]

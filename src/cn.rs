@@ -247,10 +247,9 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
             changed();
             Ok(result)
         }
+        "team_delete" if req.get("release").is_some() => team_control::action(req),
         "team_close" | "team_offline" | "team_online" | "team_remove" | "team_shell" => team_control::action(req),
-        "team_edit" | "team_permission" => runtime()?.request_with_probe(req, |t| {
-            herdr_cn_runtime::Transport::probe(&mut adapter::Local, t)
-        }),
+        "team_edit" | "team_permission" => team_control::permission(req),
         _ => runtime()?.request(req),
     }
 }

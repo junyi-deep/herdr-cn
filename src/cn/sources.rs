@@ -12,7 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 
-fn profile(agent: &str) -> Result<(&'static str, PathBuf), String> {
+mod retained;
+
+pub(super) fn profile(agent: &str) -> Result<(&'static str, PathBuf), String> {
     let (key, dir) = match agent {
         "claude" => ("CLAUDE_CONFIG_DIR", ".claude"),
         "codex" => ("CODEX_HOME", ".codex"),
@@ -31,6 +33,23 @@ fn profile(agent: &str) -> Result<(&'static str, PathBuf), String> {
 struct Busy {
     ids: HashSet<String>,
     unknown: bool,
+    retained: HashMap<String, retained::Retained>,
+}
+
+impl Busy {
+    // Prefer exact matches to the project-wide unknown-CLI fallback. Do
+    // not expose process IDs, terminal addresses or other teams to the UI.
+    fn reason(&self, item: &native::Session, reserved: bool) -> Option<&'static str> {
+        if self.ids.contains(&item.id) {
+            Some("terminal")
+        } else if reserved {
+            Some("reserved")
+        } else if item.busy {
+            Some("native")
+        } else {
+            self.unknown.then_some("unknown")
+        }
+    }
 }
 
 fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
@@ -115,14 +134,23 @@ fn busy(records: &[Value], agent: &str, cwd: &Path) -> Busy {
     result
 }
 
-fn query_busy(core: &Core, agent: &str, cwd: &Path) -> Result<Busy, String> {
+fn query_busy(
+    core: &Core,
+    agent: &str,
+    cwd: &Path,
+    picker: Option<&Value>,
+) -> Result<Busy, String> {
     let response = core
         .call_timeout("terminal.list", json!({}), Duration::from_secs(3))
         .map_err(|_| "无法确认会话占用 / Cannot verify active sessions")?;
     let records = response["terminals"]
         .as_array()
         .ok_or("终端列表不可用 / Missing terminal list")?;
-    Ok(busy(records, agent, cwd))
+    let mut result = busy(records, agent, cwd);
+    if let Some(req) = picker {
+        result.retained = retained::find(records, core, req, cwd, super::deleted_team);
+    }
+    Ok(result)
 }
 
 fn index_error(_: impl std::fmt::Display) -> String {
@@ -131,7 +159,7 @@ fn index_error(_: impl std::fmt::Display) -> String {
 
 fn lookup_scope(req: &Value) -> Value {
     json!({"space":req["space"],"project":req["project"],"member":req["member"],
-        "origin": req["origin"], "query":req["query"]})
+        "origin": req["origin"], "query":req["query"], "peek":req["peek"]})
 }
 
 struct Lookup {
@@ -220,6 +248,27 @@ fn discover_now(req: &Value) -> Result<Value, String> {
     let agent = req["member"]["agent"].as_str().unwrap_or_default();
     let (_, home) = profile(agent)?;
     let cwd = source_dir(req)?;
+    let peek = &req["peek"];
+    if !peek.is_null() {
+        // Do not hand a caller a cached terminal address. Recheck project
+        // membership, the CLI's saved UUID, deletion and Core on this click.
+        let changed = "终端已变更，请重新打开列表 / Terminal changed. Reopen the list.";
+        let id = peek["id"].as_str().ok_or(changed)?;
+        native::check_session(agent, &home, cwd, id)
+            .map_err(index_error)?
+            .ok_or(changed)?;
+        let core = super::adapter::connection()?;
+        let active = query_busy(&core, agent, cwd, Some(req))?;
+        let entry = active
+            .retained
+            .get(id)
+            .filter(|item| peek["key"] == item.key)
+            .ok_or(changed)?;
+        if runtime()?.reserved_sessions(agent)?.contains(id) || !active.ids.contains(id) {
+            return Err(changed.into());
+        }
+        return Ok(json!({"terminal":entry.terminal}));
+    }
     let found = native::sessions(agent, &home, cwd).map_err(index_error)?;
     let reserved = runtime()?.reserved_sessions(agent)?;
     let core = CORE
@@ -227,7 +276,7 @@ fn discover_now(req: &Value) -> Result<Value, String> {
         .unwrap()
         .clone()
         .ok_or("本机 Core 断开 / Local Core disconnected")?;
-    let active = query_busy(&core, agent, cwd)?;
+    let active = query_busy(&core, agent, cwd, Some(req))?;
     Ok(source_page(
         found,
         req["query"].as_str().unwrap_or_default(),
@@ -250,11 +299,16 @@ fn source_page(
         .by_ref()
         .take(256)
         .map(|item| {
-            let busy = item.busy
-                || active.unknown
-                || active.ids.contains(&item.id)
-                || reserved.contains(&item.id);
-            json!({"id":item.id,"name":item.name,"updated":item.updated,"busy":busy})
+            let reason = active.reason(&item, reserved.contains(&item.id));
+            let mut row = json!({"id":item.id,"name":item.name,"updated":item.updated,
+                   "busy":reason.is_some(),"busyReason":reason});
+            if reason == Some("terminal")
+                && !reserved.contains(&item.id)
+                && let Some(entry) = active.retained.get(&item.id)
+            {
+                row["retained"] = json!(entry.key);
+            }
+            row
         })
         .collect::<Vec<_>>();
     json!({"sources":entries,"unknown":active.unknown,"truncated":matches.next().is_some()})
@@ -287,8 +341,9 @@ fn verify_in(
             "当前目录没有对应的会话历史。未发送过消息的会话可能尚未保存，请检查会话是否已移动或归档 / No matching history in this folder. Empty sessions may not be saved. Check for moved or archived sessions.",
         )?;
     if source.mode == SourceMode::Resume {
-        let active = query_busy(core, agent, cwd)?;
-        if item.busy || active.unknown || active.ids.contains(&source.id) {
+        let active = query_busy(core, agent, cwd, None)?;
+        // The route has already reserved this ID in the creation transaction.
+        if active.reason(&item, false).is_some() {
             return Err("会话已占用或无法确认空闲，请退出原会话或使用分支 / Session may be active. Exit it or choose a fork".into());
         }
     }
@@ -312,7 +367,7 @@ mod tests {
             "agent":"codex","cwd":old,"worktree":old.join("tree")}});
         assert_eq!(source_dir(&req).unwrap(), selected);
         let key = lookup_scope(&req);
-        for field in ["space", "project", "origin", "query"] {
+        for field in ["space", "project", "origin", "query", "peek"] {
             let mut changed = req.clone();
             changed[field] = json!("other");
             assert_ne!(key, lookup_scope(&changed));
@@ -344,11 +399,47 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_ne!(items[0]["id"], items[1]["id"]);
         assert_eq!(items[0]["busy"], true);
+        assert_eq!(items[0]["busyReason"], "native");
         assert_eq!(items[1]["busy"], false);
+        assert!(items[1]["busyReason"].is_null());
         assert_eq!(
             query(&Uuid::from_u128(300).to_string().to_uppercase())["sources"],
             json!([items[1]])
         );
+    }
+
+    #[test]
+    fn picker_releases_deleted_reservations_but_respects_retained_terminals_and_other_owners() {
+        let cwd = std::env::temp_dir();
+        let former = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        let reserved = HashSet::from([other.clone()]);
+        let page = |records: &[Value]| {
+            let items = [&former, &other].map(|id| native::Session {
+                id: id.clone(),
+                name: "同名".into(),
+                updated: 0,
+                busy: false,
+            });
+            source_page(items.into(), "", &busy(records, "claude", &cwd), &reserved)["sources"]
+                .clone()
+        };
+        let mut retained = json!({"address":"t3","state":"live","cwd":cwd,
+            "labels":{"herdr-cn.mission":"deleted","herdr-cn.agent":"claude","herdr-cn.session":former}});
+        let live = page(std::slice::from_ref(&retained));
+        assert_eq!(live[0]["busy"], true);
+        assert_eq!(live[0]["busyReason"], "terminal");
+        assert_eq!(live[1]["busyReason"], "reserved");
+        retained["state"] = json!("finished");
+        let finished = page(&[retained]);
+        assert_eq!(finished[0]["busy"], false);
+        assert!(finished[0]["busyReason"].is_null());
+        assert_eq!(finished[1]["busy"], true);
+        assert_eq!(finished[1]["busyReason"], "reserved");
+        let unknown = page(&[json!({"address":"t4","state":"live","cwd":cwd,"argv":["claude"]})]);
+        assert_eq!(unknown[0]["busyReason"], "unknown");
+        assert_eq!(unknown[0]["busy"], true);
+        assert_eq!(unknown[1]["busyReason"], "reserved");
     }
 
     #[test]
