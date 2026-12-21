@@ -121,9 +121,15 @@ fn open(host: &str, path: &str, proxy: &str, timeout: i32) -> io::Result<Body> {
             WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
         ))?;
         request.option(WINHTTP_OPTION_ENABLE_FEATURE, WINHTTP_ENABLE_SSL_REVOCATION)?;
+        // A fresh WinHttpOpen alone does not prevent cross-session pooling.
+        // Each verified redirect is routed anew. Do not leave a tunnel for
+        // the next hop or a subsequent test after a proxy settings change.
         request.option(
             WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS,
+            WINHTTP_DISABLE_AUTHENTICATION
+                | WINHTTP_DISABLE_COOKIES
+                | WINHTTP_DISABLE_REDIRECTS
+                | WINHTTP_DISABLE_KEEP_ALIVE,
         )?;
         check(WinHttpSendRequest(
             request.0,

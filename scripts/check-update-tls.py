@@ -143,7 +143,7 @@ def winhttp(peer, reject):
             ], capture_output=True, env=env, timeout=420)
         finally:
             proxy.shutdown()
-    print("WinHTTP test exit", result.returncode, "CONNECT count", len(proxy.hosts))
+    print("WinHTTP test exit", result.returncode, "CONNECT sequence", proxy.hosts)
     if result.returncode != 0:
         # Preserve stage and numeric failures only, never URLs, headers or raw stderr.
         print("WinHTTP status", re.findall(r"Win32 \d+|0x[0-9A-Fa-f]{8}|HTTP \d{3}",
