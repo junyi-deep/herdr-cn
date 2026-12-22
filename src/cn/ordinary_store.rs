@@ -17,6 +17,12 @@ const LIMIT: u64 = 1024 * 1024;
 const INVALID: &str = "普通会话恢复记录无效 / Invalid session recovery data";
 const IO: &str = "无法安全存取普通会话恢复记录 / Cannot access session recovery data safely";
 
+// The runtime already holds mission/owner.lock across processes. In this
+// process, serialize the small file transactions too. On Windows concurrent
+// renames can open the same source before it moves, conflicting with the
+// winner's exclusive read or delete. Never retry a claimed conversation.
+static CHECKPOINT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Saved {
@@ -197,6 +203,7 @@ fn write(dir: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn save(dir: &Path, rows: &[Saved]) -> Result<(), String> {
+    let _guard = CHECKPOINT_IO.lock().map_err(|_| IO)?;
     if rows.is_empty() {
         return match fs::remove_file(dir.join(NAME)) {
             Ok(()) => Ok(()),
@@ -245,6 +252,7 @@ fn read(path: &Path) -> Result<Vec<Saved>, String> {
 }
 
 pub(super) fn take(dir: &Path) -> Result<Vec<Saved>, String> {
+    let _guard = CHECKPOINT_IO.lock().map_err(|_| IO)?;
     let claim = dir.join(format!(".ordinary-{}.claimed", Uuid::new_v4()));
     match fs::rename(dir.join(NAME), &claim) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

@@ -68,8 +68,16 @@ fn checkpoint_is_private_and_exactly_one_consumer_can_claim_it() {
             0o600
         );
     }
+    let start = std::sync::Barrier::new(6);
     let saved = std::thread::scope(|scope| {
-        let tasks: Vec<_> = (0..6).map(|_| scope.spawn(|| take(dir).unwrap())).collect();
+        let tasks: Vec<_> = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    take(dir).unwrap()
+                })
+            })
+            .collect();
         tasks
             .into_iter()
             .flat_map(|t| t.join().unwrap())
