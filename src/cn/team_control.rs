@@ -13,6 +13,9 @@ use std::{
 const CHANGED: &str = "会话或终端已变更，请重新核对 / Session or terminal changed";
 static TRANSITION: Mutex<()> = Mutex::new(());
 
+#[path = "converted.rs"]
+mod converted;
+
 #[path = "team_mode.rs"]
 pub(super) mod mode;
 #[path = "team_batch.rs"]
@@ -30,7 +33,7 @@ fn list(core: &Core, labels: Value) -> Result<Vec<Value>, String> {
         .ok_or(CHANGED.to_string())
 }
 
-fn stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
+fn verify_stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
     if t.task != "@team"
         || t.bound
         || !is_local_terminal(&t.terminal)
@@ -58,6 +61,11 @@ fn stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
             return Err(CHANGED.into());
         }
     }
+    Ok(())
+}
+
+fn stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
+    verify_stop(core, t, expected)?;
     kill_and_wait(core, &t.terminal)
 }
 
@@ -427,6 +435,9 @@ fn action_locked(req: Value, core: &Core) -> Result<Value, String> {
         return shell(core, &req);
     }
     if op == "team_delete" {
+        if req["release"]["convert"] == true {
+            return convert(rt, core, &req);
+        }
         return rt.delete_releasing_roles(req, |t, status| stop(core, t, status));
     }
     let mut stopped = false;
@@ -466,6 +477,76 @@ fn action_locked(req: Value, core: &Core) -> Result<Value, String> {
         if let Err(e) = settle() {
             result["warning"] = json!(e);
         }
+    }
+    Ok(result)
+}
+
+fn convert(rt: &herdr_cn_runtime::Runtime, core: &Core, req: &Value) -> Result<Value, String> {
+    let current = || {
+        if adapter::connection().is_ok_and(|c| std::ptr::eq(c.as_ref(), core)) {
+            Ok(())
+        } else {
+            Err(CHANGED.to_string())
+        }
+    };
+    let mut adopted = Vec::new();
+    let result = rt.delete_converting_roles(
+        req.clone(),
+        |roles, inherited| {
+            current()?;
+            let plan = converted::adopt(core, req, inherited, None)?;
+            let mut prepared = Vec::new();
+            for (t, status) in roles {
+                verify_stop(core, t, status)?;
+                prepared.push(adapter::converted_launch::prepare(
+                    core, t, req["space"].as_str().ok_or(CHANGED)?,
+                )?);
+            }
+            current()?;
+            Ok((prepared, plan))
+        },
+        |t, status| {
+            current()?;
+            adapter::converted_launch::verify_history(core, t)?;
+            verify_stop(core, t, status)?;
+            current()?;
+            kill_and_wait(core, &t.terminal)
+        },
+        |(mut prepared, plan), inherited| {
+            let mut addresses = Vec::new();
+            for item in &mut prepared {
+                current()?;
+                addresses.push(item.launch(core)?);
+            }
+            // Start all verified resumes once. Poll only read-only receipts,
+            // bounded for the whole roster, then adopt the retained terminals.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                current()?;
+                let mut ready = true;
+                for (item, addr) in prepared.iter().zip(&addresses) {
+                    ready &= item.verified(core, addr)?;
+                }
+                if ready { break; }
+                if std::time::Instant::now() >= deadline {
+                    return Err(CHANGED.into());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            current()?;
+            adopted = converted::adopt(core, req, inherited, Some(&plan))?;
+            current()?;
+            Ok(addresses)
+        },
+    ).map_err(|e| if e.starts_with("[CN_HISTORY]") {
+        "[CN_HISTORY] 未确认原生会话历史 / Original conversation not verified"
+    } else if e.starts_with("[CN_PREFLIGHT]") {
+        "[CN_PREFLIGHT] 请核对角色状态与启动参数 / Check role state and options"
+    } else {
+        "[CN_PARTIAL] 请核对角色和普通标签，勿重复执行 / Check roles and ordinary tabs before retrying"
+    })?;
+    if current().is_ok() {
+        converted::clean(core, req, &adopted);
     }
     Ok(result)
 }

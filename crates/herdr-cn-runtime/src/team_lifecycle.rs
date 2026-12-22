@@ -276,7 +276,7 @@ pub(crate) fn prepare_force_close(db: &Connection, req: &Value) -> Result<Value>
     Ok(json!({"id":m.id,"stopping":"closing"}))
 }
 
-fn complete(db: &mut Connection, req: &Value, stopping: &str, ok: bool) -> Result<Value> {
+pub(crate) fn complete(db: &mut Connection, req: &Value, stopping: &str, ok: bool) -> Result<Value> {
     let tx = db.transaction()?;
     let status = match (ok, stopping) {
         (false, _) => "disconnected",

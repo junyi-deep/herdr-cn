@@ -2,7 +2,6 @@ import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { row, column, text, label, button, field, fields, release, time, actions, stateColor } from "./controls.js";
 import { avatar } from "./avatars.js";
-import { roleUpdateCard, validRoleUpdate } from "./role-update.js";
 
 function belongs(view,card) {
   const {team,conversations,interactions} = view.data;
@@ -46,14 +45,7 @@ export const interactions = {
     if (!belongs(this,card)) return;
     const request={op:card.live?"team_respond":"team_answer",...this.scope,id:this.current,
       member:card.member,owner:card.owner,request:card.id};
-    if (card.kind==="role_update") {
-      // A button left over from a previous snapshot cannot decide a new
-      // proposal, even if its submitting member is still connected.
-      if (!this.data.interactions.includes(card) || !validRoleUpdate(this.data.team,card) ||
-          !["allow","deny"].includes(decision)) return;
-      request.kind="role_update";
-      request.decision=decision;
-    } else if (card.kind==="approval") {
+    if (card.kind==="approval") {
       if (!card.live || !["allow","deny"].includes(decision)) return;
       request.decision=decision;
     } else {
@@ -65,11 +57,6 @@ export const interactions = {
       forget(this,card.id);
       this.sent=true;
       this.offset=0;
-      if (card.kind==="role_update") {
-        this.data.interactions=this.data.interactions.filter(c=>c!==card);
-        this.notice=this.t.en?"Role change decision submitted.":"已提交角色修改决定。";
-        return;
-      }
       if(card.live) this.notice=this.t.en?"Response submitted. Check the outcome in the terminal.":"已提交，执行结果请在原终端核对。";
     });
   },
@@ -124,7 +111,7 @@ export const interactions = {
   interactionCards(t) {
     const {conversations=[],interactions=[],team}=this.data, en=t.en;
     const cards=interactions.filter(c=>conversations.some(r=>r.member===c.member && r.owner===c.owner)
-      && (c.kind==="question" || (c.kind==="approval" && c.live) || validRoleUpdate(team,c)));
+      && (c.kind==="question" || (c.kind==="approval" && c.live)));
     for (const key of this.answerDrafts?.keys() || [])
       if(!cards.some(c=>c.id===key)) forget(this,key);
     const native=conversations.filter(r=>["waiting_permission","waiting_input","blocked","waiting_auth","waiting_startup"].includes(r.status)
@@ -158,15 +145,13 @@ export const interactions = {
           :"若审批只在 Codex 终端出现，可在 /hooks 中核对小队钩子。")))))
       .children(cards.map(card=>{
         const r=this.role(card.member);
-        const approval=card.kind==="approval", change=card.kind==="role_update";
+        const approval=card.kind==="approval";
         const color=approval?t.blocked:t.accent;
-        const heading=approval?(en?"Permission required":"请求授权"):
-          change?(en?"Proposed role changes":"提议修改角色"):(en?"Question":"需要你回答");
+        const heading=approval?(en?"Permission required":"请求授权"):(en?"Question":"需要你回答");
         return column().gap(12).rounded(12).p(this.compactChat?12:16)
           .border_1().border_color(approval?color.slice(0,7)+"55":t.border).bg(t.surface)
           .child(header(r,heading,color,card).pb(10).border_b(1).border_color(t.border))
-          .when(change,el=>el.child(roleUpdateCard(this,t,card)))
-          .when(card.kind==="question",el=>el.child(this.questionCard(t,card)))
+          .when(!approval,el=>el.child(this.questionCard(t,card)))
           .when(approval,el=>el
             .child(column().gap(6)
               .child(text(card.tool,t.foreground,13).font_semibold().whitespace_normal())

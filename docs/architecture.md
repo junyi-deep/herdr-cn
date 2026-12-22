@@ -116,4 +116,10 @@ CLI 原生交互由[钩子](../crates/herdr-cn-runtime/src/hooks.rs)处理。它
 
 [协作开关](../crates/herdr-cn-runtime/src/team_mode.rs) 将暂停状态与分屏关联保存在第 3 版数据库中。窗口按当前工作区、小队、终端和布局核实关联后才恢复。保留模式沿用原生终端，不发送输入。退出模式和[批量上下线](../src/cn/team_batch.rs)均按已确认的角色核对路由，失败后只报告逐项结果。启动参数由[参数校验](../crates/herdr-cn-runtime/src/launch_args.rs)和[本地配置读取](../src/cn/role_settings.rs)处理。已启动的角色只有在用户确认且历史可恢复时才按新参数重启。
 
-角色工具通过[本机交互桥](../crates/herdr-cn-runtime/src/bridge.rs)与运行时通信。[角色资料投影](../crates/herdr-cn-runtime/src/role_tools.rs)核对发起者当前路由、权限和小队状态。修改请求临时保存在内存中，确认时重新比较目标路由、修订及字段，写入小队快照和对应会话记录。断线、超时及过期请求均不重放。退出加载小队工具的 CLI 进程会同时卸载这次启动的 MCP 和 Hook。历史保存的工具调用文字不授予访问权限。
+角色工具通过[本机交互桥](../crates/herdr-cn-runtime/src/bridge.rs)与运行时通信。[角色资料投影](../crates/herdr-cn-runtime/src/role_tools.rs)核对发起者当前路由、权限和小队状态。角色可直接修改同队成员的显示名、角色描述和提示词。事务复核目标修订和字段，写入小队快照及对应会话记录。过期或跨队请求被拒绝，断线后不重放。退出加载小队工具的 CLI 进程会同时卸载这次启动的 MCP 和 Hook。历史保存的工具调用文字不授予访问权限。
+
+[删除并转为普通会话](../crates/herdr-cn-runtime/src/team_conversion.rs)先核对全部角色和本地历史。宿主以普通 CLI 恢复原对话并检查身份，在原工作区接入普通标签后再提交删除。继承模式沿用原终端。小队功能关闭时选择保留分屏则维持原进程，运行时暂停派发。
+
+### 普通会话恢复
+
+宿主在正常退出和应用内升级前通过 [ordinary](../src/cn/ordinary.rs) 保存本地非小队终端的身份、目录和[已识别的 CLI 参数](../src/cn/ordinary_args.rs)。[一次性文件](../src/cn/ordinary_store.rs) 只供本机当前用户使用，不保存终端输入、环境、提示词或 shell 命令。重开时原子领取，优先保留原进程。若登录 shell 已替代原进程，则复核 Core、标签、终端创建时间、工作区、分屏、会话历史和占用情况。核实后按参数数组启动，以布局版本为条件只更新对应叶节点。占位 shell 清除归属标签和 keep 标记，沿用原生停放逻辑，未强杀。外部调用结果不明时不再尝试。恢复路径不创建小队记录，也不触发派发。

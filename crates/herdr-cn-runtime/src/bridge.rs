@@ -152,11 +152,6 @@ impl Pending {
 }
 
 fn bind(s: &Store, data: &Value) -> Result<()> {
-    if data.get("role_tool").is_some() {
-        return roles::proposal(s, data)
-            .map(|_| ())
-            .map_err(|_| anyhow::anyhow!(EXPIRED));
-    }
     ensure!(!s.updating && !s.switching, "{EXPIRED}");
     crate::team_mode::active(&s.db, required(data, "team")?)?;
     let owner = required(data, "owner")?;
@@ -174,9 +169,9 @@ fn bind(s: &Store, data: &Value) -> Result<()> {
     Ok(())
 }
 
-fn card(data: &Value) -> Result<Value> {
+fn card(data: &Value, ttl: Duration) -> Result<Value> {
     let input = &data["card"];
-    let result = match required(input, "kind")? {
+    let mut result = match required(input, "kind")? {
         "approval" => {
             ensure!(
                 input.get("option_labels").is_none() && input.get("questions").is_none(),
@@ -193,6 +188,11 @@ fn card(data: &Value) -> Result<Value> {
         }
         _ => anyhow::bail!("Unknown interaction"),
     };
+    result["id"] = json!(id());
+    result["owner"] = data["owner"].clone();
+    result["member"] = data["member"].clone();
+    result["live"] = json!(true);
+    result["expires"] = json!(now() + ttl.as_secs() as i64);
     Ok(result)
 }
 
@@ -206,7 +206,7 @@ pub fn snapshot(s: &Store, out: &mut Value) {
                     && p.until > Instant::now()
                     && bind(s, &p.request).is_ok()
             }) {
-                role["status"] = json!(if wait.card["kind"] != "question" {
+                role["status"] = json!(if wait.card["kind"] == "approval" {
                     "waiting_permission"
                 } else {
                     "waiting_input"
@@ -246,32 +246,7 @@ pub fn respond(s: &mut Store, req: &Value) -> Result<Value> {
         req.get("option_labels").is_none(),
         "Unexpected option metadata"
     );
-    let role_update = p.card["kind"] == "role_update";
-    ensure!(
-        role_update == (req["kind"] == "role_update"),
-        "Unexpected interaction kind"
-    );
-    if role_update {
-        ensure!(
-            roles::allowed(
-                req,
-                &[
-                    "op",
-                    "operation_id",
-                    "id",
-                    "space",
-                    "project",
-                    "owner",
-                    "member",
-                    "kind",
-                    "request",
-                    "decision"
-                ]
-            ),
-            "Unexpected decision fields"
-        );
-    }
-    let res = if role_update || p.card["kind"] == "approval" {
+    let res = if p.card["kind"] == "approval" {
         ensure!(
             matches!(req["decision"].as_str(), Some("allow" | "deny"))
                 && req.get("answers").is_none(),
@@ -323,33 +298,6 @@ fn client_waiting(socket: &TcpStream) -> bool {
     matches!(socket.peek(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
 }
 
-fn apply_decision(
-    socket: &TcpStream,
-    shared: &Shared,
-    until: Instant,
-    proposal: &Value,
-    reply: &Value,
-) -> Result<Value> {
-    if reply["decision"] != "allow" {
-        return Ok(json!({"role_error":"User declined the proposed role update."}));
-    }
-    // Approval never survives a disconnected caller or a stale binding.
-    let mut guard = shared.lock().map_err(anyhow::Error::msg)?;
-    ensure!(
-        Instant::now() < until && !shared.stop.load(Ordering::Acquire) && client_waiting(socket),
-        "{EXPIRED}"
-    );
-    match roles::apply(guard.as_mut().context(EXPIRED)?, proposal) {
-        Ok(result) => {
-            shared.changed();
-            Ok(result)
-        }
-        Err(_) => Ok(
-            json!({"role_error":"Role or session changed. Read the current role before trying again."}),
-        ),
-    }
-}
-
 fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<()> {
     // WinSock propagates the listener's nonblocking mode to accepted streams.
     // The two frames may arrive in separate packets, even on loopback.
@@ -364,45 +312,35 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
         .checked_sub(Duration::from_millis(350))
         .context(EXPIRED)?;
     let until = Instant::now() + ttl;
-    if request["role_tool"] == "list_roles" {
+    // Role tools never enter the native hook queue. Serialize updates with other
+    // store operations and release the lock before writing back to the sidecar.
+    if request.get("role_tool").is_some() {
+        socket.set_nonblocking(true)?;
         let result = {
-            let guard = shared.lock().map_err(anyhow::Error::msg)?;
-            roles::list(guard.as_ref().context(EXPIRED)?, &request)
+            let mut guard = shared.lock().map_err(anyhow::Error::msg)?;
+            ensure!(
+                Instant::now() < until
+                    && !shared.stop.load(Ordering::Acquire)
+                    && client_waiting(&socket),
+                "{EXPIRED}"
+            );
+            let s = guard.as_mut().context(EXPIRED)?;
+            match request["role_tool"].as_str() {
+                Some("list_roles") => roles::list(s, &request),
+                Some("update_role") => roles::apply(s, &request).inspect(|_| shared.changed()),
+                _ => anyhow::bail!("Unknown role tool"),
+            }
         };
-        let reply = result.unwrap_or_else(
-            |_| json!({"role_error":"Check the current team, role ID and session."}),
-        );
+        let reply = result.unwrap_or_else(|_| json!({"role_error":"Check the current team, session, role ID, revision and fields. Read list_roles again before retrying."}));
+        socket.set_nonblocking(false)?;
         return send_limited(&mut socket, &reply, MAX_PROFILES);
     }
-    let update = request.get("role_tool").is_some();
-    let mut card = if update {
-        let result = {
-            let guard = shared.lock().map_err(anyhow::Error::msg)?;
-            roles::proposal(guard.as_ref().context(EXPIRED)?, &request)
-        };
-        let Ok(proposal) = result else {
-            return send(
-                &mut socket,
-                &json!({"role_error":"Check the current role, revision and proposed changes."}),
-            );
-        };
-        proposal
-    } else {
-        card(&request)?
-    };
-    let id = json!(id());
-    card["id"] = id.clone();
-    card["owner"] = request["owner"].clone();
-    card["member"] = request["member"].clone();
-    card["live"] = json!(true);
-    card["expires"] = json!(now() + ttl.as_secs() as i64);
+    let card = card(&request, ttl)?;
+    let id = card["id"].clone();
     // Older helpers submit display strings alone. Only a native Claude
     // question may attach label metadata to its own transient request.
-    let option_labels: Option<Vec<Vec<String>>> = if update {
-        None
-    } else {
-        serde_json::from_value(request["card"]["option_labels"].take())?
-    };
+    let option_labels: Option<Vec<Vec<String>>> =
+        serde_json::from_value(request["card"]["option_labels"].take())?;
     if let Some(labels) = &option_labels {
         ensure!(request["agent"] == "claude" && card["kind"] == "question");
         let rows = card["questions"].as_array().context("Missing questions")?;
@@ -421,10 +359,7 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
             }
         }
     }
-    if !update {
-        request["card"] = Value::Null;
-    }
-    let proposal = update.then(|| request.clone());
+    request["card"] = Value::Null;
     let (output, rx) = mpsc::channel();
     {
         let mut guard = shared.lock().map_err(anyhow::Error::msg)?;
@@ -433,7 +368,7 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
         ensure!(
             s.waiting.len() < 64
                 && !s.waiting.iter().any(|p| p.card["owner"] == card["owner"]
-                    && (update || p.request["session"] != request["session"])),
+                    && p.request["session"] != request["session"]),
             "Invalid concurrency"
         );
         socket.set_nonblocking(true)?;
@@ -452,13 +387,10 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
             break;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(mut reply) => {
+            Ok(reply) => {
                 if Instant::now() < until {
-                    if let Some(proposal) = &proposal {
-                        reply = apply_decision(&socket, shared, until, proposal, &reply)?;
-                    }
                     socket.set_nonblocking(false)?;
-                    send_limited(&mut socket, &reply, if update { MAX_PROFILES } else { MAX })?;
+                    send(&mut socket, &reply)?;
                 }
                 return Ok(());
             }

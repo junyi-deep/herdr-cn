@@ -104,6 +104,32 @@ fn protected<'a>(agent: &str, args: &'a [String]) -> Result<Vec<&'a str>> {
     Ok(rest)
 }
 
+impl Member {
+    /// Reuse only the documented interactive options when leaving a team.
+    /// A profile name may be retained, but never CLI hooks, arbitrary config
+    /// injection, approval switches, session selectors or a replacement title.
+    pub fn ordinary_resume_args(&self) -> Result<Vec<String>, String> {
+        let mut args = Vec::new();
+        let mut tokens = self.args.iter();
+        while let Some(token) = tokens.next() {
+            if self.agent == "claude" {
+                if matches!(token.as_str(), "--name" | "-n") {
+                    tokens.next().filter(|v| !v.starts_with('-')).ok_or(INVALID)?;
+                    continue;
+                }
+                if token.starts_with("--name=") || token.starts_with("-n=") {
+                    continue;
+                }
+            }
+            args.push(token.clone());
+        }
+        if !protected(&self.agent, &args).is_ok_and(|rest| rest.is_empty()) {
+            return Err(INVALID.into());
+        }
+        Ok(args)
+    }
+}
+
 fn override_member(member: &mut Member, change: &Value) -> Result<()> {
     let args: Vec<String> =
         serde_json::from_value(change["args"].clone()).map_err(|_| anyhow::anyhow!(INVALID))?;

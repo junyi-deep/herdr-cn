@@ -1,6 +1,9 @@
 //! App-owned bridge. A mod subscribes through the same invalidation path as
 //! spaces and panes. Neither the database nor the dispatcher lives in a view.
 mod adapter;
+pub(crate) mod ordinary;
+mod ordinary_args;
+mod ordinary_store;
 pub(crate) mod team_control;
 mod sources;
 pub mod import;
@@ -217,10 +220,13 @@ pub fn replace_core(core: Arc<Core>) {
     changed();
 }
 pub fn start(core: Arc<Core>) -> bool {
-    replace_core(core);
+    replace_core(core.clone());
     language::activate();
     match RUNTIME.get_or_init(|| Runtime::start_teams(mods::app_dir(), adapter::Local)) {
-        Ok(_) => true,
+        Ok(_) => {
+            ordinary::restore(&core);
+            true
+        }
         Err(e) => {
             tracing::error!("Mission database: {e}");
             false
@@ -368,6 +374,9 @@ pub fn stop_dispatch() {
     STOPPING.store(true, Ordering::Release);
     if let Ok(r) = runtime() {
         r.freeze();
+        if let Some(core) = CORE.read().unwrap().clone() {
+            ordinary::save(&core);
+        }
     }
 }
 pub fn shutdown() {

@@ -43,6 +43,14 @@ impl AppWindow {
     }
 
     pub(in crate::window) fn poll_cn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::cn::ordinary::take_warning() {
+            let (title, body) = if crate::cn::chinese() {
+                ("会话恢复", "部分普通会话未能确认恢复，请检查原分屏和工作区标签。")
+            } else {
+                ("Session recovery", "Some sessions could not be verified. Check their panes and workspace tabs.")
+            };
+            self.layout_notice(title, body, window, cx);
+        }
         let revision = crate::cn::revision();
         if revision != self.teams.revision {
             self.teams.revision = revision;

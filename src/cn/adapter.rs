@@ -19,6 +19,8 @@ use uuid::Uuid;
 mod role_settings;
 #[path = "codex_session.rs"]
 pub(super) mod codex_session;
+#[path = "converted_launch.rs"]
+pub(super) mod converted_launch;
 
 pub struct Local;
 

@@ -151,6 +151,21 @@ fn exchange(calls: &[Value]) -> (Vec<Value>, Vec<Value>) {
     assert_eq!(tools[2]["name"], "list_roles");
     assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[3]["name"], "update_role");
+    assert!(
+        tools[3]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Directly update")
+    );
+    assert_eq!(tools[3]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools[3]["annotations"]["destructiveHint"], true);
+    assert_eq!(
+        tools[3]["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        5
+    );
     assert_eq!(
         tools[3]["inputSchema"]["required"],
         json!(["member", "revision"])

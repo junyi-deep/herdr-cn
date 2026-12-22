@@ -14,7 +14,7 @@ use std::{
     sync::LazyLock,
 };
 
-pub(super) fn allowed(v: &Value, names: &[&str]) -> bool {
+fn allowed(v: &Value, names: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|obj| obj.keys().all(|k| names.contains(&k.as_str())))
 }
@@ -132,8 +132,11 @@ pub(super) fn list(s: &Store, req: &Value) -> Result<Value> {
 
 const EDITABLE: &[&str] = &["display_name", "role", "prompt"];
 
-pub(super) fn proposal(s: &Store, req: &Value) -> Result<Value> {
+// The store lock covers the live route check and the entire read-modify-write.
+// Copy only editable fields into an ordinary team_edit command.
+pub(super) fn apply(s: &mut Store, req: &Value) -> Result<Value> {
     let m = caller(s, req)?;
+    ensure!(!super::pending(s, &req["owner"]));
     let args = &req["arguments"];
     ensure!(
         req["role_tool"] == "update_role"
@@ -143,10 +146,12 @@ pub(super) fn proposal(s: &Store, req: &Value) -> Result<Value> {
             )
     );
     let member = field(args, "member");
-    let target = teams::current(&s.db, &m, member)?;
+    let tx = s.db.transaction()?;
+    let target = teams::current(&tx, &m, member)?;
     ensure!(args["revision"] == revision(&target));
-    let mut before = json!({});
-    let mut after = json!({});
+    let mut change = json!({"op":"team_edit","id":m.id,"space":m.space,"project":m.project,
+        "expected_crew":m.crew,"owner":target.ownership,"member":member});
+    let mut fields = Vec::new();
     for &key in EDITABLE {
         let Some(value) = args.get(key) else { continue };
         let value = value
@@ -164,47 +169,21 @@ pub(super) fn proposal(s: &Store, req: &Value) -> Result<Value> {
         let next = if key == "prompt" { value } else { value.trim() };
         ensure!((key == "prompt" && next.is_empty()) || crate::questions::text_ok(next, limit * 4));
         if old != next {
-            before[key] = json!(old);
-            after[key] = json!(next);
+            fields.push(key);
+            change[key] = json!(next);
         }
     }
-    ensure!(after != json!({}));
-    Ok(
-        json!({"kind":"role_update","member":req["member"],"owner":req["owner"],
-              "target":member,"before":before,"after":after}),
-    )
-}
-
-// Recompute the exact proposal under the store lock. Never take a profile
-// patch, permissions or launch settings from the approval response.
-pub(super) fn apply(s: &mut Store, req: &Value) -> Result<Value> {
-    let proposal = proposal(s, req)?;
-    let tx = s.db.transaction()?;
-    let m = load(&tx, field(req, "team"))?;
-    let member = field(&proposal, "target");
-    let target = teams::current(&tx, &m, member)?;
-    let mut change = json!({"op":"team_edit","id":m.id,"space":m.space,"project":m.project,
-        "expected_crew":m.crew,"owner":target.ownership,"member":member});
-    for &key in EDITABLE {
-        if let Some(value) = proposal["after"].get(key) {
-            change[key] = value.clone();
-        }
-    }
+    ensure!(!fields.is_empty());
     ensure!(teams::mutate(&tx, &change)?["replaced"] == false);
     let actor = field(req, "member");
-    let description = EDITABLE
-        .iter()
-        .filter(|&&k| proposal["after"].get(k).is_some())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let description = fields.join(", ");
     crate::store::event(
         &tx,
         &m.id,
         crate::store::TEAM_NOTE,
         "",
         &format!(
-            "@{actor} 经确认更新了 @{member} 的角色资料（{description}） / @{actor} updated @{member} with approval ({description})"
+            "@{actor} 通过 MCP 更新了 @{member} 的角色资料（{description}） / @{actor} updated @{member} via MCP ({description})"
         ),
         false,
     )?;

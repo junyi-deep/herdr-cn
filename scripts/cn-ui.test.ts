@@ -106,6 +106,9 @@ function bridge(req:any) {
     return data.slow && !req.ticket ? {ticket:"lookup"} :
       {sources:data.sources ?? [],truncated:!!data.truncated};
     case "teams": return {teams:data.teams ?? []};
+    case "team_delete":
+      if (failure) throw Error(failure);
+      return structuredClone(data.deleteResult ?? {id:"m1"});
     case "templates":case "team_snapshot": return structuredClone(data);
     case "team_edit": if(failure) throw Error(failure);return {id:"m1",replaced:!!req.confirm_replace};
     case "team_permission": if(failure) throw Error(failure);return {id:"m1",permission:req.permission,
@@ -348,64 +351,6 @@ test("only a live request can show approval controls and a changed route revokes
   expect(sent("team_respond")).toHaveLength(1);
 });
 
-function roleChange() {
-  team();
-  const original={display_name:"原审阅者",role:"Reviewer",prompt:"原始提示词\n请先检查。"};
-  data.team.crew=structuredClone(crew);
-  Object.assign(data.team.crew.members[1],original);
-  const card={kind:"role_update",member:"dev",owner:"dev-route",target:"qa",id:"edit-1",live:true,
-    expires:Math.floor(Date.now()/1000)+120,before:original,
-    after:{display_name:"审阅者",role:"审计",prompt:"核对".repeat(500)+"\n结束"}};
-  data.interactions=[card];
-  return card;
-}
-
-test("MCP role changes show the complete original and proposed values and bind one decision to the proposer",()=>{
-  const card=roleChange();
-  for (const width of [280,810]) {
-    draw().sizes.get("cn-root")!({width},cx);
-    const {labels,buttons}=draw();
-    for (const value of [...Object.values(card.before),...Object.values(card.after)]) expect(labels).toContain(value);
-    expect(labels.join(" ")).toContain("@dev");
-    expect(labels.join(" ")).toContain("@qa");
-    for (const name of ["cn-allow-edit-1","cn-answer-edit-1"]) expect(buttons.has(name)).toBeFalse();
-  }
-  expect(sent("team_respond")).toHaveLength(0);
-  const ui=draw(), apply=ui.buttons.get("cn-role-apply-edit-1")!;
-  apply({},cx);apply({},cx);ui.buttons.get("cn-role-deny-edit-1")!({},cx);
-  const replies=sent("team_respond");
-  expect(replies).toHaveLength(1);
-  expect(replies[0]).toEqual({op:"team_respond",...scope,id:"m1",member:"dev",owner:"dev-route",
-    request:"edit-1",kind:"role_update",decision:"allow",operation_id:expect.any(String)});
-  expect(sent("team_edit")).toHaveLength(0);
-  expect(sent("team_permission")).toHaveLength(0);
-});
-
-test("MCP role changes show only proposed fields and support a single explicit denial",()=>{
-  const card=roleChange();
-  data.interactions=[{...card,before:{prompt:card.before.prompt},after:{prompt:""}}];
-  const {labels}=draw();
-  expect(labels).toContain("清空");
-  expect(labels).not.toContain(card.after.role);
-  expect(labels).not.toContain(card.before.role);
-  click("role-deny-edit-1");
-  expect(sent("team_respond")[0]).toMatchObject({kind:"role_update",decision:"deny",request:"edit-1"});
-});
-
-test("MCP role decisions expire on changed targets, changed proposals, switched teams or stale routes",()=>{
-  for (const invalidate of [()=>data.interactions=[],()=>data.conversations[0].owner="new-route",
-    ()=>data.team.crew.members[1].prompt="edited by user",()=>data.interactions[0].after.prompt="changed",
-    ()=>views[0].active=false,()=>views[0].terminal="t7"]) {
-    roleChange();const apply=draw().buttons.get("cn-role-apply-edit-1")!;
-    invalidate();revision++;draw();apply({},cx);
-  }
-  const card=roleChange();
-  data.interactions=[{...card,id:"no-live",live:false},{...card,id:"expired",expires:1},
-    {...card,id:"wrong",target:"missing"},{...card,id:"bad",after:{...card.after,permission:"full"}}];
-  expect([...draw().buttons.keys()].some(key=>key.startsWith("cn-role-apply-"))).toBeFalse();
-  expect(sent("team_respond")).toHaveLength(0);
-});
-
 test("question cards combine multiple options with a custom answer and preserve a chat draft",()=>{
   team();
   data.interactions=[{id:"q",member:"dev",owner:"dev-route",kind:"question",
@@ -619,6 +564,109 @@ test("delete requires stopping roles with team tools and never silently includes
   data.teams=[{...team,tool_owners:undefined}];
   open();
   expect(Array.from(draw().buttons.keys())).toEqual(["team-delete-cancel"]);
+});
+
+function reviewConversion() {
+  const tool={owner:"one",member:"dev",status:"unreported",terminal:"t1"};
+  const inherited={owner:"two",member:"qa",status:"working",terminal:"t2"};
+  const offline={owner:"three",member:"docs",status:"exited",terminal:""};
+  const team={...scope,id:"m1",name:"测试组",roles:[tool,inherited,offline],tool_owners:["one"]};
+  data.teams=[team];
+  const open=()=>{
+    const dialog=new DeleteTeam({overlay:"o",deleteTeam:{...scope,id:team.id,name:team.name}},cx);
+    view={render:()=>dialog.render(colors)};
+    return draw();
+  };
+  const preview=()=>{
+    open().buttons.get("team-delete-convert")!({},cx);
+    return draw();
+  };
+  return {team,tool,inherited,offline,open,preview};
+}
+
+test("conversion previews the affected terminals and only confirms the reviewed team tool owners",()=>{
+  const {team,tool,inherited,offline,preview}=reviewConversion();
+  const review=preview();
+  for (const text of ["saved CLI history","unsent","@dev","t1","@qa","t2","Verified idle"])
+    expect(review.labels.join(" ")).toContain(text);
+  expect(review.labels.join(" ")).not.toContain("@docs");
+  expect(review.buttons.has("team-delete-tools")).toBeFalse();
+  expect(sent("team_delete")).toHaveLength(0);
+  data.deleteResult={id:"m1",converted:[{member:"dev",terminal:"t7"}]};
+  const confirm=review.buttons.get("team-delete-convert-confirm")!;
+  confirm({},cx);confirm({},cx);
+  expect(sent("team_delete")).toEqual([{op:"team_delete",...scope,id:team.id,operation_id:"team-delete-m1",
+    release:{name:team.name,roles:[tool,inherited,offline],confirm_idle:true,tool_owners:["one"],tools_only:true,convert:true}}]);
+  expect(sent("closeOverlay")).toHaveLength(1);
+  expect(sent("terminal.kill")).toHaveLength(0);
+  expect(sent("tab.new")).toHaveLength(0);
+});
+
+test("conversion refuses stale confirmations, cancelled reviews, missing owners and busy team tools",()=>{
+  const {team,tool,open,preview}=reviewConversion();
+  const cancelled=preview();
+  cancelled.buttons.get("team-delete-cancel")!({},cx);
+  cancelled.buttons.get("team-delete-convert-confirm")!({},cx);
+  const initial=open();
+  initial.buttons.get("team-delete-convert")!({},cx);
+  initial.buttons.get("team-delete-tools")!({},cx);
+  const review=draw();
+  review.buttons.get("team-delete-back")!({},cx);
+  review.buttons.get("team-delete-convert-confirm")!({},cx);
+  expect(draw().buttons.has("team-delete-tools")).toBeTrue();
+  const changed=preview().buttons.get("team-delete-convert-confirm")!;
+  tool.terminal="t5";
+  changed({},cx);
+  const moved=preview().buttons.get("team-delete-convert-confirm")!;
+  workspaces[0].folder="/elsewhere";
+  moved({},cx);
+  workspaces[0].folder=scope.project;
+  const stale=preview().buttons.get("team-delete-convert-confirm")!;
+  team.tool_owners=[];
+  stale({},cx);
+  expect(open().buttons.has("team-delete-convert")).toBeFalse();
+  team.tool_owners=["one"];
+  for (const status of ["working","uncertain","waiting_permission","disconnected","offline"]) {
+    tool.status=status;
+    expect(open().buttons.has("team-delete-convert")).toBeFalse();
+  }
+  expect(sent("team_delete")).toHaveLength(0);
+});
+
+test("conversion distinguishes a missing history from a partial stop and hides host details",()=>{
+  const {preview}=reviewConversion();
+  for (const [code,notice] of [["[CN_HISTORY]","original session’s saved CLI history"],
+    ["[CN_PREFLIGHT]","role status and CLI settings"],["[CN_PARTIAL] [CN_HISTORY]","regular tabs"]]) {
+    failure="Host error "+code+" private location";
+    preview().buttons.get("team-delete-convert-confirm")!({},cx);
+    const {labels,buttons}=draw();
+    expect(labels.join(" ")).toContain(notice);
+    expect(labels.join(" ")).not.toContain("private location");
+    expect([...buttons.keys()]).toEqual(["team-delete-cancel"]);
+  }
+});
+
+test("conversion handles partial or uncertain results without repeating stops or falling back to deletion",()=>{
+  const {team,tool,preview}=reviewConversion();
+  tool.status="idle";
+  team.roles=[tool,{owner:"second",member:"audit",status:"done",terminal:"t3"}];
+  team.tool_owners=["one","second"];
+  for (const result of [null,[],[{member:"dev",terminal:"t8"}],
+    [{member:"dev",terminal:"t8"},{member:"audit",terminal:"t8"}],
+    [{member:"dev",terminal:"t8"},{member:"other",terminal:"t9"}]]) {
+    failure=result?"":"unexpected private location";
+    data.deleteResult={id:team.id,converted:result};
+    const count=sent("team_delete").length;
+    const confirm=preview().buttons.get("team-delete-convert-confirm")!;
+    confirm({},cx);confirm({},cx);
+    expect(sent("team_delete")).toHaveLength(count+1);
+    const failed=draw();
+    expect(failed.labels.join(" ")).toContain("regular tabs");
+    expect(failed.labels.join(" ")).not.toContain("private location");
+    expect([...failed.buttons.keys()]).toEqual(["team-delete-cancel"]);
+  }
+  expect(sent("closeOverlay")).toHaveLength(0);
+  expect(sent("team_delete").every(req=>req.release.convert && req.release.tools_only && !req.release.confirm_idle)).toBeTrue();
 });
 
 test("proxy editor submits a masked credential only to the host and scrubs failed attempts",()=>{
@@ -1345,7 +1393,7 @@ test("both team types offer the same three permission levels and allow explicit 
     for (const level of ["inherit","collaboration","full"])
       expect(buttons.has("cn-permission-"+level)).toBeTrue();
     for (const caption of ["继承智能体","协作授权","完全授权"]) expect(labels).toContain(caption);
-    expect(labels.join(" ")).toContain("仅自动允许队内消息与回复");
+    expect(labels.join(" ")).toContain("直接修改本队角色名称、职责和提示词");
     click("permission-inherit");
     view.entry.name.ref.set_value("继承");
     view.entry.name.ref.listeners.get("submit")({},cx);
@@ -1369,7 +1417,7 @@ test("full access requires one explicit confirmation for the current team, even 
   expect(draw().buttons.has("cn-full-confirm")).toBeFalse();
   click("permission");click("permission-full");click("create");click("change");click("empty");
   expect(draw().buttons.has("cn-full-confirm")).toBeFalse();
-  expect(draw().labels.join(" ")).toContain("仅自动允许队内消息与回复");
+  expect(draw().labels.join(" ")).toContain("直接修改本队角色名称、职责和提示词");
   click("permission");click("permission-full");click("create");click("full-cancel");
   expect(sent("team_create")).toHaveLength(0);
   click("create");view.back();

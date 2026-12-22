@@ -228,7 +228,7 @@ fn cli_hooks_wait_for_a_single_matching_decision_and_return_only_to_their_caller
 }
 
 #[test]
-fn role_tools_use_the_live_sidecar_and_apply_only_the_reviewed_patch() {
+fn role_tools_apply_the_scoped_patch_immediately_without_a_hook() {
     use std::io::{BufRead, BufReader};
     let temp = TempDir::new().unwrap();
     let home = temp.path();
@@ -295,15 +295,6 @@ fn role_tools_use_the_live_sidecar_and_apply_only_the_reviewed_patch() {
     let edit = json!({"name":"update_role","arguments":{"revision":roles["roles"][0]["revision"],
         "member":"dev","display_name":"开发者","prompt":"new"}});
     send(3, "tools/call", edit.clone());
-    let pending = wait(|s| s["interactions"][0]["kind"] == "role_update");
-    let card = &pending["interactions"][0];
-    assert_eq!(card["before"]["prompt"], "old");
-    assert_eq!(card["after"]["prompt"], "new");
-    rt.request(
-        json!({"op":"team_respond","space":"s","project":home,"id":id,
-        "member":"dev","owner":owner,"request":card["id"],"kind":"role_update","decision":"allow"}),
-    )
-    .unwrap();
     let reply = read(3);
     assert_eq!(reply["isError"], false);
     let result: Value =
@@ -313,6 +304,17 @@ fn role_tools_use_the_live_sidecar_and_apply_only_the_reviewed_patch() {
     assert_eq!(result["role"]["display_name"], "开发者");
     assert_eq!(result["role"]["role"], "developer");
     assert_ne!(result["role"]["revision"], roles["roles"][0]["revision"]);
+    let snapshot = wait(|_| true);
+    assert_eq!(snapshot["interactions"], json!([]));
+    assert_eq!(snapshot["conversations"][0]["owner"], owner);
+    assert_eq!(snapshot["conversations"][0]["status"], "idle");
+    assert_eq!(snapshot["team"]["crew"]["members"][0]["prompt"], "new");
+    assert!(
+        snapshot["feed"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("MCP")
+    );
     send(4, "tools/call", edit);
     assert_eq!(read(4)["isError"], true);
     drop(input);

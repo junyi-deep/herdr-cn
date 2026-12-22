@@ -7,7 +7,7 @@ import { picker } from "./members.js";
 
 const levels = {
   inherit:["Inherit from agent","Use each CLI’s own permission settings.","shield","accent"],
-  collaboration:["Collaboration","Preapprove only this team’s MCP messaging tools. Each CLI still controls files, commands and folder trust.","shield-check","done"],
+  collaboration:["Collaboration","Roles can send team messages and directly edit this team’s role names, descriptions and prompts. Each CLI still controls files, commands and folder trust.","shield-check","done"],
   full:["Full access","New roles may run commands without approval. Codex also runs outside its sandbox. Organization policies still apply.","shield-alert","blocked"],
 };
 const actions = {

@@ -6,7 +6,7 @@ const zh = {
   "Join team": "加入小队", "Members": "成员", "Add member": "添加成员", "Remove member": "移除成员",
   "Team permissions": "小队权限", "Inherit from agent": "继承智能体", "Collaboration": "协作授权", "Full access": "完全授权",
   "Use each CLI’s own permission settings.": "沿用各智能体 CLI 的权限设置。",
-  "Preapprove only this team’s MCP messaging tools. Each CLI still controls files, commands and folder trust.": "仅自动允许队内消息与回复。文件、命令和目录信任沿用各 CLI 设置。",
+  "Roles can send team messages and directly edit this team’s role names, descriptions and prompts. Each CLI still controls files, commands and folder trust.": "角色可发送队内消息，直接修改本队角色名称、职责和提示词。文件、命令和目录信任沿用各 CLI 设置。",
   "New roles may run commands without approval. Codex also runs outside its sandbox. Organization policies still apply.": "新启动的角色可能无需审批即可执行命令，Codex 还会在沙盒外运行。仍受组织策略限制。",
   "New roles use this default. Retries keep the role’s permissions.": "新增角色使用此权限，重试沿用角色当前权限。",
   "New role permissions": "新角色权限",

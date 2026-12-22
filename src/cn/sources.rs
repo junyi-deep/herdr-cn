@@ -181,6 +181,29 @@ fn busy(records: &[Value], agent: &str, cwd: &Path, home: &Path) -> Busy {
     result
 }
 
+// During conversion the old role still owns this UUID. Do not stop that
+// process if another terminal already claims the session or is ambiguous.
+pub(super) fn exclusive_before_stop(
+    core: &Core,
+    t: &herdr_cn_runtime::Target,
+    cwd: &Path,
+    home: &Path,
+) -> Result<(), String> {
+    let changed = "会话占用已变化 / Session ownership changed";
+    let mut data = core.call_timeout("terminal.list", json!({}), Duration::from_secs(3))
+        .map_err(|_| changed)?;
+    let records = data["terminals"].as_array_mut().ok_or(changed)?;
+    let Some(i) = records.iter().position(|r| r["address"] == t.terminal
+        && r["state"] == "live" && r["labels"]["herdr-cn.route"] == t.ownership)
+        else { return Err(changed.into()) };
+    records.swap_remove(i);
+    let other = busy(records, &t.member.agent, cwd, home);
+    if other.unknown || other.ids.contains(&t.session) {
+        return Err(changed.into());
+    }
+    Ok(())
+}
+
 fn query_busy(
     core: &Core,
     agent: &str,

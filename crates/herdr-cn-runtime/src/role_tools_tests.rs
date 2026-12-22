@@ -104,72 +104,38 @@ fn stale_or_unprivileged_callers_cannot_read_the_roster() {
     assert!(list(&f, json!({})).is_err());
 }
 
-fn propose(f: &Fixture, args: Value, timeout: Duration) -> JoinHandle<anyhow::Result<Value>> {
-    let spool = f.spool();
-    let team = f.scope["id"].as_str().unwrap().to_owned();
-    let owner = f.owner.clone();
-    thread::spawn(move || role_tool(&spool, &team, &owner, MEMBER, "update_role", args, timeout))
-}
-
-fn decision(f: &Fixture, allow: bool) -> Value {
-    let mut req = f.request(true);
-    req["kind"] = json!("role_update");
-    req["decision"] = json!(if allow { "allow" } else { "deny" });
-    req["operation_id"] = json!(crate::model::id());
-    req
+fn update(f: &Fixture, args: Value) -> anyhow::Result<Value> {
+    role_tool(
+        &f.spool(),
+        f.scope["id"].as_str().unwrap(),
+        &f.owner,
+        MEMBER,
+        "update_role",
+        args,
+        LIMIT,
+    )
 }
 
 #[test]
-fn only_the_reviewed_patch_can_change_the_role_and_no_session_is_replaced() {
+fn edits_the_selected_role_immediately_and_keeps_all_session_bindings() {
     let mut f = Fixture::new();
     let initial = second(&f);
     let qa = list(&f, json!({"member":"qa"})).unwrap()["roles"][0].clone();
     let args = json!({"member":"qa","revision":qa["revision"],"display_name":"  小吴 ","prompt":"检查测试\n不要提交。"});
-    let task = propose(&f, args.clone(), LIMIT);
-    let approval = decision(&f, true);
-    let waiting = f.rt.request(f.scope.clone()).unwrap();
-    let card = &waiting["interactions"][0];
-    assert_eq!(card["kind"], "role_update");
-    assert_eq!(card["member"], MEMBER);
-    assert_eq!(card["target"], "qa");
-    assert_eq!(
-        card["before"],
-        json!({"display_name":"小文","prompt":"核对改动"})
-    );
-    assert_eq!(
-        card["after"],
-        json!({"display_name":"小吴","prompt":args["prompt"]})
-    );
-    assert_eq!(waiting["conversations"][0]["status"], "waiting_permission");
-    assert_eq!(waiting["team"], initial["team"]);
-    for (key, value) in [
-        ("kind", json!("approval")),
-        ("decision", json!("always")),
-        ("owner", initial["conversations"][1]["owner"].clone()),
-        ("member", json!("qa")),
-        ("id", json!(f.other)),
-        ("after", json!({"permission":"full"})),
-        ("target", json!(MEMBER)),
-    ] {
-        let mut fake = approval.clone();
-        fake[key] = value;
-        assert!(f.rt.request(fake).is_err());
-    }
-    let mut no_kind = approval.clone();
-    no_kind.as_object_mut().unwrap().remove("kind");
-    assert!(f.rt.request(no_kind).is_err());
-    assert!(propose(&f, args.clone(), LIMIT).join().unwrap().is_err());
-    f.rt.request(approval.clone()).unwrap();
-    let result = task.join().unwrap().unwrap();
+    let result = update(&f, args.clone()).unwrap();
     assert_eq!(result["updated"], true);
     assert_eq!(result["role"]["display_name"], "小吴");
     assert_eq!(result["role"]["prompt"], args["prompt"]);
     assert_eq!(result["role"]["role"], qa["role"]);
     assert_ne!(result["role"]["revision"], qa["revision"]);
-    assert!(f.rt.request(approval).is_err());
-    assert!(propose(&f, args, LIMIT).join().unwrap().is_err());
+    assert!(update(&f, args).is_err());
     let after = f.rt.request(f.scope.clone()).unwrap();
     assert_eq!(initial["conversations"], after["conversations"]);
+    assert_eq!(after["interactions"], json!([]));
+    assert_eq!(
+        after["feed"].as_array().unwrap().len(),
+        initial["feed"].as_array().unwrap().len() + 1
+    );
     let mut expected = initial["team"].clone();
     expected["crew"]["members"][1]["display_name"] = json!("小吴");
     expected["crew"]["members"][1]["prompt"] = result["role"]["prompt"].clone();
@@ -187,35 +153,56 @@ fn only_the_reviewed_patch_can_change_the_role_and_no_session_is_replaced() {
 }
 
 #[test]
-fn denial_and_timeout_discard_changes_and_never_replay_a_decision() {
+fn only_one_concurrent_writer_can_use_the_same_revision() {
     let f = Fixture::new();
     let profile = list(&f, json!({})).unwrap()["roles"][0].clone();
-    let patch = json!({"member":MEMBER,"revision":profile["revision"],"role":"产品"});
-    let task = propose(&f, patch.clone(), LIMIT);
-    let mut old = decision(&f, false);
-    f.rt.request(old.clone()).unwrap();
-    assert!(
-        task.join()
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("declined")
-    );
-    old["decision"] = json!("allow");
-    let expired = propose(&f, patch.clone(), Duration::from_millis(1100));
-    let late = decision(&f, true);
-    assert!(expired.join().unwrap().is_err());
-    assert_eq!(list(&f, json!({})).unwrap()["roles"][0], profile);
-    let task = propose(&f, patch, LIMIT);
-    let current = decision(&f, true);
-    assert!(f.rt.request(old).is_err());
-    assert!(f.rt.request(late).is_err());
-    f.rt.request(current).unwrap();
-    assert_eq!(task.join().unwrap().unwrap()["role"]["role"], "产品");
+    let args = json!({"member":MEMBER,"revision":profile["revision"],"role":"产品"});
+    let spool = f.spool();
+    let team = f.scope["id"].as_str().unwrap().to_owned();
+    let owner = f.owner.clone();
+    let first = args.clone();
+    let caller = thread::spawn(move || {
+        role_tool(&spool, &team, &owner, MEMBER, "update_role", first, LIMIT)
+    });
+    let mut second = args.clone();
+    second["role"] = json!("设计");
+    let a = update(&f, second);
+    let b = caller.join().unwrap();
+    assert_ne!(a.is_ok(), b.is_ok());
+    let updated = a.or(b).unwrap();
+    assert_eq!(list(&f, json!({})).unwrap()["roles"][0], updated["role"]);
+    assert!(update(&f, args).is_err());
 }
 
 #[test]
-fn forged_or_invalid_arguments_never_reach_the_approval_panel() {
+fn expired_requests_and_pending_native_permissions_do_not_write_or_decide_the_hook() {
+    let f = Fixture::new();
+    let profile = list(&f, json!({})).unwrap()["roles"][0].clone();
+    let patch = json!({"member":MEMBER,"revision":profile["revision"],"role":"产品"});
+    assert!(
+        role_tool(
+            &f.spool(),
+            f.scope["id"].as_str().unwrap(),
+            &f.owner,
+            MEMBER,
+            "update_role",
+            patch.clone(),
+            Duration::from_millis(100)
+        )
+        .is_err()
+    );
+    let hook = f.live(approval(), LIMIT);
+    let mut deny = f.request(true);
+    assert!(update(&f, patch.clone()).is_err());
+    assert_eq!(list(&f, json!({})).unwrap()["roles"][0], profile);
+    deny["decision"] = json!("deny");
+    f.rt.request(deny).unwrap();
+    assert_eq!(hook.join().unwrap().unwrap()["decision"], "deny");
+    assert!(update(&f, patch).is_ok());
+}
+
+#[test]
+fn forged_or_invalid_arguments_are_rejected_without_writes() {
     let f = Fixture::new();
     let profile = list(&f, json!({})).unwrap()["roles"][0].clone();
     let patch = json!({"member":MEMBER,"revision":profile["revision"],"role":"产品"});
@@ -239,11 +226,7 @@ fn forged_or_invalid_arguments_never_reach_the_approval_panel() {
     ] {
         let mut forged = patch.clone();
         forged[key] = value;
-        let err = propose(&f, forged, LIMIT)
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .to_string();
+        let err = update(&f, forged).unwrap_err().to_string();
         assert!(err.contains("revision"), "{key}: {err}");
     }
     assert_eq!(list(&f, json!({})).unwrap()["roles"][0], profile);
@@ -254,33 +237,25 @@ fn forged_or_invalid_arguments_never_reach_the_approval_panel() {
 }
 
 #[test]
-fn a_manual_edit_invalidates_a_pending_proposal_for_the_same_target() {
+fn a_manual_edit_invalidates_the_previous_revision_for_the_same_target() {
     let f = Fixture::new();
     let initial = second(&f);
     let profile = list(&f, json!({"member":"qa"})).unwrap()["roles"][0].clone();
-    let task = propose(
-        &f,
-        json!({"member":"qa","revision":profile["revision"],"role":"产品"}),
-        LIMIT,
-    );
-    let approve = decision(&f, true);
+    let patch = json!({"member":"qa","revision":profile["revision"],"role":"产品"});
     f.rt.request(json!({"op":"team_edit","space":"s","project":f.home.path(),"id":f.scope["id"],
         "expected_crew":initial["team"]["crew"],"member":"qa","owner":initial["conversations"][1]["owner"],
         "prompt":"人工修改"})).unwrap();
-    assert!(f.rt.request(approve).is_err());
-    assert!(task.join().unwrap().is_err());
+    assert!(update(&f, patch).is_err());
     let after = list(&f, json!({"member":"qa"})).unwrap();
     assert_eq!(after["roles"][0]["role"], "审阅");
     assert_eq!(after["roles"][0]["prompt"], "人工修改");
 }
 
 #[test]
-fn paused_and_unrestored_teams_revoke_reads_and_pending_modifications() {
+fn paused_and_unrestored_teams_revoke_reads_and_modifications() {
     let f = Fixture::new();
     let profile = list(&f, json!({})).unwrap()["roles"][0].clone();
     let patch = json!({"member":MEMBER,"revision":profile["revision"],"prompt":"new"});
-    let task = propose(&f, patch.clone(), LIMIT);
-    let approve = decision(&f, true);
     for action in ["keep", "enable"] {
         let (expected, _) = f.rt.review_team_mode().unwrap();
         f.rt.switch_team_mode(action, &expected, &[], &Default::default(), || {
@@ -288,10 +263,8 @@ fn paused_and_unrestored_teams_revoke_reads_and_pending_modifications() {
         })
         .unwrap();
         assert!(list(&f, json!({})).is_err());
-        assert!(f.rt.request(approve.clone()).is_err());
-        assert!(propose(&f, patch.clone(), LIMIT).join().unwrap().is_err());
+        assert!(update(&f, patch.clone()).is_err());
     }
-    assert!(task.join().unwrap().is_err());
 }
 
 #[test]
@@ -308,13 +281,11 @@ fn clearing_a_prompt_preserves_untouched_names_and_supports_large_team_profiles(
     f.wait(|s| s["conversations"][1]["status"] == "idle");
     let qa = list(&f, json!({})).unwrap()["roles"][1].clone();
     assert_eq!(qa["prompt"], large);
-    let task = propose(
+    let changed = update(
         &f,
         json!({"member":"qa","revision":qa["revision"],"prompt":""}),
-        LIMIT,
-    );
-    f.rt.request(decision(&f, true)).unwrap();
-    let changed = task.join().unwrap().unwrap();
+    )
+    .unwrap();
     assert_eq!(changed["role"]["prompt"], "");
     assert_eq!(changed["role"]["display_name"], " 小文 ");
 }
@@ -327,5 +298,5 @@ fn deleted_teams_cannot_be_reached_by_an_old_sidecar() {
         .unwrap();
     assert!(list(&f, json!({})).is_err());
     let patch = json!({"member":MEMBER,"revision":profile["revision"],"prompt":"new"});
-    assert!(propose(&f, patch, LIMIT).join().unwrap().is_err());
+    assert!(update(&f, patch).is_err());
 }

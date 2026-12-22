@@ -470,6 +470,9 @@ fn retrying_an_exited_role_preserves_the_question_but_revokes_its_answer() {
     assert!(f.rt.request(old).is_err());
 }
 
+#[path = "team_conversion_tests.rs"]
+mod team_conversion_tests;
+
 fn release_request(f: &Fixture) -> Value {
     let id = f.scope["id"].as_str().unwrap();
     json!({"op":"team_delete","id":id,"space":"s","project":f.home.path(),

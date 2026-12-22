@@ -13,6 +13,9 @@ use std::sync::atomic::Ordering;
 
 const CHANGED: &str = "小队或角色状态已变更，请重新核对 / Team or role status changed";
 
+#[path = "team_conversion.rs"]
+mod conversion;
+
 fn roster(store: &Store, req: &Value) -> Result<Vec<Value>> {
     let snapshot = sidebar::teams(store, req)?;
     let team = snapshot["teams"]
@@ -264,6 +267,11 @@ impl Runtime {
         mut req: Value,
         stop: impl FnMut(&Target, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
+        // Conversion has a separate host-only preflight and resume protocol.
+        // Never downgrade a conversion into a plain stop-and-delete.
+        if req["release"].get("convert").is_some() {
+            return Err(CHANGED.into());
+        }
         let shared = &self.0.shared;
         let (stops, after) = {
             let mut guard = shared.lock()?;
