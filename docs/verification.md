@@ -1,5 +1,13 @@
 # 验证记录
 
+## 2026-12-23 · 0.3.8 上游同步
+
+- 从 [0.3.7 正式提交](https://github.com/junyi-deep/herdr-cn/commit/a922e1b3d1a12f6ed17d4115e733ce3bb42e21a9) 建立独立克隆。上版修复后的 [Windows 并发恢复测试和双平台 CI](https://github.com/junyi-deep/herdr-cn/actions/runs/51114967733) 及[发布流程](https://github.com/junyi-deep/herdr-cn/actions/runs/51133997466) 均已通过。
+- 拉取 App 默认分支 `master`，完整基线仍为 `3178841720`。全树差异为空，Ghostty 子模块仍为 `291fd050b9`。上游未提供可替换现有定制的新增接口。`just cn-audit` 核对 83 个上游文件，未调整差异额度。
+- [Core 跟踪范围](https://github.com/herdrdev/herdr-core/compare/fae26f209609bd3207b9eae587444d8d175f91eb...cd340397dc6d38fd2883e702262e0a8ed70a1b93) 新增 1 个提交，涉及终端探测中断及测试，共 3 个文件。与上一跟踪点比较，OpenRPC 逐字节一致。最新主线提供 49 个方法，正式版提供 36 个，均覆盖宿主需要的 13 个方法。未采用开发分支特有的接口或二进制。
+- 官方最新正式版为 Core 0.1.23，标签提交 `d21484342a`，协议代际 1。重新下载 macOS arm64 和 Windows x64 官方归档，SHA-256 均与官方清单、仓库锁定值一致。核对 macOS 签名和版本、Windows PE 架构。候选补丁只更新 `upstream.json` 中的 `core.commit`。应用依赖、公开 API、内置 Mod 和数据库版本均未改变。
+- 在 macOS arm64 执行 `just notices`、`just test` 和 `just build`。脚本 328 项、CN 界面 167 项、Rust 1778 项、Python 16 项通过。默认忽略 9 项，另跑 `cn::real_tests::isolated_core_pty` 通过。用独立应用目录、官方 Core 和实际 Codex CLI 0.178.0 连接本机模拟服务。正常重开保留原进程，完全停止测试 Core 后再开，原标签和分屏恢复原线程、模型及启动参数。手动第三问能读到前两轮，未自动重发。未在 Windows 桌面手动测试，未使用真实云端服务。
+
 ## 2026-12-23 · 0.3.7 普通会话、角色资料和删队
 
 在 macOS arm64 继续使用独立的应用目录、官方 Core v0.1.23、隔离 CLI 配置和本地模拟服务。最终版本支持同队直接修改，替代初次候选的逐次确认。
