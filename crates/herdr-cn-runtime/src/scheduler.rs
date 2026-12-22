@@ -230,6 +230,7 @@ pub enum Action {
         target: Target,
         key: String,
         prompt: String,
+        native: bool,
     },
     Probe {
         target: Target,
@@ -401,7 +402,7 @@ fn prompt(root: &Path, key: &str, body: &str, kind: &str) -> Result<String> {
 /// Only row identities cross the SQLite/transport boundary. Every send is
 /// claimed durably before execution, and all checks are repeated on completion.
 pub fn prepare(store: &mut Store, tick: bool) -> Result<Option<Action>> {
-    if store.updating {
+    if store.updating || store.switching {
         return Ok(None);
     }
     if tick {
@@ -417,7 +418,11 @@ pub fn prepare(store: &mut Store, tick: bool) -> Result<Option<Action>> {
             schedule(&tx, &mut m)?;
         }
     }
-    let mut action = crate::teams::claim(&tx, &store.root, &mut store.role_poll, &store.waiting)?;
+    let mut action = if crate::team_mode::enabled(&tx)? {
+        crate::teams::claim(&tx, &store.root, &mut store.role_poll, &store.waiting)?
+    } else {
+        None
+    };
     if action.is_none() && !store.teams_only {
         action = claim(&tx, &store.root)?;
     }
@@ -493,6 +498,7 @@ fn claim(db: &Connection, root: &Path) -> Result<Option<Action>> {
             target: t,
             key,
             prompt,
+            native: false,
         }));
     }
     let row=db.query_row("SELECT s.owner,s.reconnect,m.state,s.checked FROM sessions s JOIN missions m ON s.mission=m.id
@@ -561,12 +567,16 @@ impl Action {
                 key,
                 prompt,
                 claim,
+                native,
             } => {
                 let ready = if !target.terminal.is_empty() || !target.session.is_empty() {
                     match transport.probe(&target) {
                         Ok(Probe::Live(r)) => verify_receipt(&target, &r)
                             .map_err(DeliveryError::Failed)
                             .and_then(|()| {
+                                if native && (r.terminal != target.terminal || !matches!(r.status.as_str(), "idle" | "done")) {
+                                    return Err(DeliveryError::Failed("角色状态或会话已变更 / Role state or terminal changed".into()));
+                                }
                                 if target.task == TEAM_NOTE && r.status == "waiting_startup" {
                                     return Err(DeliveryError::WaitingForTools);
                                 }
@@ -593,7 +603,11 @@ impl Action {
                 Outcome::Delivery(
                     key,
                     ready
-                        .and_then(|()| transport.deliver(&target, &prompt))
+                        .and_then(|()| if native {
+                            transport.native_command(&target, &prompt)
+                        } else {
+                            transport.deliver(&target, &prompt)
+                        })
                         .and_then(|r| {
                             verify_receipt(&target, &r).map_err(DeliveryError::Uncertain)?;
                             Ok(r)

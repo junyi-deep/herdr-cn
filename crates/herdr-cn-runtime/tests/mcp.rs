@@ -147,7 +147,18 @@ fn exchange(calls: &[Value]) -> (Vec<Value>, Vec<Value>) {
     assert_eq!(init["serverInfo"]["name"], "herdr_team");
     assert!(init["capabilities"]["tools"].is_object());
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[2]["name"], "list_roles");
+    assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[3]["name"], "update_role");
+    assert_eq!(
+        tools[3]["inputSchema"]["required"],
+        json!(["member", "revision"])
+    );
+    for tool in &tools[2..] {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(tool["inputSchema"]["properties"].get("owner").is_none());
+    }
     assert_eq!(tools[1]["name"], "ask_user");
     assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
     assert_eq!(tools[0]["name"], "send_message");
@@ -165,6 +176,16 @@ fn exchange(calls: &[Value]) -> (Vec<Value>, Vec<Value>) {
         })
         .collect();
     (replies.into_iter().skip(3).collect(), reports)
+}
+
+#[test]
+fn disconnected_role_tools_do_not_queue_edits_or_disclose_paths() {
+    let (responses, reports) = exchange(&[
+        json!({"name":"list_roles"}),
+        json!({"name":"update_role","arguments":{"member":MEMBER,"revision":"old","prompt":PRIVATE}}),
+    ]);
+    assert!(reports.is_empty());
+    assert!(responses.iter().all(|r| r["result"]["isError"] == true));
 }
 
 #[test]

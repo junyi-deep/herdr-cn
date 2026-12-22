@@ -13,6 +13,11 @@ use std::{
 const CHANGED: &str = "会话或终端已变更，请重新核对 / Session or terminal changed";
 static TRANSITION: Mutex<()> = Mutex::new(());
 
+#[path = "team_mode.rs"]
+pub(super) mod mode;
+#[path = "team_batch.rs"]
+pub(super) mod batch;
+
 fn list(core: &Core, labels: Value) -> Result<Vec<Value>, String> {
     core.call_timeout(
         "terminal.list",
@@ -33,10 +38,17 @@ fn stop(core: &Core, t: &Target, expected: &str) -> Result<(), String> {
     {
         return Err(CHANGED.into());
     }
+    adapter::codex_session::before_stop(core, t)?;
     // Recheck the full role at the last read before kill. Matching ownership
     // labels alone do not imply the same CLI session is still idle.
     for _ in 0..2 {
-        let Probe::Live(receipt) = adapter::inspect(core, t)? else {
+        let records = adapter::route_records(core, t)?;
+        if records.len() != 1
+            || records[0]["labels"].get("herdr.space").is_some_and(|s| s != "")
+        {
+            return Err(CHANGED.into());
+        }
+        let Probe::Live(receipt) = adapter::inspect_records(core, t, &records)? else {
             return Err(CHANGED.into());
         };
         if receipt.terminal != t.terminal
@@ -363,8 +375,14 @@ pub(super) fn permission(req: Value) -> Result<Value, String> {
     let _guard = TRANSITION
         .try_lock()
         .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
-    let mode = serde_json::from_value(req["permission"].clone())
-        .map_err(|_| "小队权限无效 / Invalid team permission")?;
+    let launch_options = req["op"] == "team_launch_args";
+    let mode = if launch_options {
+        None
+    } else {
+        Some(serde_json::from_value(req["permission"].clone())
+            .map_err(|_| "小队权限无效 / Invalid team permission")?)
+    };
+    let changes = req["changes"].clone();
     // Keep one Core generation for both probes and stops. Pure settings
     // changes (e.g. offline roles) do not require a connection.
     let connection = adapter::connection();
@@ -373,8 +391,20 @@ pub(super) fn permission(req: Value) -> Result<Value, String> {
         req,
         |t| {
             let state = adapter::inspect(core()?, t)?;
-            if t.member.agent == "claude" && matches!(state, Probe::Live(_)) {
-                adapter::check_restart(t, mode).map_err(|e| format!("@{} · {e}", t.member.id))?;
+            if matches!(state, Probe::Live(_)) {
+                if launch_options {
+                    let role = changes.as_array().and_then(|roles| roles.iter().find(|row|
+                        row["member"] == t.member.id && row["owner"] == t.ownership)).ok_or(CHANGED)?;
+                    let mut next = t.clone();
+                    next.member.args = serde_json::from_value(role["args"].clone()).map_err(|_| CHANGED)?;
+                    adapter::check_restart(&next, t.permission)
+                        .map_err(|e| format!("@{} · {e}", t.member.id))?;
+                    adapter::codex_session::before_stop(core()?, t)
+                        .map_err(|e| format!("@{} · {e}", t.member.id))?;
+                } else if t.member.agent == "claude" {
+                    adapter::check_restart(t, mode.ok_or(CHANGED)?)
+                        .map_err(|e| format!("@{} · {e}", t.member.id))?;
+                }
             }
             Ok(state)
         },
@@ -387,18 +417,22 @@ pub(super) fn action(req: Value) -> Result<Value, String> {
         .try_lock()
         .map_err(|_| "请稍候 / A role change is in progress".to_string())?;
     let core = adapter::connection()?;
+    action_locked(req,&core)
+}
+
+fn action_locked(req: Value, core: &Core) -> Result<Value, String> {
     let rt = runtime()?;
     let op = req["op"].as_str().unwrap_or("");
     if op == "team_shell" {
-        return shell(&core, &req);
+        return shell(core, &req);
     }
     if op == "team_delete" {
-        return rt.delete_releasing_roles(req, |t, status| stop(&core, t, status));
+        return rt.delete_releasing_roles(req, |t, status| stop(core, t, status));
     }
     let mut stopped = false;
     let mut result = if matches!(op, "team_close" | "team_offline") {
         rt.request_stop(req.clone(), |t, expected| {
-            stop(&core, t, expected)?;
+            stop(core, t, expected)?;
             stopped = true;
             Ok(())
         })?
@@ -409,7 +443,7 @@ pub(super) fn action(req: Value) -> Result<Value, String> {
         return Ok(result);
     }
     if op == "team_offline" && stopped {
-        match shell(&core, &req) {
+        match shell(core, &req) {
             Ok(view) => result["terminal"] = view["terminal"].clone(),
             Err(e) => result["warning"] = json!(e),
         }
@@ -418,11 +452,11 @@ pub(super) fn action(req: Value) -> Result<Value, String> {
         // in an ordinary workspace tab. Only an explicitly reviewed close
         // may end that exact shell.
         let settle = || -> Result<(), String> {
-            let Some(address) = existing(&core, &req)? else {
+            let Some(address) = existing(core, &req)? else {
                 return Ok(());
             };
             if op == "team_close" && req["shell_terminal"] == address {
-                return close_shell(&core, &address, shell_labels(&core, &req));
+                return close_shell(core, &address, shell_labels(core, &req));
             }
             core.call("terminal.label",json!({"terminal":address,"labels":{"herdr.space":req["space"],
                 "herdr-cn.slot":"","herdr-cn.slot-owner":"","herdr-cn.slot-team":"","herdr-cn.slot-core":""}}))
@@ -639,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn last_read_must_still_be_idle() {
+    fn last_read_must_still_be_idle_and_outside_regular_tabs() {
         let bin = std::env::current_exe().unwrap();
         let target = Target {
             mission: "m".into(),
@@ -656,20 +690,22 @@ mod tests {
             )
             .unwrap(),
         };
-        let reads = Arc::new(AtomicUsize::new(0));
-        let count = reads.clone();
-        let core = fake(move |req| {
-            assert_eq!(req["method"], "terminal.list");
-            let status = if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                "idle"
-            } else {
-                "working"
-            };
-            json!({"terminals":[{"state":"live","address":"t1","argv":[bin],"status":status,
-                "cwd":bin.parent().unwrap(),"labels":{"herdr-cn.core":"local","herdr-cn.route":"route",
-                "herdr-cn.mission":"m","herdr-cn.task":"@team","herdr-cn.member":"dev","herdr-cn.agent":"codex"}}]})
-        });
-        assert!(stop(&core, &target, "idle").is_err());
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        for (activity, space) in [("working", ""), ("idle", "ordinary")] {
+            let bin = bin.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let count = reads.clone();
+            let core = fake(move |req| {
+                assert_eq!(req["method"], "terminal.list");
+                assert_eq!(req["params"]["all"], true);
+                let last = count.fetch_add(1, Ordering::SeqCst) != 0;
+                let status = if last { activity } else { "idle" };
+                json!({"terminals":[{"state":"live","address":"t1","argv":[bin],"status":status,
+                    "cwd":bin.parent().unwrap(),"labels":{"herdr-cn.core":"local","herdr-cn.route":"route",
+                    "herdr.space":if last { space } else { "" },
+                    "herdr-cn.mission":"m","herdr-cn.task":"@team","herdr-cn.member":"dev","herdr-cn.agent":"codex"}}]})
+            });
+            assert!(stop(&core, &target, "idle").is_err());
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+        }
     }
 }

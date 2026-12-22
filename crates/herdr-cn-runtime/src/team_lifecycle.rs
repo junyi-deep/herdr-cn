@@ -1,8 +1,8 @@
 //! Role lifecycle. Commit the stop intent before leaving the SQL lock. A lost
 //! outcome is reconciled by probing the original route, never by killing again.
 use crate::{
-    Runtime, STOPPED, Target, commands::check_members, diagnostic, model::*, store::*, team_layout,
-    teams,
+    Runtime, STOPPED, Target, commands::check_members, diagnostic, model::*,
+    permission_restart::Phase, store::*, team_layout, teams,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
@@ -105,6 +105,14 @@ pub fn check_online(db: &Connection, t: &Target, req: &Value) -> Result<()> {
         stopped(&status),
         "尚未确认退出 / Role is not confirmed stopped"
     );
+    // A reviewed batch never opts in to losing a conversation. The separate
+    // single-role dialog may explicitly confirm a fresh start when necessary.
+    if let Some(session) = req.get("expected_session") {
+        ensure!(
+            session == &t.session && req["confirm_new"] != true,
+            "原会话已变更，请重新核对 / Original session changed. Review again."
+        );
+    }
     Ok(())
 }
 
@@ -218,6 +226,56 @@ pub fn mutate(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
     Ok(json!({"id":m.id}))
 }
 
+// This path is never selected by request JSON. The caller has reviewed one
+// team and must check this precise route again outside the transaction.
+pub(crate) fn prepare_force_close(db: &Connection, req: &Value) -> Result<Value> {
+    required(req, "operation_id")?;
+    ensure!(
+        req["op"] == "team_close" && req["confirmed"] == true,
+        "请确认中断角色任务 / Confirm interruption of role tasks"
+    );
+    let m = teams::scoped(db, req)?;
+    let t = teams::current(db, &m, required(req, "member")?)?;
+    let (status, checked) = reviewed(db, &t, req)?;
+    ensure!(
+        checked
+            && ready(&status)
+            && req["id"] == m.id
+            && req["space"] == m.space
+            && crate::is_local_terminal(&t.terminal)
+            && req["expected_terminal"] == t.terminal
+            && !t.session.is_empty()
+            && req["expected_session"] == t.session,
+        "角色终端或会话已变更 / Role terminal or session changed"
+    );
+    // Check the UUID and fork/parent relationship before changing any state.
+    relaunch_source(&t, req)?;
+    // A transport write already in flight might still reach the terminal.
+    // Do not race it or manufacture a receipt after the process is gone.
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE owner=? AND state='delivering')",
+            [&t.ownership],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "正在投递，请稍后重试 / Delivery in progress. Retry shortly."
+    );
+    db.execute(
+        "UPDATE messages SET state='cancelled' WHERE owner=?
+         AND (state='pending' OR (kind='team_question' AND state='open'))",
+        [&t.ownership],
+    )?;
+    db.execute(
+        "UPDATE messages SET state='uncertain' WHERE owner=? AND state IN ('written','received')",
+        [&t.ownership],
+    )?;
+    db.execute(
+        "UPDATE sessions SET status='closing',checked=0 WHERE owner=?",
+        [&t.ownership],
+    )?;
+    Ok(json!({"id":m.id,"stopping":"closing"}))
+}
+
 fn complete(db: &mut Connection, req: &Value, stopping: &str, ok: bool) -> Result<Value> {
     let tx = db.transaction()?;
     let status = match (ok, stopping) {
@@ -265,20 +323,43 @@ impl Runtime {
         if !matches!(req["op"].as_str(), Some("team_offline" | "team_close")) {
             return Err("操作无效 / Invalid stop operation".into());
         }
+        self.stop_role(req, Phase::Normal, stop)
+    }
+
+    /// One role in a confirmed batch. The host must match the live Core,
+    /// terminal, labels, session and observed state before interrupting work.
+    /// Completion requires a confirmed exit. Never retry a lost kill receipt.
+    pub fn request_force_close(
+        &self,
+        req: Value,
+        stop: impl FnOnce(&Target, &str) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        if req["op"] != "team_close" || req["confirmed"] != true {
+            return Err("请确认中断角色任务 / Confirm interruption of role tasks".into());
+        }
+        self.stop_role(req, Phase::ForceClose, stop)
+    }
+
+    fn stop_role(
+        &self,
+        req: Value,
+        phase: Phase<'_>,
+        stop: impl FnOnce(&Target, &str) -> Result<(), String>,
+    ) -> Result<Value, String> {
         let shared = &self.0.shared;
         let mut guard = shared.lock()?;
         if shared.stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(STOPPED.into());
         }
         let store = guard.as_mut().ok_or(STOPPED)?;
-        let result = store.request(&req).map_err(diagnostic)?;
+        let result = store.request_phase(&req, phase).map_err(diagnostic)?;
         shared.changed();
         let Some(stopping) = result["stopping"].as_str() else {
             return Ok(result);
         };
         let t = target(&store.db, field(&req, "owner")).map_err(diagnostic)?;
         drop(guard);
-        let outcome = stop(&t, teams::expected_status(&req));
+        let outcome = stop(&t, field(&req, "expected_status"));
         let mut guard = shared.lock()?;
         let db = &mut guard.as_mut().ok_or(STOPPED)?.db;
         let result = complete(db, &req, stopping, outcome.is_ok()).map_err(diagnostic)?;

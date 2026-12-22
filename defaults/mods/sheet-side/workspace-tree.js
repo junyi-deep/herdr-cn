@@ -4,7 +4,7 @@ import { checking, cn, run, shared, setShared } from "herdr";
 import { SpaceCategories } from "./categories.js";
 import { teamTip } from "./workspace-folders.js";
 import { editTeam } from "./team-actions.js";
-import { openTeam, readTeams, roleAvatar, roleColor, roleLabel, teamStatus, contextMenu, teamMenu } from "./teams.js";
+import { openTeam, readTeams, roleAvatar, roleColor, roleLabel, teamStatus, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
 
 const sessionFilterKey = "cn.workspace.filter";
 const sessionTypes = ["teams","agents","commands"];
@@ -12,17 +12,22 @@ const sessionTypes = ["teams","agents","commands"];
 export function sessionFilter() {
   // Previous versions stored either "all" or the single selected type.
   // An explicit empty array means hide all sessions, retaining workspace rows.
-  const value = shared(sessionFilterKey);
+  // Keep the original filter (including team-only) intact across toggles.
+  const enabled = teamsEnabled();
+  const key = enabled ? sessionFilterKey : sessionFilterKey+".standalone";
+  const choices = enabled ? sessionTypes : sessionTypes.slice(1);
+  const value = shared(key);
   const types = Array.isArray(value) ? value : [value];
-  const selected = new Set(types.every(v => sessionTypes.includes(v)) ? types : sessionTypes);
-  return {selected,all:selected.size === sessionTypes.length};
+  const selected = new Set(types.every(v => choices.includes(v)) ? types : choices);
+  return {selected,all:selected.size===choices.length,enabled,key,choices};
 }
 
 export function toggleSessionType(type) {
-  const {selected,all} = sessionFilter();
-  if (type === "all") return setShared(sessionFilterKey,all ? [] : sessionTypes);
+  const {selected,all,key,choices} = sessionFilter();
+  if (type === "all") return setShared(key,all ? [] : choices);
+  if (!choices.includes(type)) return;
   if (selected.has(type)) selected.delete(type); else selected.add(type);
-  setShared(sessionFilterKey,sessionTypes.filter(value => selected.has(value)));
+  setShared(key,choices.filter(value => selected.has(value)));
 }
 
 function spaceButton(t, id, label, glyph, action) {
@@ -92,15 +97,16 @@ export class WorkspaceTree {
   // Index the same pane snapshot used for git grouping once for all machines.
   snapshot(t, sp, ps) {
     this.categories.refresh();
-    const {selected:types,all} = sessionFilter();
-    const teams = readTeams(sp);
+    const {selected:types,all,enabled} = sessionFilter();
+    this.showTeams = enabled;
+    const teams = enabled ? readTeams(sp) : new Map();
     const teamViews = new Map(), leads = new Map();
     for (const p of ps) {
       const current = leads.get(p.tab);
       if (!current || (!current.program?.agent && p.program?.agent) ||
           (!current.terminal && p.terminal && !current.program?.agent)) leads.set(p.tab, p);
     }
-    const views = checking() ? [] : cn({op:"team_views"});
+    const views = checking() || !enabled ? [] : cn({op:"team_views"});
     for (const view of views ?? []) {
       if (view.page !== "team") continue;
       if (!teamViews.has(view.tab)) teamViews.set(view.tab, []);
@@ -112,6 +118,7 @@ export class WorkspaceTree {
       // an agent is an agent tab. Standalone mod tabs stay under All.
       const folded = this.foldedTeams.has(w.id);
       const visible = folded && all ? [] : this.branches(w, local, teamViews).filter(entry => {
+        if (!enabled && leads.get(entry.tab.id)?.mod==="herdr-cn") return false;
         if (all) return true;
         if (entry.team) return types.has("teams");
         const lead = leads.get(entry.tab.id);
@@ -141,7 +148,7 @@ export class WorkspaceTree {
           cx.notify();
         })))
       .when(!w.machine, bar => bar
-        .child(spaceButton(t, "space-team-new-"+w.id, "New team", "team", () => openTeam(w)))
+        .when(this.showTeams ?? teamsEnabled(),el=>el.child(spaceButton(t, "space-team-new-"+w.id, "New team", "team", () => openTeam(w))))
         .child(spaceButton(t, "space-tab-new-"+w.id, "New session", "plus", () => run("tab.new", {space:w.id}))));
   }
 

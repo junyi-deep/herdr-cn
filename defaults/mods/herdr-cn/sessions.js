@@ -4,6 +4,7 @@ import { run } from "herdr";
 import { workspacePicker, creationOrigin } from "./workspaces.js";
 import { row, column, text, title, label, button } from "./controls.js";
 import { sourceArgs, sourcePickers } from "./session-sources.js";
+import { creationLaunch, creationOptions, resetLaunch } from "./launch-args.js";
 
 export const sessions = {
   results() {
@@ -13,6 +14,7 @@ export const sessions = {
   },
 
   selectTemplate(crew) {
+    resetLaunch(this);
     this.error = "";
     this.review = null;
     this.menu = null;
@@ -37,12 +39,15 @@ export const sessions = {
     const pane = creationOrigin(this);
     if (!pane) return this.fail("The workspace is unavailable.");
     const template = this.choice || undefined;
+    const launch = creationLaunch(this);
+    if (!launch) return;
     const sources = sourceArgs(this,this,template?.members || []);
     if (!sources) return;
     const scope = this.scope;
-    this.launch({op:"team_create",...scope,origin:pane,name,template,...sources,
+    this.launch({op:"team_create",...scope,origin:pane,name,template,...sources,...launch,
       ...this.creationLayoutArgs(),permission:this.permission},review,({id}) => {
       this.created = id;
+      resetLaunch(this);
       const same = this.options.space===scope.space;
       if (!same) {
         // Keep the original tab usable. It must never submit the previous
@@ -98,6 +103,7 @@ export const sessions = {
           "Roles will start in this workspace. Saved template paths stay unchanged.":
           "角色将在所选工作区启动，原模板中的目录和工作树保持不变。").whitespace_normal())))
       .when(naming,el => el.child(this.permissionPicker(t)))
+      .when(crew?.members.length,el=>el.child(creationOptions(this,t,crew.members)))
       .when(crew?.members.length,el=>el.child(sourcePickers(this,t,this,crew.members)))
       .when(crew?.members.length,el => el.child(this.layoutPreview(t,this.creationLayout,crew.members)))
       .when(!naming,el => el.child(column().gap(4).p(5).rounded(12).border_1().border_color(t.border)
@@ -112,6 +118,7 @@ export const sessions = {
   },
 
   resetChoice() {
+    resetLaunch(this);
     this.review = null;
     this.menu = null;
     this.permissionScope = null;

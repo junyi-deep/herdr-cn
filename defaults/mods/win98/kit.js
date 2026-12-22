@@ -7,11 +7,12 @@
 
 import { div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { cn, settings, shared, setShared, playSound, run, layout, openOverlay, closeOverlay, exec, window as appWindow } from "herdr";
+import { cn, checking, settings, shared, setShared, playSound, run, layout, openOverlay, closeOverlay, exec, window as appWindow } from "herdr";
 
 // Translate before splitting accelerator labels, leaving keyboard mnemonics intact.
 export const tr = value => typeof cn === "function" ? cn({op:"translate",text:String(value ?? "")}) : String(value ?? "");
 export const zh = () => typeof cn === "function" && cn({op:"preferences"}).locale === "zh-CN";
+export const teamsEnabled = () => checking() || cn({op:"team_enabled"})?.enabled!==false;
 
 export const C = {
   face: "#c0c0c0",

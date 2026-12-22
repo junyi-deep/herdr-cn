@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "launch_args.rs"]
+mod launch_args;
+
 // Core can report an idle Windows Codex TUI while its provider is still
 // returning a tool call. Allow a full turn to report before manual review.
 // This never retries a write or assumes the turn started.
@@ -24,6 +27,7 @@ const START_GRACE: i64 = 60;
 
 pub(crate) fn scoped(db: &Connection, req: &Value) -> Result<Mission> {
     let id = required(req, "id")?;
+    crate::team_mode::active(db, id)?;
     let mut m = load(db, id)?;
     ensure!(
         m.id == id
@@ -86,11 +90,35 @@ pub(crate) fn deletion_request(m: &Mission) -> Value {
         "id":m.id,"project":m.project,"space":m.space})
 }
 
+// MCP and hooks are launch arguments. Losing a status report or a readiness
+// signal doesn't unload them. Use the route's saved permission, not the team's
+// current default. A pending, never claimed launch has no process to stop.
+pub(crate) fn tool_owners(db: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT s.owner FROM sessions s WHERE s.mission=? AND s.task=?
+         AND s.status NOT IN ('retired','failed','exited','offline','closed')
+         AND COALESCE(json_extract(s.target,'$.permission'),'inherit')!='inherit'
+         AND NOT (s.status='initializing' AND json_extract(s.target,'$.terminal')=''
+            AND EXISTS (SELECT 1 FROM messages q WHERE q.owner=s.owner AND q.mission=s.mission
+             AND q.kind='initialize' AND q.state='pending' AND q.attempt=0))
+         ORDER BY s.owner",
+    )?;
+    Ok(stmt
+        .query_map(params![id, TEAM_NOTE], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn delete(db: &Connection, m: &Mission, req: &Value) -> Result<()> {
     crate::team_lifecycle::no_stops(db, Some(&m.id))?;
     ensure!(
         req == &deletion_request(m),
         "删除请求不匹配 / Invalid team deletion request"
+    );
+    // Applies to direct calls, reviewed stops and workspace cascades alike.
+    // Recheck inside the transaction that revokes every role credential.
+    ensure!(
+        tool_owners(db, &m.id)?.is_empty(),
+        "请先确认退出加载小队 MCP 和 Hook 的角色 / Stop roles with team MCP and hooks before deleting"
     );
     // Remove imported payloads before the message keys, then follow foreign
     // keys. No Core operation, terminal or shared crew is part of this change.
@@ -110,7 +138,7 @@ fn delete(db: &Connection, m: &Mission, req: &Value) -> Result<()> {
         "UPDATE operations SET request='{}',result='{}'
          WHERE json_extract(result,'$.id')=?
            AND json_extract(request,'$.op') IN ('team_create','team_add','team_layout','team_edit','team_permission','team_retry','team_chat','team_ack','team_answer',
-            'team_offline','team_close','team_online','team_remove','team_rename')",
+            'team_offline','team_close','team_online','team_remove','team_rename','team_launch_args')",
         [&m.id],
     )?;
     Ok(())
@@ -125,6 +153,7 @@ pub fn read(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
                 db,
                 "SELECT id,json_extract(doc,'$.goal'),json_extract(doc,'$.project'),created
                    FROM missions WHERE json_extract(doc,'$.space')=?1 AND state='paused'
+                   AND id NOT IN (SELECT mission FROM suspended_teams)
                    AND (?2='' OR json_extract(doc,'$.project')=?2) ORDER BY rowid DESC",
                 params![required(req, "space")?, field(req, "project")],
                 |r| Ok(
@@ -180,7 +209,7 @@ pub fn read(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
         // An actual report reply is always a UUID. A group key only joins the
         // outgoing copies for display, never their delivery or acknowledgement.
         if entry["sender"] == "user"
-            && entry["kind"] == "message"
+            && matches!(field(entry, "kind"), "message" | "native")
             && let Some((kind, key)) = field(entry, "reply_to").split_once(':')
             && matches!(kind, "broadcast" | "multi")
         {
@@ -414,7 +443,9 @@ fn edit(db: &Connection, m: &mut Mission, req: &Value) -> Result<Value> {
                 .to_owned();
         }
     }
-    member.display_name = member.display_name.trim().to_owned();
+    if req.get("display_name").is_some() {
+        member.display_name = member.display_name.trim().to_owned();
+    }
     ensure!(!member.role.trim().is_empty(), "请填写角色 / Missing role");
     m.crew.validate()?;
     save(db, m)?;
@@ -526,6 +557,9 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             c.validate()?;
             c
         };
+        if let Some(overrides) = v.get("launch_args") {
+            launch_args::override_template(&mut crew, overrides)?;
+        }
         // An origin identifies a workspace creation form verified by the
         // host. Only rebind its snapshot, never the reusable template or
         // roles from older API calls with explicitly configured directories.
@@ -577,6 +611,7 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
         "team_answer" => return crate::questions::answer(db, &m, v),
         "team_edit" => return edit(db, &mut m, v),
         "team_permission" => return team_permission(db, &mut m, v),
+        "team_launch_args" => return launch_args::update(db, &mut m, v),
         "team_layout" => {
             check_members(&m, v)?;
             crate::team_layout::update(&mut m, v, None)?;
@@ -645,7 +680,7 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             ensure!(
                 field(&msg, "mission") == m.id
                     && field(&msg, "task") == TEAM_NOTE
-                    && field(&msg, "kind") == "message",
+                    && matches!(field(&msg, "kind"), "message" | "native"),
                 "消息不属于当前小队 / Message outside team"
             );
             let t = target(db, required(&msg, "owner")?)?;
@@ -667,7 +702,6 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
         }
         "team_chat" => {
             check_members(&m, v)?;
-            let body = required(v, "body")?;
             let recipients: Vec<String> = serde_json::from_value(v["recipients"].clone())?;
             ensure!(
                 (1..=64).contains(&recipients.len()),
@@ -680,6 +714,11 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             } else {
                 String::new()
             };
+            if v.get("native_command").is_some() || v.get("attachments").is_some() {
+                crate::team_composer::submit(db, &m, v, &group, &recipients)?;
+                return Ok(json!({"id":m.id}));
+            }
+            let body = required(v, "body")?;
             let mut seen = HashSet::new();
             for to in &recipients {
                 ensure!(
@@ -750,6 +789,7 @@ pub fn expire_written(db: &Connection) -> Result<()> {
         "SELECT q.id FROM messages q JOIN sessions s ON s.owner=q.owner
          JOIN missions m ON m.id=q.mission
          WHERE q.state='written' AND q.due<=? AND q.task=? AND q.kind='message'
+           AND m.id NOT IN (SELECT mission FROM suspended_teams)
            AND json_extract(m.doc,'$.space') IS NOT NULL
            AND (s.status IN ('failed','retired','exited') OR
                 (s.checked>0 AND s.checked>=q.due AND
@@ -769,6 +809,8 @@ pub fn expire_written(db: &Connection) -> Result<()> {
 // Reconcile an interrupted initialization with a label-based probe. A lost
 // launch receipt never puts the initialize request back in the queue.
 pub fn recover(db: &Connection) -> Result<()> {
+    // Never execute a queued interactive slash command after a restart.
+    db.execute("UPDATE messages SET state='cancelled' WHERE kind='native' AND state='pending'", [])?;
     // Reconcile interrupted external stops with Core. Never repeat them.
     db.execute("UPDATE sessions SET status='disconnected',checked=0 WHERE task=? AND status IN ('closing','stopping')",[TEAM_NOTE])?;
     db.execute(
@@ -851,6 +893,7 @@ impl RolePoll {
                 db,
                 "SELECT s.mission,s.owner FROM sessions s JOIN missions m ON s.mission=m.id
                 WHERE s.task=? AND s.status NOT IN ('initializing','failed','exited','retired','offline','closed','stopping','closing')
+                AND m.id NOT IN (SELECT mission FROM suspended_teams)
                 AND json_extract(m.doc,'$.space') IS NOT NULL ORDER BY s.rowid",
                 [TEAM_NOTE],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -894,6 +937,7 @@ pub fn claim(
                 "SELECT q.id,q.owner,q.kind,s.status FROM messages q
         JOIN missions m ON m.id=q.mission JOIN sessions s ON s.owner=q.owner
         WHERE q.state='pending' AND q.due<=? AND json_extract(m.doc,'$.space') IS NOT NULL
+        AND m.id NOT IN (SELECT mission FROM suspended_teams)
         AND s.status!='waiting_startup'
         AND q.owner NOT IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (SELECT 1 FROM messages prev WHERE prev.owner=q.owner AND prev.seq<q.seq
@@ -947,7 +991,8 @@ pub fn claim(
                 spool: root.join("spool"),
             }));
         }
-        ensure!(kind == "message", "未知消息 / Unknown team message");
+        let native = kind == "native";
+        ensure!(native || kind == "message", "未知消息 / Unknown team message");
         if t.terminal.is_empty()
             || matches!(
                 status.as_str(),
@@ -962,6 +1007,17 @@ pub fn claim(
                 )),
             )?;
             continue;
+        }
+        if native {
+            let prompt = field(&msg, "body");
+            if field(&msg,"sender") != "user" || !crate::team_composer::native(prompt)
+                || !matches!(status.as_str(), "idle" | "done") {
+                complete(db, &key, &Err(DeliveryError::Failed("命令失效或角色忙碌 / Command unavailable or role busy".into())))?;
+                continue;
+            }
+            return Ok(Some(Action::Send {
+                claim: poll.guard(&m.id), target:t, key, prompt:prompt.to_owned(), native:true,
+            }));
         }
         let roster = m
             .crew
@@ -989,6 +1045,7 @@ pub fn claim(
             target: t,
             key,
             prompt,
+            native: false,
         }));
     }
 
@@ -1153,6 +1210,9 @@ pub fn complete(db: &Connection, key: &str, result: &Result<Receipt, DeliveryErr
             // Acknowledges terminal transport only. A response is a separate
             // event, never an implicit requirement to run another model turn.
             ("processed", "")
+        }
+        Err(DeliveryError::WaitingForTools | DeliveryError::Retry(_)) if msg["kind"] == "native" => {
+            ("failed", "命令未执行，请核对终端 / Command not sent. Check the terminal")
         }
         Err(DeliveryError::WaitingForTools) if !init => {
             // The MCP process may have exited between the last probe and

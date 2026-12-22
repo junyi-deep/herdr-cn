@@ -282,8 +282,9 @@ fn codex_index(
     db: &Path,
     project: &Path,
     renames: &HashMap<String, String>,
-    names: bool,
+    only: Option<&str>,
 ) -> Result<Vec<Session>> {
+    let names = only.is_none();
     let db = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -319,11 +320,17 @@ fn codex_index(
     } else {
         "archived_at IS NULL"
     };
+    // A role probe already has the exact candidate UUID. Do not scan a whole
+    // project or touch other threads' locks just to validate that one ID.
+    let select = if names {
+        "ORDER BY 3 DESC, id LIMIT 8192"
+    } else {
+        "AND id IN (?1, upper(?1))"
+    };
     let mut stmt = db.prepare(&format!(
-        "SELECT id,cwd,{updated},{name},{title} FROM threads WHERE {archived} AND source='cli'
-         ORDER BY {updated} DESC, id LIMIT 8192"
+        "SELECT id,cwd,{updated},{name},{title} FROM threads WHERE {archived} AND source='cli' {select}"
     ))?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(only))?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let Some(id) = valid_id(&row.get::<_, String>(0)?) else {
@@ -600,7 +607,7 @@ fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<
             })
             .max_by_key(|(v, _)| *v);
         if let Some((_, db)) = state
-            && let Ok(mut found) = codex_index(&db, &project, &renames, names)
+            && let Ok(mut found) = codex_index(&db, &project, &renames, only)
         {
             for item in &mut found {
                 item.busy = codex_busy(home, &item.id);
@@ -624,11 +631,11 @@ fn scan(agent: &str, home: &Path, cwd: &Path, only: Option<&str>) -> Result<Vec<
         // A permission change checks each Claude UUID before and after exit.
         // Avoid opening every transcript in the project on each pass. Keep
         // files()'s symlink filtering and read_metadata's identity checks.
-        if claude
-            && let Some(id) = only
+        if let Some(id) = only
             && !path
                 .file_stem()
                 .and_then(|s| s.to_str())
+                .and_then(|s| if claude { Some(s) } else { s.get(s.len().checked_sub(36)?..) })
                 .is_some_and(|s| s.eq_ignore_ascii_case(id))
         {
             continue;

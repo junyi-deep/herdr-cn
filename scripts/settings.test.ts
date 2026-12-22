@@ -99,6 +99,7 @@ mock.module("gpui-base", () => ({
   ScrollHandle: { new: () => ({ release() {} }) }, InputState: { new: makeElement }, Input: { new: makeElement },
 }));
 mock.module("herdr", () => ({
+  cn: (req: {op:string}) => req.op === "team_enabled" ? {enabled:true} : undefined,
   theme: () => ({ background: "#17191d", foreground: "#eeeeef", border: "#ffffff18", blocked: "#f0705f" }), themes: () => [], fonts: () => [], settings: () => ({ zoom: 1 }),
   telemetry: () => ({}), playSound: () => {}, props: () => ({ overlay: "settings" }),
   closeOverlay: (id: string) => overlayChanges.push(["close", id]),

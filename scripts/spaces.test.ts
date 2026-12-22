@@ -623,18 +623,20 @@ function sheetRows(letters = false, sharedData = new Map<string,any>(), saved = 
   const calls: unknown[] = [], overlays: unknown[] = [];
   const spaces: any[] = [{ id:"s1", name:"Project", tabs:[] }, { id:"s2", name:"Second", tabs:[] }];
   const tabs = { teams:new Map<string,any[]>(), folders:{} as Record<string,string[]>, views:[] as any[], panes:[] as any[], revision:1, seenRevision:0, reads:[] as any[] };
-  const state = {native:[] as any[], terminals:[] as any[], orders:[] as string[][], grouped:false,renames:[] as any[],closed:[] as string[]};
+  const state = {native:[] as any[], terminals:[] as any[], orders:[] as string[][], grouped:false,renames:[] as any[],closed:[] as string[],height:800,zoom:1,teamsEnabled:true};
   let checking = true;
   let options: any;
   const { SpaceList, AgentList, SheetSide } = new Function(
     "v_flex", "h_flex", "div", "svg", "layoutOptions", "spaces", "checking", "localStorage", "run", "cn", "openOverlay",
     "image", "panes", "agents", "terminals", "focused", "shared", "setAgentOrder", "View",
     "props","closeOverlay","keys","window","InputState","Input","updates","setShared","machines","Popup","notify",
+    "ScrollHandle","settings","globalThis",
     sheetSource + "; return { SpaceList, AgentList, SheetSide };")(
     element, element, element, element, () => ({space_marks:letters ? "letter" : "color"}), () => spaces, () => checking,
     { getItem:(k:string) => saved.get(k), setItem:(k:string,v:string) => saved.set(k,v) },
     (op:string, args:any) => calls.push({op,...args}),
     (req:any) => {
+      if (req.op === "team_enabled") return {enabled:state.teamsEnabled};
       if (req.op === "revision") return req.roles ? tabs.revision+tabs.seenRevision : tabs.revision;
       if (req.op === "workspace_folders") return tabs.folders;
       if (req.op === "workspace_folder_pick") return calls.push(req);
@@ -670,8 +672,10 @@ function sheetRows(letters = false, sharedData = new Map<string,any>(), saved = 
     (key:string,value:any)=>sharedData.set(key,structuredClone(value)),()=>[],
     {new:(id:string,trigger:any)=>element().id(id).child(trigger)},
     (n:unknown)=>calls.push({op:"notify",n}),
+    {new:()=>({calls:[] as number[],scroll_to_item(i:number){this.calls.push(i);},release(){}})},
+    ()=>({zoom:state.zoom}),{window:{viewport_size:()=>({height:state.height})}},
   );
-  const cx = { notify(){}, stop_propagation(){cx.stops++;}, stops:0, focus_handle:()=>({focus(){}}),spawn(){} };
+  const cx = { notify(){}, stop_propagation(){cx.stops++;}, stops:0, focus_handle:()=>({focus(){},release(){}}),spawn(){} };
   const list = new SpaceList(cx,true);
   const side = new SheetSide();
   side.spaces = list;
@@ -912,7 +916,7 @@ test("after a folder change, old team actions use their saved project and new te
   spaces.length=1;
   const w=spaces[0];
   w.folder="/old";w.active=true;w.tabs=[{id:"live",active:true}];
-  const old={id:"a",space:"s1",name:"同名",project:"/old",roles:[{member:"dev",owner:"first",terminal:"t1",status:"idle"}]};
+  const old={id:"a",space:"s1",name:"同名",project:"/old",tool_owners:[],roles:[{member:"dev",owner:"first",terminal:"t1",status:"idle"}]};
   const fresh={...old,id:"b",project:"/new",roles:[]};
   tabs.teams.set("s1",[old,fresh,{...old,id:"c",project:"/elsewhere"},{...old,id:"d",space:"s2"}]);
   tabs.views=[{id:"a",space:"s1",project:"/old",page:"team",tab:"live",active:true,terminal:"t1"}];
@@ -948,6 +952,7 @@ test("after a folder change, old team actions use their saved project and new te
   const oldRow=draw()[1];
   sidebarElement(oldRow,"space-team-s1-a-delete").on_click({},cx);
   const remove=popup("delete");
+  expect(tabs.reads.at(-1)).toEqual({op:"teams",space:"s1",project:"/old",roles:true,delete_review:"a"});
   expect(sidebarElement(remove.render(theme),"team-delete-dialog-scroll").childrenList[0].childrenList[2].tooltip).toBe("/old");
   remove.confirm(cx);
   expect(calls.at(-1)).toMatchObject({op:"team_delete",space:"s1",id:"a",project:"/old"});
@@ -1944,7 +1949,11 @@ function categoryDragFixture() {
     expect(list.pressed).toBeNull();
     expect(list.over).toBeNull();
   };
-  return {f,a,key,header,pref,one,two,empty,row,drag};
+  const localRows=()=>{
+    const ids=f.draw().map((r:any)=>r.id);
+    return ids.slice(ids.indexOf("machine-local")+1,ids.indexOf("machine-lab"));
+  };
+  return {f,a,key,header,pref,one,two,empty,row,drag,localRows};
 }
 
 test("category drag reorders folded and empty headings at the destination index without moving sessions",()=>{
@@ -1971,20 +1980,105 @@ test("category drag reorders folded and empty headings at the destination index 
   expect(f.overlays).toEqual([]);
 });
 
-test("category drag ignores uncategorized, workspace rows, cross-machine drops, cancellation and stale order without writing",()=>{
-  const {f,a,header,pref,one,two,empty,drag}=categoryDragFixture();
+test("Uncategorized sorts first, middle and last, without becoming editable or owning workspace data",()=>{
+  const {f,header,pref,one,two,empty,row,drag,localRows}=categoryDragFixture();
+  const {sharedData,calls,overlays,saved}=f;
+  const names=()=>localRows().filter((id:string)=>id.startsWith("sheet-category-"));
+  const order=(...ids:string[])=>ids.map(id=>header(id));
+  const {spaces}=f;
+  const original=structuredClone(spaces);
+  expect(row(header("")).tooltip).toContain(tr("Drag onto another category to reorder."));
+  drag(header(""),header("one"));
+  expect(names()).toEqual(order("","one","empty","two"));
+  drag(header(""),header("empty"));
+  expect(names()).toEqual(order("one","empty","","two"));
+  expect(sharedData.get(pref)).toEqual([one,empty,two]);
+  expect(Object.hasOwn(row(header("")),"on_mouse_down_right")).toBeFalse();
+  expect(sharedData.get("cn.workspace.selectedCategory")).toBeUndefined();
+  expect(saved.has("categories.folded")).toBeFalse();
+  expect(spaces).toEqual(original);
+  expect(calls).toEqual([]);
+  expect(overlays).toEqual([]);
+  // Recreate the sheet using only its persisted settings.
+  const restored=sheetRows(false,structuredClone(sharedData),new Map(saved));
+  expect(restored.draw().map((r:any)=>r.id).filter((id:string)=>id.startsWith("sheet-category-")))
+    .toEqual(order("one","empty","","two"));
+  const a=sheetActions(restored);
+  sidebarElement(a.spaces(),"space-s1").on_mouse_down_right({},restored.cx);
+  a.click(restored.popup().render(restored.theme),"menu-item-1");
+  const assign=restored.popup("assign");
+  expect(sidebarElement(assign.render(restored.theme),"category-choices").childrenList.map((r:any)=>r.id))
+    .toEqual(["category-item-one","category-item-empty","category-unset","category-item-two"]);
+  a.choose(assign,"category-unset");
+  expect(restored.sharedData.get(pref)).toEqual([{...one,members:[one.members[1]]},empty,two]);
+  const manager=a.open().render(restored.theme);
+  expect(sidebarElement(manager,"category-unset")).toBeUndefined();
+});
+
+test("Uncategorized accepts categories and same-machine workspaces at its new position, including when empty",()=>{
+  const {f,a,key,header,pref,one,two,empty,row,drag,localRows}=categoryDragFixture();
+  for (const w of f.spaces) w.name="Same";
+  const original=structuredClone(f.spaces);
+  drag(header("one"),header(""));
+  expect(f.sharedData.get(pref)).toEqual([empty,two,one]);
+  expect(localRows()).toEqual([header("empty"),header("two"),"space-s2",header(""),header("one"),"space-s1","space-tab-original"]);
+  drag(header(""),header("one"));
+  expect(localRows().at(-1)).toBe(header(""));
+  drag(header("","lab"),header("empty","lab"));
+  expect(localRows()[0]).toBe(header(""));
+  drag("space-lab/s1",header(""));
+  expect(f.sharedData.get(pref)).toEqual([empty,two,one]);
+  drag("space-s1",header(""));
+  expect(f.sharedData.get(pref)).toEqual([empty,two,{...one,members:[key("lab/s1","lab")]}]);
+  expect(localRows().slice(0,3)).toEqual([header(""),"space-s1","space-tab-original"]);
+  a.click(a.spaces(),header(""));
+  expect(row("space-s1")).toBeUndefined();
+  drag(header(""),header("empty"));
+  expect(row("space-s1")).toBeUndefined();
+  expect(row(header("")).aria_selected).toBeTrue();
+  expect(f.spaces).toEqual(original);
+  expect(f.calls).toEqual([]);
+});
+
+test("Uncategorized keeps its neighbors through category deletion and creation, even with a single custom category",()=>{
+  const {f,a,header,pref,two,empty,drag,localRows}=categoryDragFixture();
+  drag(header(""),header("two"));
+  const headings=()=>localRows().filter((id:string)=>id.startsWith("sheet-category-"));
+  f.sharedData.set(pref,[empty,two]);
+  expect(headings()).toEqual([header("empty"),header(""),header("two")]);
+  f.sharedData.set(pref,[two]);
+  expect(headings()).toEqual([header(""),header("two")]);
+  drag(header(""),header("two"));
+  expect(headings()).toEqual([header("two"),header("")]);
+  drag(header(""),header("two"));
+  const form=a.open();a.choose(form,"category-new");form.name.set_value("New");a.choose(form,"category-save");
+  const created=f.sharedData.get(pref).at(-1);
+  expect(headings()).toEqual([header(""),header("two"),header(created.id)]);
+  expect(f.sharedData.get(pref)).toEqual([two,created]);
+  expect(f.calls).toEqual([]);
+});
+
+test("category drag ignores workspace rows, cross-machine drops, cancellation and stale order without writing",()=>{
+  const {f,a,header,pref,one,two,empty,drag,localRows}=categoryDragFixture();
   const {calls,cx,sharedData}=f;
   const first=header("one"),last=header("two");
   const initial=sharedData.get(pref);
-  drag(header(""),first);
-  drag(first,header(""));
+  drag(header(""),header("two","lab"));
+  drag(header(""),"space-s2");
+  drag(header(""),header(""));
+  drag(header(""),first,()=>a.spaces().on_window_mouse_move({pressed_button:null},cx));
   drag(first,first);
   drag(first,"space-s2");
   drag(first,header("two","lab"));
   drag(first,last,()=>a.spaces().on_window_mouse_move({pressed_button:null},cx));
   drag(first,last,()=>sidebarElement(a.spaces(),"sheet-spaces").on_mouse_up({},cx));
   expect(sharedData.get(pref)).toBe(initial);
+  expect(localRows().at(-1)).toBe(header(""));
   expect(initial).toEqual([one,empty,two]);
+  // A move in another sheet may change only the virtual heading position.
+  drag(first,last,()=>sharedData.set("cn.workspace.beforeUncategorized",[]));
+  expect(sharedData.get(pref)).toBe(initial);
+  expect(localRows()[0]).toBe(header(""));
   const changed=[empty,one,two];
   drag(first,last,()=>sharedData.set(pref,changed));
   expect(sharedData.get(pref)).toBe(changed);
@@ -2058,4 +2152,129 @@ test("Show categories toggles folded workspaces immediately and persists indepen
   b.click(b.spaces(),header("one"));
   expect(ids(restored)).toContain("space-tab-shell");
   expect(ids(restored)).not.toContain("space-tab-agent");
+});
+
+test("issue 4 category creation exposes all workspaces and keeps the last keyboard choice visible",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  f.spaces.splice(0,2,...Array.from({length:70},(_,i)=>({id:"s"+i,name:"Same",folder:"/dev/"+i,tabs:[]})));
+  const dialog=a.open();
+  dialog.name.set_value("Group");
+  const key=(i:number)=>"category-space-"+JSON.stringify([null,"s"+i]);
+  f.state.height=420;
+  f.state.zoom=1.25;
+  const panel=dialog.render(f.theme);
+  for (let i=0;i<70;i++) expect(sidebarElement(panel,key(i))).toBeDefined();
+  const list=sidebarElement(panel,"category-choices");
+  expect(list.track_scroll).toBe(dialog.scroll);
+  expect(list.mode).toBe("always");
+  expect(list.h).toBeGreaterThanOrEqual(54);
+  expect(list.h).toBeLessThan(110);
+  expect(Object.hasOwn(sidebarElement(list,key(69)),"flex_none")).toBeTrue();
+  const row=(i:number)=>sidebarElement(dialog.render(f.theme),key(i));
+  row(0).on_key_down({key:"end"},f.cx);
+  expect(dialog.scroll.calls.at(-1)).toBe(69);
+  expect(row(69).track_focus).toBe(dialog.rowFocus);
+  row(69).on_key_down({key:"up"},f.cx);
+  expect(dialog.scroll.calls.at(-1)).toBe(68);
+  row(68).on_key_down({key:"down"},f.cx);
+  const last=row(69);
+  last.on_key_down({key:"space"},f.cx);
+  expect(row(69).aria_selected).toBeTrue();
+  a.choose(dialog,"category-save");
+  expect(f.sharedData.get("cn.workspace.categories")[0].members).toEqual([JSON.stringify([null,"s69"])]);
+  expect(f.sharedData.get("cn.workspace.selectedCategory").id).toBe(f.sharedData.get("cn.workspace.categories")[0].id);
+});
+
+test("issue 4 selecting a category before the workspace plus opens creation in that category",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const id="dev";
+  f.sharedData.set("cn.workspace.categories",[{id,name:"Dev",members:[]}]);
+  a.click(a.spaces(),"sheet-category-"+JSON.stringify([null,id]));
+  expect(f.sharedData.get("cn.workspace.selectedCategory")).toEqual({id,machine:null});
+  expect(sidebarElement(a.spaces(),"sheet-new-space").tooltip).toContain("Dev");
+  a.click(a.spaces(),"sheet-new-space");
+  expect(f.calls).toEqual([{op:"space.new",machine:""}]);
+});
+
+test("category selection tracks the exact machine, ignores stale clicks and clears when hidden",()=>{
+  const {f,a,key,header,pref,row}=categoryDragFixture();
+  const picked="cn.workspace.selectedCategory";
+  a.click(a.spaces(),header("empty","lab"));
+  expect(row(header("empty","lab")).aria_selected).toBeTrue();
+  expect(row(header("empty")).aria_selected).toBeFalse();
+  const old=row("sheet-new-space");
+  old.on_click({},f.cx);
+  expect(f.calls).toEqual([{op:"space.new",machine:"lab"}]);
+  a.click(a.spaces(),header("two"));
+  old.on_click({},f.cx);
+  expect(f.calls).toHaveLength(1);
+  expect(row("space-s2")).toBeUndefined();
+  f.sharedData.get(pref)[2].members.push(key("new"));
+  f.spaces.push({id:"new",name:"Second",tabs:[]});
+  f.list.shown.add("new");
+  f.sharedData.set(picked,{id:"two",machine:null,created:"new"});
+  expect(row("space-new")).toBeDefined();
+  expect(row("space-s2")).toBeDefined();
+  a.click(a.spaces(),header(""));
+  expect(f.sharedData.get(picked)).toEqual({machine:null,id:""});
+  a.click(a.spaces(),header("empty"));
+  a.click(a.menu("sheet-filter"),"menu-item-4");
+  expect(f.sharedData.get(picked)).toBeNull();
+  expect(row("sheet-new-space").tooltip).toBe("New space");
+  row("sheet-new-space").on_click({},f.cx);
+  expect(f.calls.at(-1)).toEqual({op:"space.new"});
+});
+
+test("an empty project list still exposes its saved categories as creation targets",()=>{
+  const f=sheetRows(),a=sheetActions(f);
+  f.spaces.splice(0);
+  f.sharedData.set("cn.workspace.categories",[{id:"first",name:"First",members:[]}]);
+  a.click(a.spaces(),'sheet-category-[null,"first"]');
+  expect(sidebarElement(a.spaces(),"sheet-new-space").tooltip).toContain("First");
+  a.click(a.spaces(),"sheet-new-space");
+  expect(f.calls).toEqual([{op:"space.new",machine:""}]);
+});
+
+test("disabled teams hide templates, roles and filter choices without hiding detached sessions",()=>{
+  const f=sheetRows(), a=sheetActions(f);
+  const {side,theme,state,tabs,draw,cx,calls,spaces,sharedData}=f;
+  const role={member:"dev",terminal:"t1",owner:"owner",verified_terminal:true,status:"idle"};
+  spaces[0].tabs=[{id:"cli",name:"CLI"}];
+  tabs.panes=[{tab:"cli",pane:"p1",terminal:"t1",program:{agent:true}}];
+  tabs.teams.set("s1",[{id:"tm",space:"s1",name:"Team",project:"/demo",roles:[role]}]);
+  state.native.push({space:"s1",space_name:"Project",address:"t1",tab:"cli",pane:"p1",
+    title:"Dev",status:"idle",seq:1,program:{agent:true,name:"Codex"}});
+  sharedData.set("cn.workspace.filter",["teams"]);
+  const oldNew=sidebarElement(draw()[0],"space-team-new-s1");
+  const templates=sidebarElement(side.footer(theme,false),"sheet-templates");
+  expect(side.agents.source()[0].role.member).toBe("dev");
+  state.teamsEnabled=false;
+  oldNew.on_click({},cx);templates.on_click({},cx);
+  expect(calls).toHaveLength(0);
+  for (const rail of [true,false]) expect(side.footer(theme,rail).childrenList.map((b:any)=>b.id)).toEqual(["sheet-settings"]);
+  expect(sidebarElement(draw()[0],"space-team-new-s1")).toBeUndefined();
+  expect(sidebarElement(draw()[0],"space-tab-new-s1")).toBeDefined();
+  expect(draw()[1].id).toBe("space-tab-cli");
+  expect(side.agents.source().map((r:any)=>r.address)).toEqual(["t1"]);
+  const rows=workspaceFilterRows(a.menu("sheet-filter"));
+  expect(rows.map((r:any)=>r.accessibility_label)).toEqual(["All","Agent sessions","Command lines","Show categories"]);
+  rows[0].on_click({},cx);
+  expect(draw()).toHaveLength(2);
+  expect(sharedData.get("cn.workspace.filter")).toEqual(["teams"]);
+  state.teamsEnabled=true;
+  tabs.revision++;
+  tabs.teams.set("s1",[]);
+  expect(side.agents.source().map((r:any)=>r.address)).toEqual(["t1"]);
+  expect(sidebarElement(draw()[0],"space-team-new-s1")).toBeDefined();
+});
+
+test("disabled teams invalidate a previously reviewed category deletion",()=>{
+  const {f,control,click}=categoryDeleteFixture(["idle"],1);
+  const old=control("confirm");
+  f.state.teamsEnabled=false;
+  click(old);
+  expect(f.calls).toHaveLength(0);
+  expect(control("confirm")).toBeUndefined();
+  click(control("cancel"));
+  expect(f.state.closed).toEqual(["batch"]);
 });

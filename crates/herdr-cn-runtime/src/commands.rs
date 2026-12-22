@@ -46,7 +46,7 @@ pub fn apply(db: &Connection, v: &Value) -> Result<Value> {
     match op {
         "workspace_permission_reset" => return crate::workspace_permission::reset(db, v),
         "team_create" | "team_delete" | "team_add" | "team_layout" | "team_edit"
-        | "team_permission" | "team_retry" | "team_chat" | "team_ack" | "team_answer"
+        | "team_launch_args" | "team_permission" | "team_retry" | "team_chat" | "team_ack" | "team_answer"
         | "team_online" | "team_offline" | "team_close" | "team_remove" | "team_rename" => {
             return crate::teams::mutate(db, v);
         }

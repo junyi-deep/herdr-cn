@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, cn } from "herdr";
-import { roleLabel, teamButton, teamDialog } from "./teams.js";
+import { roleLabel, teamButton, teamDialog, teamsEnabled } from "./teams.js";
 
 const reviewText = text => cn({op:"translate",text});
 const deletableRole = status => ["idle","done","unreported","failed","offline","exited","closed"].includes(status);
@@ -47,6 +47,7 @@ export class CategoryDelete {
   constructor({overlay,categoryDelete},cx) {
     this.overlay = overlay;
     this.review = categoryDelete;
+    this.hasTeams = this.review.spaces.some(s=>s.teams.length);
     const roles = this.review.spaces.flatMap(space=>space.teams.flatMap(team=>team.roles));
     this.blocked = !this.review.spaces.length || roles.some(role=>!deletableRole(role.status));
     this.manual = roles.some(role=>role.status==="unreported");
@@ -62,7 +63,8 @@ export class CategoryDelete {
   }
 
   allowed() {
-    return !this.closed && !this.submitted && !this.failed && !this.blocked && (!this.manual || this.checked);
+    return !this.closed && !this.submitted && !this.failed && !this.blocked &&
+      (!this.manual || this.checked) && (!this.hasTeams || teamsEnabled());
   }
 
   confirm(cx) {
@@ -98,11 +100,20 @@ export class CategoryDelete {
   render(t) {
     const {name,spaces} = this.review;
     const count = reviewText("Workspaces to remove")+" "+spaces.length;
+    if (this.hasTeams && !teamsEnabled()) return teamDialog(t,"category-delete",this.focus,()=>this.close(),body=>body
+      .child(div().text_color(t.blocked).whitespace_normal().child("Restore suspended teams before deleting these workspaces."))
+      .child(teamButton(t,"category-delete-cancel","Cancel",()=>this.close())));
+    const allowed = this.allowed();
     return teamDialog(t,"category-delete",this.focus,()=>this.close(),body=>body
       .child(div().font_semibold().text_size(16).child("Delete this category and all its workspaces?"))
       .child(reviewEntry(t,"name",name+" · "+count).child(reviewPair(name,count,t)))
       .child(div().line_height("20px").whitespace_normal()
-        .child("All listed terminals will stop. Unsaved input, team activity, role links and unsent messages will be lost. Files on disk and saved CLI conversations will be kept."))
+        .child(this.hasTeams ? "All listed terminals will stop. Unsaved input, team activity, role links and unsent messages will be lost. Files on disk and saved CLI conversations will be kept." :
+          "All listed terminals will stop. Unsaved input will be lost. Files on disk and saved CLI conversations will be kept."))
+      .when(this.hasTeams,el=>el.child(div().line_height("20px").whitespace_normal()
+        .child("Stopping roles unloads their team MCP and hooks. No sessions will restart or global settings change."))
+        .child(div().text_color(t.muted).line_height("20px").whitespace_normal()
+          .child("Former roles lose team access. If their old CLI processes are still running, close them manually to unload MCP and hooks.")))
       .child(v_flex().id("category-delete-list").min_w(0).w_full().max_h(270).overflow_y_scrollbar().mode("hover")
         .rounded(9).border_1().border_color(t.border).children(spaces.map((s,i)=>reviewSpace(t,s,i))))
       .when(this.blocked,el=>el.child(div().id("category-delete-blocked").text_color(t.blocked).line_height("20px")
@@ -113,6 +124,6 @@ export class CategoryDelete {
       .child(h_flex().justify_end().gap(8).flex_wrap()
         .child(teamButton(t,"category-delete-cancel","Cancel",()=>this.close()).disabled(!!this.submitted))
         .child(teamButton(t,"category-delete-confirm","Delete category and workspaces",cx=>this.confirm(cx),"danger")
-          .disabled(!this.allowed()).when(!this.allowed(),el=>el.opacity(0.45).cursor_default()))));
+          .disabled(!allowed).when(!allowed,el=>el.opacity(0.45).cursor_default()))));
   }
 }

@@ -554,6 +554,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     TeamLayoutApplied { space: String, project: String, team: String },
+    TeamMode(Value),
     WorkspaceFolderPick { space: String, project: String },
     ReviewCategory { category: Value },
     CommitCategory { overlay: String, confirm_idle: bool },

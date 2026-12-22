@@ -8,8 +8,11 @@ import { row, column, text, label, button, fields, dialogSurface } from "./contr
 import { initSearch } from "./search-picker.js";
 import { readEntry } from "./workspaces.js";
 import { sessions } from "./sessions.js";
+import { backLaunch } from "./launch-args.js";
+import { batchDialog, reviewBatch } from "./team-batch.js";
 import { forms } from "./forms.js";
 import { activity } from "./activity.js";
+import { initComposer } from "./composer.js";
 import { permissions } from "./permissions.js";
 import { dialogs } from "./dialogs.js";
 import { roleActions } from "./role-actions.js";
@@ -17,6 +20,8 @@ import { interactions } from "./interactions.js";
 import { mentions } from "./mentions.js";
 import { teamLayout } from "./team-layout.js";
 import { layoutFrame } from "./layout-frame.js";
+
+const teamsEnabled = () => checking() || cn({op:"team_enabled"})?.enabled!==false;
 
 const zh = {
   "Session layout":"会话布局", "Edit layout":"编辑布局", "Reset":"重置", "Tab":"标签页",
@@ -63,10 +68,12 @@ export default class Workbench extends View {
     this.offset = this.cursor = 0;
     this.hidden = new Set();
     this.t = this.words();
+    if (this.options.overlay && !teamsEnabled()) { this.inactive=true;return; }
     const {l} = this.t;
-    this.dialog = this.options.overlay && ["role-edit","template-copy","role-action"].includes(this.page);
+    this.dialog = this.options.overlay && ["role-edit","template-copy","role-action","launch-args","team-batch"].includes(this.page);
     if (this.dialog && !checking()) {
       if(this.page==="role-action") this.initRoleAction();
+      else if (this.page==="team-batch") reviewBatch(this);
       else this.initDialog();
     }
     this.layoutDialog = this.options.overlay && this.page==="layout-edit";
@@ -92,8 +99,10 @@ export default class Workbench extends View {
       this.initMentions(cx);
       this.chat = fields({body:""},["body"],{body:l("Message everyone or @mention a member…")});
       const ref = this.chat.body.ref;
+      initComposer(this,ref);
       ref.set_auto_grow(2,6);
       ref.on("change",(_e,cx) => {
+        this.composerReview=null;
         this.composeError = "";
         cx.notify();
       });
@@ -207,6 +216,7 @@ export default class Workbench extends View {
   fail(message) { this.review = null; this.error = this.t.l(message); }
 
   mutate(request,done) {
+    if (this.inactive || !teamsEnabled()) return;
     this.error = this.notice = "";
     const intent = JSON.stringify(request);
     if (this.pending?.intent !== intent)
@@ -234,9 +244,11 @@ export default class Workbench extends View {
 
   back() {
     if (this.menu) this.menu = null;
+    else if (this.composerReview || this.commandList) { this.composerReview=null; this.commandList=false; }
     else if (this.review) this.review = null;
     else if (this.form?.menu) this.form.menu = null;
     else if (this.edit?.menu) this.edit.menu = null;
+    else if (backLaunch(this)) return;
     else if (this.dialog) this.closeDialog();
     else if (this.layoutDialog) this.closeLayout();
     else if (this.form) this.finishForm();
@@ -250,10 +262,12 @@ export default class Workbench extends View {
   pageBody(t) {
     const {l} = t;
     if (this.dialog && this.page==="role-action") return this.roleActionBody(t);
+    if (this.dialog && this.page==="team-batch") return batchDialog(this,t);
     if (this.dialog) return this.dialogBody(t);
     if (this.form) return this.editor(t);
     if (this.docked) return this.data.team ? this.memberCards(t) : column().p(8).child(label(t,l("Open a team in the workspace.")))
       .child(button(t,"start",l("New team"),() => {
+        if (!teamsEnabled()) return;
         const s = spaces().find(s => s.active && !s.machine);
         if (s) run("tab.new",{mod:"herdr-cn",name:l("New team"),space:s.id,props:{page:"create",space:s.id,project:s.folder}});
         else run("space.new");
@@ -272,6 +286,13 @@ export default class Workbench extends View {
   render() {
     const colors = theme();
     const t = this.t = {...colors,rail:colors.canvas || colors.hover,zoom:settings().zoom || 1,...this.words()};
+    if (this.inactive || !teamsEnabled()) {
+      this.cache=this.review=this.view=null;
+      if (this.docked) return div().size_full();
+      const id=this.options.overlay;
+      return column().bg(t.surface).p(16).child(label(t,t.en?"Teams are disabled.":"小队功能已关闭。"))
+        .when(!!id,el=>el.child(button(t,"disabled-close",t.l("Close"),()=>closeOverlay(id))));
+    }
     if (!checking()) this.read();
     if (this.page==="create" || this.form?.target) this.syncLaunchPermission();
     if (this.review && !this.reviewCurrent()) this.review = null;

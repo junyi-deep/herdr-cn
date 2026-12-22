@@ -88,6 +88,13 @@ function bridge(req:any) {
     case "preferences": return {...prefs};
     case "preferences.save": return {...prefs,...req};
     case "team_views": return views;
+    case "team_enabled": return data.mode ?? {enabled:data.teamsEnabled!==false};
+    case "team_paste_image": return {path:"/tmp/fake-screenshot.png"};
+    case "team_mode": return structuredClone(data.mode);
+    case "team_batch_review": return structuredClone(data.batchReview);
+    case "team_batch":
+      if (failure) throw Error(failure);
+      return structuredClone(data.batchResult);
     case "workspace_folders": return data.previous ?? {};
     case "team_shell": if(failure) throw Error(failure);return {terminal:"t9"};
     case "team_sources": if(req.peek) {
@@ -119,7 +126,7 @@ mock.module("herdr",()=>({
   terminals:()=>data.terminals ?? [],
   layout:()=>null,window:()=>({platform:"windows"}),
   run:(op:string,args:any)=>calls.push({op,...args}),closeOverlay(id:string){calls.push({op:"closeOverlay",id})},
-  openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles(){},pickFolder:async()=>data.pickedFolder,
+  openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles:async()=>data.pickedFiles,pickFolder:async()=>data.pickedFolder,
 }));
 mock.module("gpui-kit",()=>({View:class{},div:element,svg:element,image:element}));
 mock.module("gpui-base",()=>({
@@ -198,6 +205,75 @@ function click(id:string) {
 }
 const sent = (op:string) => calls.filter(r=>r.op===op);
 
+test("team settings review, cancel, keep, exit, enable and optional restore use exact snapshots",()=>{
+  data.mode={enabled:true,suspended:false,teams:[{name:"Ops",project:"/p",id:"m1",roles:[
+    {member:"dev",owner:"o1",terminal:"t7",agent:"claude",status:"working"}]}],shells:[]};
+  view={...ui,...cnPage,render(){return this.languageAndAgents(colors)}};
+  view.initCN();
+  const choose=(action:string)=>draw().buttons.get("st-team-"+action)!({},cx);
+  choose("toggle");
+  expect(draw().labels.join(" ")).toContain("t7");
+  choose("end");choose("cancel");expect(sent("team_mode_apply")).toHaveLength(0);
+  choose("toggle");choose("keep");
+  expect(sent("team_mode_apply")[0]).toEqual({op:"team_mode_apply",action:"keep",confirmed:true,expected:data.mode});
+  choose("toggle");choose("end");choose("exit");
+  expect(sent("team_mode_apply")[1].action).toBe("exit");
+  data.mode.enabled=false;data.mode.suspended=true;data.mode.teams[0].suspended=true;
+  choose("toggle");choose("enable");
+  expect(sent("team_mode_apply")[2].action).toBe("enable");
+  data.mode.enabled=true;
+  choose("resume");choose("restore");
+  expect(sent("team_mode_apply")[3].action).toBe("restore");
+});
+
+test("native commands require exact explicit targets plus a fresh click",()=>{
+  team();draw();
+  const ref=view.chat.body.ref;
+  ref.set_value("/compact");click("team-send");
+  expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  ref.set_value("@dev /compact");click("team-send");click("team-send");
+  expect(sent("team_chat")).toHaveLength(0);
+  click("cancel-send");click("team-send");
+  view.data.conversations[0].terminal="t8";
+  click("confirm-send");
+  expect(sent("team_chat")).toHaveLength(0);
+  click("team-send");click("confirm-send");
+  expect(sent("team_chat")[0]).toMatchObject({native_command:"/compact",confirmed:true,recipients:["dev"],
+    reviewed_routes:[{member:"dev",owner:"dev-route",terminal:"t8"}]});
+  ref.set_value("@dev please explain /compact");click("team-send");
+  expect(sent("team_chat")[1].native_command).toBeUndefined();
+  click("commands");click("insert-status");
+  expect(ref.value()).toBe("/status");
+  expect(view.menu).toBe("recipients");
+  expect(draw().buttons.has("cn-recipient-all")).toBeFalse();
+});
+
+test("file and screenshot drafts never broadcast, parse paths as mentions or run native commands",async()=>{
+  team();draw();
+  const ref=view.chat.body.ref,paste=ref.listeners.get("paste_other");
+  paste({},cx);click("team-send");expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  ref.set_value("@dev file /tmp/@qa/notes");click("team-send");expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  ref.set_value("@dev contact user@qa");click("team-send");expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  ref.set_value("@dev /status");click("team-send");expect(sent("team_chat")).toHaveLength(0);
+  click("detach-0");expect(sent("team_discard_image")[0].path).toBe("/tmp/fake-screenshot.png");
+  data.pickedFiles=["/tmp/@qa sample.txt","/tmp/@qa sample.txt"];
+  let task:Promise<void>|undefined;
+  draw().buttons.get("cn-attach")!({},{...cx,spawn:(f:Function)=>task=f(cx)});
+  await task;
+  paste({},cx);ref.set_value("@dev ");click("team-send");click("confirm-send");
+  expect(sent("team_chat")[0]).toMatchObject({recipients:["dev"],attachments:["/tmp/@qa sample.txt","/tmp/fake-screenshot.png"]});
+  expect(view.files).toEqual([]);
+});
+
+test("review rejects unavailable targets and edits invalidate confirmations",()=>{
+  team();draw();const ref=view.chat.body.ref;
+  ref.set_value("@dev @qa /status");click("team-send");
+  expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  ref.set_value("@dev /status");click("team-send");
+  ref.set_value("@qa /status");expect(draw().buttons.has("cn-confirm-send")).toBe(false);
+  expect(sent("team_chat")).toHaveLength(0);
+});
+
 async function openSearch() {
   const {default:Search}=await import("../defaults/mods/cn-search/main.js");
   options={overlay:"quick"};
@@ -270,6 +346,64 @@ test("only a live request can show approval controls and a changed route revokes
   revision++;draw();
   ui.buttons.get("cn-deny-r1")!({},cx);
   expect(sent("team_respond")).toHaveLength(1);
+});
+
+function roleChange() {
+  team();
+  const original={display_name:"原审阅者",role:"Reviewer",prompt:"原始提示词\n请先检查。"};
+  data.team.crew=structuredClone(crew);
+  Object.assign(data.team.crew.members[1],original);
+  const card={kind:"role_update",member:"dev",owner:"dev-route",target:"qa",id:"edit-1",live:true,
+    expires:Math.floor(Date.now()/1000)+120,before:original,
+    after:{display_name:"审阅者",role:"审计",prompt:"核对".repeat(500)+"\n结束"}};
+  data.interactions=[card];
+  return card;
+}
+
+test("MCP role changes show the complete original and proposed values and bind one decision to the proposer",()=>{
+  const card=roleChange();
+  for (const width of [280,810]) {
+    draw().sizes.get("cn-root")!({width},cx);
+    const {labels,buttons}=draw();
+    for (const value of [...Object.values(card.before),...Object.values(card.after)]) expect(labels).toContain(value);
+    expect(labels.join(" ")).toContain("@dev");
+    expect(labels.join(" ")).toContain("@qa");
+    for (const name of ["cn-allow-edit-1","cn-answer-edit-1"]) expect(buttons.has(name)).toBeFalse();
+  }
+  expect(sent("team_respond")).toHaveLength(0);
+  const ui=draw(), apply=ui.buttons.get("cn-role-apply-edit-1")!;
+  apply({},cx);apply({},cx);ui.buttons.get("cn-role-deny-edit-1")!({},cx);
+  const replies=sent("team_respond");
+  expect(replies).toHaveLength(1);
+  expect(replies[0]).toEqual({op:"team_respond",...scope,id:"m1",member:"dev",owner:"dev-route",
+    request:"edit-1",kind:"role_update",decision:"allow",operation_id:expect.any(String)});
+  expect(sent("team_edit")).toHaveLength(0);
+  expect(sent("team_permission")).toHaveLength(0);
+});
+
+test("MCP role changes show only proposed fields and support a single explicit denial",()=>{
+  const card=roleChange();
+  data.interactions=[{...card,before:{prompt:card.before.prompt},after:{prompt:""}}];
+  const {labels}=draw();
+  expect(labels).toContain("清空");
+  expect(labels).not.toContain(card.after.role);
+  expect(labels).not.toContain(card.before.role);
+  click("role-deny-edit-1");
+  expect(sent("team_respond")[0]).toMatchObject({kind:"role_update",decision:"deny",request:"edit-1"});
+});
+
+test("MCP role decisions expire on changed targets, changed proposals, switched teams or stale routes",()=>{
+  for (const invalidate of [()=>data.interactions=[],()=>data.conversations[0].owner="new-route",
+    ()=>data.team.crew.members[1].prompt="edited by user",()=>data.interactions[0].after.prompt="changed",
+    ()=>views[0].active=false,()=>views[0].terminal="t7"]) {
+    roleChange();const apply=draw().buttons.get("cn-role-apply-edit-1")!;
+    invalidate();revision++;draw();apply({},cx);
+  }
+  const card=roleChange();
+  data.interactions=[{...card,id:"no-live",live:false},{...card,id:"expired",expires:1},
+    {...card,id:"wrong",target:"missing"},{...card,id:"bad",after:{...card.after,permission:"full"}}];
+  expect([...draw().buttons.keys()].some(key=>key.startsWith("cn-role-apply-"))).toBeFalse();
+  expect(sent("team_respond")).toHaveLength(0);
 });
 
 test("question cards combine multiple options with a custom answer and preserve a chat draft",()=>{
@@ -378,7 +512,7 @@ test("team deletion requires explicit confirmation and cannot drift onto another
   data.teams = [{...scope,id:"m2",name:"测试组"}];
   open().confirm(cx);
   expect(sent("team_delete")).toHaveLength(0);
-  data.teams.push({...scope,id:"m1",name:"测试组"});
+  data.teams.push({...scope,id:"m1",name:"测试组",roles:[],tool_owners:[]});
   const dialog = open();
   failure = "transaction rolled back";
   draw().buttons.get("team-delete-confirm")!({},cx);
@@ -398,7 +532,7 @@ test("team deletion requires explicit confirmation and cannot drift onto another
 test("release and delete only stops reviewed idle roles, with no retry or silent fallback",()=>{
   const role={owner:"one",member:"qa",status:"idle",terminal:"t1"};
   const offline={owner:"two",member:"dev",status:"offline",terminal:""};
-  const team={...scope,id:"m1",name:"测试组",roles:[role,offline]};
+  const team={...scope,id:"m1",name:"测试组",roles:[role,offline],tool_owners:[]};
   data.teams=[team];
   const open=()=>{
     const dialog=new DeleteTeam({overlay:"o",deleteTeam:{...scope,id:team.id,name:team.name}},cx);
@@ -430,6 +564,61 @@ test("release and delete only stops reviewed idle roles, with no retry or silent
   open().buttons.get("team-delete-confirm")!({},cx);
   expect(sent("team_delete")[2]).not.toHaveProperty("release");
   expect(sent("terminal.kill")).toHaveLength(0);
+});
+
+test("delete requires stopping roles with team tools and never silently includes inherited terminals",()=>{
+  const tool={owner:"one",member:"dev",status:"idle",terminal:"t1"};
+  const inherited={owner:"two",member:"qa",status:"working",terminal:"t2"};
+  const team={...scope,id:"m1",name:"测试组",roles:[tool,inherited],tool_owners:["one"],prior_tools:true};
+  data.teams=[team];
+  const open=()=>{
+    const dialog=new DeleteTeam({overlay:"o",deleteTeam:{...scope,id:team.id,name:team.name}},cx);
+    view={render:()=>dialog.render(colors)};
+    return dialog;
+  };
+  const dialog=open();
+  const visible=draw();
+  expect(visible.labels.join(" ")).toContain("MCP and hooks");
+  expect(visible.labels.join(" ")).toContain("close them manually");
+  expect(visible.buttons.has("team-delete-confirm")).toBeFalse();
+  expect(visible.buttons.has("team-delete-release")).toBeFalse();
+  dialog.confirm(cx);
+  expect(sent("team_delete")).toHaveLength(0);
+  const partial=visible.buttons.get("team-delete-tools")!;
+  team.tool_owners=["two"];
+  partial({},cx);
+  expect(sent("team_delete")).toHaveLength(0);
+  team.tool_owners=["one"];
+  for (const status of ["disconnected","uncertain"]) {
+    tool.status=status;
+    open();
+    expect(draw().labels.join(" ")).toContain("Check the original terminals and Core connection");
+    expect(Array.from(draw().buttons.keys())).toEqual(["team-delete-cancel"]);
+  }
+  tool.status="waiting_permission";
+  open();
+  expect(Array.from(draw().buttons.keys())).toEqual(["team-delete-cancel"]);
+  tool.status="unreported";
+  open();
+  draw().buttons.get("team-delete-tools")!({},cx);
+  expect(sent("team_delete")[0].release).toEqual({name:team.name,roles:[tool,inherited],confirm_idle:true,
+    tool_owners:["one"],tools_only:true});
+  inherited.status="idle";
+  tool.status="idle";
+  open();
+  draw().buttons.get("team-delete-release")!({},cx);
+  expect(sent("team_delete")[1].release).toEqual({name:team.name,roles:[tool,inherited],confirm_idle:false,
+    tool_owners:["one"],tools_only:false});
+  team.roles=[tool];
+  open();
+  expect(draw().buttons.has("team-delete-tools")).toBeFalse();
+  expect(draw().buttons.has("team-delete-confirm")).toBeFalse();
+  expect(draw().buttons.has("team-delete-release")).toBeTrue();
+  draw().buttons.get("team-delete-cancel")!({},cx);
+  expect(sent("team_delete")).toHaveLength(2);
+  data.teams=[{...team,tool_owners:undefined}];
+  open();
+  expect(Array.from(draw().buttons.keys())).toEqual(["team-delete-cancel"]);
 });
 
 test("proxy editor submits a masked credential only to the host and scrubs failed attempts",()=>{
@@ -2588,4 +2777,283 @@ test("typing in a truncated source list gets a fresh ticket and ignores obsolete
   expect(sent("team_sources")[3]).toMatchObject({query:"second",ticket:"lookup"});
   acceptSearch();click("create");
   expect(sent("team_create")[0].sources.dev.id).toBe(data.sources[0].id);
+});
+
+function launchTemplate(extra:string[]=["--effort","high"]) {
+  const template={...crew,members:[
+    {...crew.members[0],args:["-p","work","-c","legacy=protected"]},
+    {...crew.members[1],args:["--system-prompt","private text","--model=opus"]},
+    {...crew.members[1],id:"ops",args:extra},
+  ]};
+  data.crews=[template];start("create");click("choose-crew1");click("launch-options");
+  return template;
+}
+function argumentEdit(row:string,text:string) {
+  click("launch-"+row);
+  const ref=view.launchDraft.edit.input.args.ref;
+  ref.set_value(text);
+  click("launch-apply");
+  return ref;
+}
+test("launch arguments patch just the selected CLI, support exceptions and preserve template options",()=>{
+  const template=launchTemplate();
+  const screen=draw().labels.join(" ");
+  expect(screen).not.toContain("private text");
+  expect(screen).not.toContain("legacy=protected");
+  const path="~/.claude/Team Settings.json";
+  expect(argumentEdit("all-claude",'claude --settings "'+path+'"').active).toBeFalse();
+  expect(view.launchDraft.changes.size).toBe(2);
+  click("launch-edit-qa");
+  const input=view.launchDraft.edit.input.args.ref;
+  expect(input.value()).toBe('--model opus --settings "'+path+'"');
+  input.set_value('  --settings "C:\\Users\\Team Files\\qa.json" --model opus --verbose');
+  click("launch-apply");
+  argumentEdit("edit-dev","codex --profile=work");
+  click("create");
+  expect(sent("team_create")[0]).toMatchObject({template,launch_args:[
+    {member:"qa",args:["--system-prompt","private text","--model=opus","--settings","C:\\Users\\Team Files\\qa.json","--verbose"]},
+    {member:"ops",args:["--effort","high","--settings",path]},
+  ]});
+  expect(template.members[1].args).toEqual(["--system-prompt","private text","--model=opus"]);
+  expect(sent("save_crew")).toHaveLength(0);
+});
+
+test("launch arguments reject unsupported commands, preserve private settings and discard stale edits",()=>{
+  launchTemplate(["--settings",'{"env":{"test":"private"}}']);
+  expect(draw().labels.join(" ")).not.toContain("private");
+  const ref=argumentEdit("all-claude","--settings ~/new.json");
+  expect(view.error).toContain("受保护");
+  expect(view.launchDraft.changes.size).toBe(0);
+  for (const bad of ['--settings "unclosed.json',"--settings //remote/a.json","--permission-mode x",
+      "--model foo --model bar","--resume other","--verbose ; echo test",'--model ""']) {
+    ref.set_value(bad);
+    click("launch-apply");
+    expect(view.error).toBeTruthy();
+    expect(view.launchDraft.changes.size).toBe(0);
+  }
+  click("create");expect(sent("team_create")).toHaveLength(0);
+  click("launch-cancel");expect(ref.active).toBeFalse();
+  argumentEdit("edit-dev","--profile research");
+  click("launch-reset-dev");
+  expect(view.launchDraft.changes.size).toBe(0);
+  click("launch-edit-dev");
+  const stale=draw().buttons.get("cn-launch-apply")!;
+  click("change");stale({},cx);click("choose-crew1");click("create");
+  expect(sent("team_create")[0]).not.toHaveProperty("launch_args");
+});
+
+test("launch arguments support a settings command and legacy literal rows on add",()=>{
+  const original=["--system-prompt","--model keep this prompt\nunchanged"];
+  data.crews=[{...crew,members:[{...crew.members[1],args:original}]}];
+  click("edit-crew1");click("form-save");
+  expect(sent("save_crew")[0].crew.members[0].args).toEqual(original);
+  team("roles");click("live-add");click("member-3-advanced");
+  const input=view.form.rows[0].input.args.ref;
+  input.set_value('--settings "bad.json');
+  click("form-save");expect(sent("team_add")).toHaveLength(0);
+  input.set_value('--settings "~/my team/work.json"\n--model\nsonnet');
+  click("form-save");
+  expect(sent("team_add")[0].member.args).toEqual(["--settings","~/my team/work.json","--model","sonnet"]);
+  click("live-add");click("member-3-advanced");
+  view.form.rows[0].input.args.ref.set_value('--settings="~/my team/work.json" --verbose');
+  click("form-save");
+  expect(sent("team_add")[1].member.args).toEqual(["--settings=~/my team/work.json","--verbose"]);
+});
+
+test("launch arguments keep existing fields when picking files and ignore callbacks after escape",async()=>{
+  launchTemplate();click("launch-edit-qa");
+  const pick=()=>{
+    let task:Promise<void>|undefined;
+    draw().buttons.get("cn-launch-file")!({},{...cx,spawn:(f:Function)=>task=f(cx)});
+    return task;
+  };
+  data.pickedFiles=["/tmp/a team's settings.json"];
+  await pick();
+  expect(view.launchDraft.edit.input.args.ref.value()).toBe('--settings "/tmp/a team\'s settings.json" --model opus');
+  const pending=pick();
+  view.back();
+  await pending;
+  expect(view.launchDraft.edit).toBeNull();
+  expect(view.launchDraft.changes.size).toBe(0);
+  expect(view.error).toBe("");
+});
+
+test("launch arguments review only changed roles, explicitly confirm full access and idle before resuming",()=>{
+  team("roles");
+  Object.assign(data.conversations[0],{session:"existing",status:"unreported",permission:"full"});
+  openDialog("launch-settings","launch-args");
+  argumentEdit("edit-dev","codex -p work");
+  click("launch-review");
+  expect(draw().labels).toContain("保留完全授权并重启");
+  click("launch-confirm");expect(sent("team_launch_args")).toHaveLength(0);
+  click("launch-idle-dev");click("launch-back");click("launch-review");
+  click("launch-confirm");expect(sent("team_launch_args")).toHaveLength(0);
+  click("launch-idle-dev");
+  const confirm=draw().buttons.get("cn-launch-confirm")!;
+  confirm({},cx);confirm({},cx);
+  const requests=sent("team_launch_args");
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({...scope,id:"m1",expected_crew:crew,confirm_replace:true,
+    confirm_full:true,confirm_resume:true,changes:[{member:"dev",permission:"full",owner:"dev-route",
+      expected_status:"unreported",args:["-p","work"],confirm_idle:true}]});
+  expect(requests[0].operation_id).toBeTruthy();
+  expect(sent("closeOverlay")).toHaveLength(1);
+});
+
+test("launch arguments cannot follow a stale role header into a different team",()=>{
+  team("roles");
+  const old=draw().buttons.get("cn-launch-settings")!;
+  data.team.id=views[0].id="different";
+  revision++;draw();
+  old({},cx);
+  expect(sent("openOverlay")).toHaveLength(0);
+});
+
+test("launch arguments never replace an unknown, busy or switched session and save stopped roles without launching",()=>{
+  for (const [status,session] of [["idle",""],["working","old"],["done","old"]]) {
+    team("roles");Object.assign(data.conversations[0],{status,session});
+    openDialog("launch-settings","launch-args");
+    argumentEdit("edit-dev","--model beta");click("launch-review");
+    if (status==="done") {
+      data.conversations[0].session="different";
+      click("launch-confirm");
+    }
+    expect(view.error).toBeTruthy();
+    click("dialog-close");
+  }
+  expect(sent("team_launch_args")).toHaveLength(0);
+  team("roles");openDialog("launch-settings","launch-args");
+  argumentEdit("edit-qa","--model sonnet");
+  click("launch-review");
+  expect(draw().labels.join(" ")).toContain("仅保存");
+  failure="update failed";click("launch-confirm");
+  expect(view.error).toContain("update failed");
+  expect(view.launchDraft.changes.size).toBe(1);
+  failure="";click("launch-review");click("launch-confirm");
+  expect(sent("team_launch_args").at(-1).changes).toEqual([
+    {member:"qa",permission:"inherit",owner:"old",expected_status:"failed",args:["--model","sonnet"]}]);
+  expect(sent("team_retry")).toHaveLength(0);
+  expect(sent("terminal.show")).toHaveLength(0);
+});
+
+test("disabled teams remove search filters and stale jumps, detached roles stay ordinary sessions",async()=>{
+  const role={member:"dev",display_name:"开发者",owner:"original",terminal:"t1",verified_terminal:true,status:"idle"};
+  data.terminals=[{address:"t1",state:"live"}];
+  data.teams=[{...scope,id:"tm",name:"开发小队",roles:[role]}];
+  workspaces[0].tabs=[{id:"original",name:"CLI"}];
+  data.panes=[{pane:"pa",tab:"original",terminal:"t1",name:"开发者"}];
+  await openSearch();
+  draw().buttons.get("jump-kind-role")!({},cx);
+  const old=draw().buttons.get("jump-result-0")!;
+  data.teamsEnabled=false;
+  old({},cx);
+  expect(sent("tab.new")).toHaveLength(0);
+  const list=draw();
+  expect(list.buttons.has("jump-kind-team")).toBeFalse();
+  expect(list.buttons.has("jump-kind-role")).toBeFalse();
+  expect(list.labels.join(" ")).not.toContain("开发小队");
+  list.buttons.get("jump-kind-session")!({},cx);
+  draw().buttons.get("jump-result-0")!({},cx);
+  expect(sent("pane.focus")).toEqual([{op:"pane.focus",pane:"pa"}]);
+});
+
+test("disabled teams prevent stale create actions and hide workbench controls",()=>{
+  data.crews=[crew];start("create");click("choose-crew1");
+  const old=draw().buttons.get("cn-create")!;
+  data.teamsEnabled=false;
+  old({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  expect(draw().buttons.size).toBe(0);
+  team("roles");expect(draw().buttons.size).toBe(0);
+  data.teamsEnabled=true;
+  expect(draw().buttons.has("cn-launch-settings")).toBeTrue();
+});
+
+function batchDialog(action:"online"|"offline") {
+  team("roles");
+  data.conversations[0].status="working";
+  data.conversations[1].status="offline";
+  data.conversations[1].permission="full";
+  const offline=action==="offline";
+  data.batchReview={id:"m1",name:"Demo",...scope,action,roles:data.conversations.map((r:any,i:number)=>({
+    ...r,agent:crew.members[i].agent,permission:r.permission ?? "inherit",terminal:r.terminal ?? "",
+    skip:offline ? i===1 : i===0,reason:"",
+  }))};
+  data.batchResult={id:"m1",action,roles:[
+    {member:"dev",state:offline?"offline":"skipped",error:""},
+    {member:"qa",state:offline?"skipped":"starting",error:""},
+  ]};
+  openDialog("batch-"+action,"team-batch");
+  expect(sent("team_batch_review").at(-1)).toEqual({op:"team_batch_review",id:"m1",...scope,action});
+}
+
+test("batch force-offline shows scope, interruption and skips, and cancel invalidates queued clicks",()=>{
+  batchDialog("offline");
+  const panel=draw(), message=panel.labels.join(" ");
+  for (const word of ["中断","Demo","@dev","@qa","跳过"]) expect(message).toContain(word);
+  const old=panel.buttons.get("cn-batch-confirm")!;
+  click("batch-close");old({},cx);
+  expect(sent("closeOverlay")).toHaveLength(1);
+  expect(sent("team_batch")).toHaveLength(0);
+});
+
+test("batch confirmation binds the original roster and cannot close or relaunch twice",()=>{
+  for (const action of ["offline","online"] as const) {
+    batchDialog(action);
+    const panel=draw(), confirm=panel.buttons.get("cn-batch-confirm")!;
+    if (action==="online") expect(panel.labels.join(" ")).toContain("完全授权");
+    const count=sent("team_batch").length;
+    confirm({},cx);confirm({},cx);
+    expect(sent("team_batch")).toHaveLength(count+1);
+    const req=sent("team_batch").at(-1);
+    expect(req).toMatchObject({id:"m1",...scope,action,confirmed:true,expected:data.batchReview});
+    expect(req.operation_id).toBeTruthy();
+    expect(req.confirm_full===true).toBe(action==="online");
+    expect(draw().buttons.has("cn-batch-confirm")).toBeFalse();
+    expect(draw().labels.join(" ")).toContain(action==="offline"?"已下线":"已提交");
+    if (action==="offline") expect(draw().labels.join(" ")).not.toContain("启动进度");
+  }
+  for (const op of ["team_close","team_online","team_retry","team_offline"]) expect(sent(op)).toHaveLength(0);
+});
+
+test("batch role failures require a fresh review, and skipped full-access roles never authorize another role",()=>{
+  batchDialog("online");
+  data.batchResult.roles[1]={member:"qa",state:"failed",error:"Cannot resume"};
+  click("batch-confirm");
+  expect(draw().labels.join(" ")).toContain("Cannot resume");
+  data.batchReview.roles[1].reason="Missing history";
+  click("batch-refresh");
+  expect(draw().labels.join(" ")).toContain("Missing history");
+  expect(draw().buttons.has("cn-batch-confirm")).toBeFalse();
+  data.batchReview.roles[1].reason="";
+  data.batchReview.roles[1].permission="inherit";
+  data.conversations[1].permission="inherit";
+  data.batchReview.roles[0].permission="full";
+  data.conversations[0].permission="full";
+  click("batch-refresh");
+  expect(sent("team_batch")).toHaveLength(1);
+  click("batch-confirm");
+  expect(sent("team_batch").at(-1).confirm_full).not.toBeTrue();
+  expect(sent("team_batch").at(-1).operation_id).not.toBe(sent("team_batch")[0].operation_id);
+});
+
+test("batch review rejects stale owners, disabled teams and changed active panes without submitting",()=>{
+  for (const change of [()=>views[0].pane="other",()=>data.conversations[0].owner="new-owner",
+      ()=>views[0].id="other",()=>data.teamsEnabled=false]) {
+    data.teamsEnabled=true;
+    batchDialog("offline");
+    const confirm=draw().buttons.get("cn-batch-confirm")!;
+    change();confirm({},cx);
+  }
+  expect(sent("team_batch")).toHaveLength(0);
+});
+
+test("a lost batch response leaves the operation unconfirmed and never auto-replays",()=>{
+  batchDialog("offline");failure="No receipt";
+  const confirm=draw().buttons.get("cn-batch-confirm")!;
+  confirm({},cx);confirm({},cx);
+  expect(draw().labels.join(" ")).toContain("No receipt");
+  expect(draw().buttons.has("cn-batch-confirm")).toBeFalse();
+  click("batch-refresh");
+  expect(sent("team_batch")).toHaveLength(1);
 });

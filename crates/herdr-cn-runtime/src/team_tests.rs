@@ -7,6 +7,13 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tempfile::TempDir;
 
+#[path = "launch_args_tests.rs"]
+mod launch_args_tests;
+#[path = "team_mode_tests.rs"]
+mod team_mode_tests;
+#[path = "team_batch_tests.rs"]
+mod team_batch_tests;
+
 #[derive(Default)]
 struct Roles {
     launched: Vec<String>,
@@ -90,7 +97,14 @@ impl Transport for Roles {
     fn reconnect(&mut self, _: &Target) -> Result<Receipt, String> {
         panic!("Do not auto-resume a role")
     }
+
+    fn native_command(&mut self, t: &Target, command: &str) -> Result<Receipt, DeliveryError> {
+        self.deliver(t, command)
+    }
 }
+
+#[path = "team_composer_tests.rs"]
+mod composer_tests;
 
 fn open(home: &Path) -> Store {
     let mut s = Store::open(home).unwrap();
@@ -100,6 +114,10 @@ fn open(home: &Path) -> Store {
 }
 
 fn create(s: &mut Store) -> Value {
+    create_with(s, None)
+}
+
+fn create_with(s: &mut Store, permission: Option<Permission>) -> Value {
     s.request(
         &json!({"op":"save_crew","crew":{"id":"pair","name":"前后端","members":[
             {"id":"前端","agent":"codex","role":"开发者","duty":"开发"},
@@ -108,7 +126,11 @@ fn create(s: &mut Store) -> Value {
     )
     .unwrap();
     let tpl = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
-    let cmd = json!({"op":"team_create","space":"s1","project":s.root,"template":tpl,"name":"联调","operation_id":"test-create"});
+    let mut cmd = json!({"op":"team_create","space":"s1","project":s.root,"template":tpl,"name":"联调","operation_id":"test-create"});
+    if let Some(mode) = permission {
+        cmd["permission"] = json!(mode);
+        cmd["confirm_full"] = json!(mode == Permission::Full);
+    }
     let t = s.request(&cmd).unwrap();
     assert_eq!(s.request(&cmd).unwrap(), t);
     json!({"op":"team_snapshot","space":"s1","project":s.root,"id":t["id"]})
@@ -252,6 +274,8 @@ fn sidebar_lists_only_current_scoped_roles_without_private_session_data() {
     req["project"] = json!("other");
     assert_eq!(s.request(&req).unwrap()["teams"], json!([]));
     req["project"] = json!("");
+    assert!(s.request(&deletion(&scope)).is_err());
+    observe_exits(&mut s, &scope);
     s.request(&deletion(&scope)).unwrap();
     assert_eq!(s.request(&req).unwrap()["teams"], json!([]));
 }
@@ -260,6 +284,53 @@ fn deletion(scope: &Value) -> Value {
     let id = scope["id"].as_str().unwrap();
     json!({"op":"team_delete","operation_id":format!("team-delete-{id}"),
         "id":id,"space":scope["space"],"project":scope["project"]})
+}
+
+fn observe_exits(s: &mut Store, scope: &Value) {
+    let snapshot = s.request(scope).unwrap();
+    for role in snapshot["conversations"].as_array().unwrap() {
+        let t = target(&s.db, role["owner"].as_str().unwrap()).unwrap();
+        let result = Roles {
+            exited: true,
+            ..Roles::default()
+        }
+        .probe(&t);
+        crate::teams::probed(&s.db, &t, &result).unwrap();
+    }
+}
+
+#[test]
+fn deletion_requires_tool_exit_even_when_the_launch_receipt_is_missing() {
+    for mode in [Permission::Collaboration, Permission::Full] {
+        let dir = TempDir::new().unwrap();
+        let mut s = open(dir.path());
+        let scope = create_with(&mut s, Some(mode));
+        let review = json!({"op":"teams","space":"s1","roles":true,"delete_review":scope["id"]});
+        let remove = deletion(&scope);
+        assert_eq!(
+            s.request(&review).unwrap()["teams"][0]["tool_owners"],
+            json!([])
+        );
+        let pending = prepare(&mut s, true).unwrap().unwrap();
+        assert!(s.request(&remove).is_err());
+        let mut f = Roles {
+            lose_launch_address: true,
+            ..Roles::default()
+        };
+        pending.run(&mut f).commit(&mut s.db).unwrap();
+        assert!(s.request(&remove).is_err());
+        run(&mut s, &mut f);
+        let data = s.request(&review).unwrap();
+        let team = &data["teams"][0];
+        let owners = team["tool_owners"].as_array().unwrap();
+        assert_eq!(owners.len(), 2);
+        for role in team["roles"].as_array().unwrap() {
+            assert!(owners.contains(&role["owner"]));
+        }
+        assert!(s.request(&remove).is_err());
+        observe_exits(&mut s, &scope);
+        s.request(&remove).unwrap();
+    }
 }
 
 #[test]
@@ -275,7 +346,9 @@ fn release_rejects_stale_last_member_and_keeps_the_team_on_partial_failure() {
     let roster = before["conversations"].as_array().unwrap().iter().map(|r| {
         json!({"member":r["member"],"owner":r["owner"],"terminal":r["terminal"],"status":r["status"]})
     }).collect::<Vec<_>>();
-    req["release"] = json!({"name":before["team"]["name"],"roles":roster});
+    req["release"] = json!({"name":before["team"]["name"],"roles":roster,
+        "tool_owners":crate::teams::tool_owners(&store.db,scope["id"].as_str().unwrap()).unwrap(),
+        "tools_only":false});
     drop(store);
     let rt = crate::Runtime::start_teams(dir.path().into(), f).unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -635,6 +708,7 @@ fn layout_update_guards_the_scope_and_preserves_live_routes_and_old_presets() {
         s.request(&scope).unwrap()["conversations"],
         expected["conversations"]
     );
+    observe_exits(&mut s, &scope);
     s.request(&deletion(&scope)).unwrap();
     assert!(s.request(&edit).is_err());
     assert!(s.request(&scope).is_err());
@@ -855,6 +929,8 @@ fn deleting_a_team_is_scoped_persistent_and_does_not_retain_late_reports() {
     f.lose_receipt = true;
     run(&mut s, &mut f); // one uncertain, one pending
     assert_eq!(f.sent.len(), 1);
+    assert!(s.request(&remove).is_err());
+    observe_exits(&mut s, &scope);
     assert_eq!(s.request(&remove).unwrap(), json!({"id":id}));
     assert!(s.request(&scope).is_err());
     assert_eq!(s.request(&second).unwrap(), unaffected);
@@ -958,7 +1034,7 @@ fn deleting_during_a_claim_never_restarts_work_or_blocks_the_worker() {
     for phase in ["initializing", "launched", "sending", "sent", "probing"] {
         let dir = TempDir::new().unwrap();
         let mut s = open(dir.path());
-        let scope = create(&mut s);
+        let scope = create_with(&mut s, Some(Permission::Inherit));
         let mut f = Roles::default();
         if !matches!(phase, "initializing" | "launched") {
             run(&mut s, &mut f);
@@ -1000,7 +1076,7 @@ fn deleting_during_a_claim_never_restarts_work_or_blocks_the_worker() {
 fn failed_delete_rolls_back_the_team_and_does_not_revoke_its_claim() {
     let dir = TempDir::new().unwrap();
     let mut s = open(dir.path());
-    let scope = create(&mut s);
+    let scope = create_with(&mut s, Some(Permission::Inherit));
     let action = prepare(&mut s, true).unwrap().unwrap();
     s.db.execute_batch(
         "CREATE TEMP TRIGGER reject_operation BEFORE INSERT ON operations
@@ -1986,6 +2062,11 @@ fn team_permission_reapplies_default_without_disturbing_a_matching_active_role()
             .role_permissions
             .is_empty()
     );
+    let review = s
+        .request(&json!({"op":"teams","roles":true,"space":"s1","delete_review":scope["id"]}))
+        .unwrap();
+    assert_eq!(review["teams"][0]["prior_tools"], true);
+    observe_exits(&mut s, &scope);
     s.request(&deletion(&scope)).unwrap();
     let stored: String =
         s.db.query_row("SELECT request FROM operations WHERE id='all'", [], |r| {

@@ -3,6 +3,8 @@ import { h_flex, v_flex } from "gpui-base";
 import { avatar } from "./portraits.js";
 import { belongsToWorkspace, localWorkspace, previousFolders } from "./workspace-folders.js";
 
+export const teamsEnabled = () => checking() || typeof cn !== "function" || cn({op:"team_enabled"})?.enabled!==false;
+
 // Both sidebar instances are independent VMs. Cache only display metadata
 // for visible local workspaces. Never read the feed or guess by pane title.
 const cache = new Map();
@@ -22,6 +24,7 @@ export function readTeams(sp) {
     }
     try {
       const data = cn({op:"teams",space:w.id,project:folders.length ? "" : w.folder || "",roles:true});
+      if (data.disabled) { cache.clear();return new Map(); }
       const items = (data.teams ?? []).filter(team => team.id && team.space === w.id &&
         belongsToWorkspace(w,team.project,history))
         .map(team => ({...team,roles:(team.roles ?? []).map(displayRole)}));
@@ -42,6 +45,7 @@ function displayRole(role) {
 }
 
 export function openTeam(row,team,role) {
+  if (!teamsEnabled()) return;
   const w = !row.machine && localWorkspace(row.id);
   if (!w || (team && (team.space!==w.id || !belongsToWorkspace(w,team.project)))) return;
   const props = {page:team?"team":"create",space:w.id,project:team?.project ?? w.folder ?? ""};
@@ -60,15 +64,16 @@ export const roleAvatar = (t,role,size) => avatar(t,{...role,id:role.member},siz
 
 // A sheet-side dialog lives in a separate mod scope. Match the workbench's
 // border and inset while leaving height to the measured content.
-export function teamDialog(t,id,focus,close,body) {
+export function teamDialog(t,id,focus,close,body,layout) {
   // The scrollbar bounds clip their contents. Keep the curved surface and
   // its shadow outside those bounds, and the padding inside the scroll area.
   return v_flex().id(id).track_focus(focus).min_w(0).min_h(0).max_h_full()
     .m(9).rounded(16).shadow_sm().overflow_hidden()
     .bg(t.surface).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
     .on_key_down((e,cx)=>{if(e.key==="escape"){cx.stop_propagation();close();}})
-    .child(v_flex().id(id+"-scroll").w_full().min_h(0).flex_shrink(1).overflow_y_scrollbar().mode("hover")
-      .child(body(v_flex().w_full().flex_none().p(20).gap(12))));
+    .child(layout ? body(layout) :
+      v_flex().id(id+"-scroll").w_full().min_h(0).flex_shrink(1).overflow_y_scrollbar().mode("hover")
+        .child(body(v_flex().w_full().flex_none().p(20).gap(12))));
 }
 
 export const teamButton=(t,id,label,click,kind)=>h_flex().id(id).role("button").tab_index(0)
@@ -90,6 +95,7 @@ export function teamMenu({id,space,project,name},role) {
 export function contextMenu(el,options) {
   const show=cx=>{
     cx.stop_propagation();
+    if (["team","role"].includes(options.menu) && !teamsEnabled()) return;
     const space = options.menu==="space";
     const category = options.menu==="category";
     openOverlay({mod:"sheet-side",kind:"popup",width:category?284:space?228:216,height:category?120:space?310:84,props:options});

@@ -181,6 +181,7 @@ fn apply(db: &Connection, d: &Value) -> Result<()> {
         "消息路由不匹配 / Report route mismatch"
     );
     if !m.space.is_empty() {
+        crate::team_mode::active(db, &m.id)?;
         ensure!(
             !m.cancelled
                 && task == TEAM_NOTE

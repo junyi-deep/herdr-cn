@@ -109,7 +109,7 @@ export function member(view,key,seed) {
     cwd:seed?.cwd,worktree:seed?.worktree,cli:seed?.cli || inherited.cli,
     args:seed?.args?.length ? seed.args.join("\n") : inherited.args,
   },["prompt","args"],{cwd:t.l("Use the project folder"),args:t.l("No extra arguments")});
-  const m = {key,agent,input,avatar:seed?.avatar || "",advanced:false,inherited,edits:{},
+  const m = {key,agent,input,original:seed,avatar:seed?.avatar || "",advanced:false,inherited,edits:{},
     explicit:{cli:!!seed?.cli,args:!!seed?.args?.length},fresh:!seed,legacyDuty:seed?.duty};
   input.cwd.ref.on("change",(_e,cx) => {
     if (view.form?.menu === "member-"+key+"-worktree") view.form.menu = null;

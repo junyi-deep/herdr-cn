@@ -5,6 +5,7 @@ import { DeleteTeam } from "./delete-team.js";
 import { CategoryDialog, categoryMenuItems } from "./categories.js";
 import { CategoryDelete } from "./category-delete.js";
 import { RenameTeam } from "./rename-team.js";
+import { teamsEnabled } from "./teams.js";
 
 export function sidebarDialog(options, cx) {
   if (!options?.overlay) return null;
@@ -17,7 +18,7 @@ export function sidebarDialog(options, cx) {
 
 export function templateButton(t, narrow, button) {
   const label = "Team templates";
-  const openTemplates = () => run("mod.open", { name: "herdr-cn" });
+  const openTemplates = () => { if (teamsEnabled()) run("mod.open", { name: "herdr-cn" }); };
   if (narrow) return button(t, "sheet-templates", "layers", label, openTemplates).w(22);
   return h_flex().id("sheet-templates").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
     .role("button").tab_index(0).accessibility_label(label).tooltip(label)
@@ -28,6 +29,7 @@ export function templateButton(t, narrow, button) {
 }
 
 export function editTeam({id, name, space, project}, action) {
+  if (!teamsEnabled()) return;
   const target = {id, name, space, project};
   openOverlay({mod:"sheet-side", kind:"dialog", frame:"none", modal:true, width:420,
     props:action === "rename" ? {renameTeam:target} : {deleteTeam:target}});
@@ -49,6 +51,7 @@ export function branchItems({menu, overlay, space, tab, target, member, owner,ca
       return;
     }
     if (menu === "team") return editTeam(target, action);
+    if (!teamsEnabled()) return;
     openOverlay({mod:"herdr-cn", kind:"dialog", frame:"none", modal:true, width:420,
       props:{page:"role-action", action, space:target.space, project:target.project, team:target.id, member, owner}});
   };

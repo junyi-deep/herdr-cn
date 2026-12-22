@@ -1,6 +1,6 @@
 import { div } from "gpui-kit";
 import { h_flex, Input, InputState } from "gpui-base";
-import { teamDialog, teamButton } from "./teams.js";
+import { teamDialog, teamButton, teamsEnabled } from "./teams.js";
 import { closeOverlay, cn, run } from "herdr";
 import { belongsToWorkspace, localWorkspace } from "./workspace-folders.js";
 
@@ -23,7 +23,7 @@ export class RenameTeam {
   }
 
   save(cx) {
-    if (this.closed) return;
+    if (this.closed || !teamsEnabled()) return;
     const {id,space,project,name:expected_name}=this.team;
     const name=this.name.value().trim();
     if (!name || [...name].length>64 || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) {

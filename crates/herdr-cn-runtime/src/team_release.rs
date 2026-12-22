@@ -42,7 +42,27 @@ fn plan(store: &mut Store, req: &Value) -> Result<(Vec<Value>, Vec<Value>)> {
         !store.updating && req == &expected && review["roles"].as_array() == Some(&after),
         CHANGED
     );
-    let stops = plan_roles(store, &mut m, &mut after, review["confirm_idle"] == true)?;
+    let tools = teams::tool_owners(&store.db, &m.id)?;
+    let only_tools = review["tools_only"] == true;
+    ensure!(
+        if tools.is_empty() {
+            review.get("tool_owners").is_none() && !only_tools
+        } else {
+            review["tool_owners"] == json!(tools)
+                && review["tools_only"].is_boolean()
+                && tools
+                    .iter()
+                    .all(|owner| after.iter().any(|r| r["owner"] == *owner))
+        },
+        CHANGED
+    );
+    let stops = plan_roles(
+        store,
+        &mut m,
+        &mut after,
+        review["confirm_idle"] == true,
+        only_tools.then_some(&tools),
+    )?;
     ensure!(!stops.is_empty(), CHANGED);
     Ok((stops, after))
 }
@@ -52,10 +72,13 @@ fn plan_roles(
     m: &mut Mission,
     after: &mut [Value],
     confirm_idle: bool,
+    only: Option<&[String]>,
 ) -> Result<Vec<Value>> {
     let mut stops = Vec::new();
     for role in after {
-        if team_lifecycle::stopped(role["status"].as_str().unwrap_or_default()) {
+        if team_lifecycle::stopped(role["status"].as_str().unwrap_or_default())
+            || only.is_some_and(|owners| !owners.iter().any(|owner| role["owner"] == *owner))
+        {
             continue;
         }
         ensure!(!bridge::pending(store, &role["owner"]), CHANGED);
@@ -103,6 +126,7 @@ fn verify_workspace_teams(store: &Store, spaces: &[String], reviewed: &[Value]) 
             !space.is_empty() && space.trim() == space && seen.insert(space),
             CHANGED
         );
+        ensure!(!crate::team_mode::workspace(&store.db, space)?, crate::team_mode::PAUSED);
         let snapshot = sidebar::teams(store, &json!({"space":space}))?;
         for team in snapshot["teams"]
             .as_array()
@@ -208,7 +232,9 @@ impl Runtime {
             for team in &mut after {
                 let mut m = teams::scoped(&store.db, team).map_err(diagnostic)?;
                 let roles = team["roles"].as_array_mut().ok_or(CHANGED)?;
-                stops.extend(plan_roles(store, &mut m, roles, confirm_idle).map_err(diagnostic)?);
+                stops.extend(
+                    plan_roles(store, &mut m, roles, confirm_idle, None).map_err(diagnostic)?,
+                );
             }
         }
         if !stops.is_empty() {
@@ -245,7 +271,7 @@ impl Runtime {
         };
         self.stop_reviewed(stops, stop)?;
         // Another window can edit the team between Core calls. Commit only
-        // if the reviewed owners are all still stopped and nobody joined.
+        // if the selected owners stopped and all retained routes still match.
         let mut guard = shared.lock()?;
         let store = guard.as_mut().ok_or(STOPPED)?;
         if shared.stop.load(Ordering::Acquire) || roster(store, &req).map_err(diagnostic)? != after

@@ -151,9 +151,10 @@ impl AppWindow {
         if project == folder {
             return Ok(());
         }
-        let list = crate::cn::call(json!({"op":"teams","space":id}), false)?;
+        // Hidden teams still need their original project when restored.
+        let teams = crate::cn::workspace_teams(id)?;
         let space = self.model.space_mut(id).ok_or(CHANGED)?;
-        change_root(space, folder, &list["teams"]);
+        change_root(space, folder, &teams);
         self.sync(window, cx);
         self.flush_documents(false, window, cx);
         Ok(())

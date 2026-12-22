@@ -15,6 +15,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "role_settings.rs"]
+mod role_settings;
+#[path = "codex_session.rs"]
+pub(super) mod codex_session;
+
 pub struct Local;
 
 pub(super) fn connection() -> Result<Arc<Core>, String> {
@@ -199,7 +204,12 @@ fn codex_hook(helper: &Path) -> Option<String> {
     ))
 }
 
-fn team_tools(t: &Target, spool: &Path, args: &mut Vec<String>) -> Result<(), String> {
+fn team_tools(
+    t: &Target,
+    spool: &Path,
+    args: &mut Vec<String>,
+    mut settings: Value,
+) -> Result<(), String> {
     check_permission_args(&t.member, t.permission)?;
     let helper = reporter()?;
     let mut service = json!(["--mcp", spool, t.mission, t.ownership, t.member.id]);
@@ -214,7 +224,7 @@ fn team_tools(t: &Target, spool: &Path, args: &mut Vec<String>) -> Result<(), St
             // JSON string/array quoting is valid TOML for these values. Pass
             // one config value to this process only, never edit CODEX_HOME.
             args.extend(["-c".into(), format!(
-                "mcp_servers.herdr_team={{command={},args={service},enabled_tools=[\"send_message\",\"ask_user\"],tools={{send_message={{approval_mode=\"approve\"}},ask_user={{approval_mode=\"approve\"}}}}}}", json!(helper))]);
+                "mcp_servers.herdr_team={{command={},args={service},enabled_tools=[\"send_message\",\"ask_user\",\"list_roles\",\"update_role\"],tools={{send_message={{approval_mode=\"approve\"}},ask_user={{approval_mode=\"approve\"}},list_roles={{approval_mode=\"approve\"}},update_role={{approval_mode=\"approve\"}}}}}}", json!(helper))]);
             if let Some(hook) = codex_hook(&helper) {
                 // Trust review is the user's choice in /hooks. Don't disable
                 // existing hooks or set any trust or feature overrides.
@@ -229,16 +239,18 @@ fn team_tools(t: &Target, spool: &Path, args: &mut Vec<String>) -> Result<(), St
             // Claude's exec form avoids shell parsing, including on Windows.
             let handler =
                 json!({"type":"command","command":helper,"args":["--hook","claude"],"timeout":105});
-            let settings = json!({"hooks":{
+            settings["hooks"] = json!({
                 "PermissionRequest":[{"hooks":[handler]}],
                 "PreToolUse":[{"matcher":"^AskUserQuestion$","hooks":[handler]}]
-            }});
+            });
             args.extend([
                 "--mcp-config".into(),
                 config.to_string(),
                 "--allowedTools".into(),
                 "mcp__herdr_team__send_message".into(),
                 "mcp__herdr_team__ask_user".into(),
+                "mcp__herdr_team__list_roles".into(),
+                "mcp__herdr_team__update_role".into(),
                 "--settings".into(),
                 settings.to_string(),
             ]);
@@ -251,8 +263,17 @@ fn team_tools(t: &Target, spool: &Path, args: &mut Vec<String>) -> Result<(), St
     Ok(())
 }
 
-/// The prompt stays a single argument, including newlines and shell metacharacters.
+#[cfg(test)]
 fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), String> {
+    command_with_env(t, launch, &mut json!({}))
+}
+
+/// The prompt stays a single argument, including newlines and shell metacharacters.
+fn command_with_env(
+    t: &Target,
+    launch: Launch<'_>,
+    env: &mut Value,
+) -> Result<(Vec<String>, String), String> {
     let m = &t.member;
     let mut args = program(m)?;
     if matches!(m.agent.as_str(), "claude" | "codex")
@@ -282,7 +303,15 @@ fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), Stri
     if cfg!(windows) && t.task == "@team" && m.agent == "codex" {
         args.extend(["-c".into(), "tui.disable_paste_burst=true".into()]);
     }
-    args.extend(m.args.clone());
+    let settings = if matches!(launch, Launch::Standby { .. })
+        && t.task == "@team"
+        && m.agent == "claude"
+    {
+        role_settings::apply(t, &mut args, env)?
+    } else {
+        args.extend(m.args.clone());
+        json!({})
+    };
     if t.permission != Permission::Inherit {
         let Launch::Standby { spool, .. } = launch else {
             return Err("需要重新初始化小队角色 / Expected a new team terminal".into());
@@ -290,7 +319,7 @@ fn command(t: &Target, launch: Launch<'_>) -> Result<(Vec<String>, String), Stri
         if t.task != "@team" || t.bound {
             return Err("小队路由不匹配 / Invalid team route".into());
         }
-        team_tools(t, spool, &mut args)?;
+        team_tools(t, spool, &mut args, settings)?;
     }
     let mut session = t.session.clone();
     let resume = matches!(launch, Launch::Resume);
@@ -531,7 +560,7 @@ fn awaiting_codex_tools(t: &Target, record: &Value, spool: &Path) -> bool {
         && !herdr_cn_runtime::mcp_ready(spool, &t.ownership)
 }
 
-pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
+pub(super) fn route_records(core: &Core, t: &Target) -> Result<Vec<Value>, String> {
     let team = t.task == "@team" && !t.bound;
     let mut query = json!({"labels":{"herdr-cn.route":t.ownership}});
     if team {
@@ -540,12 +569,19 @@ pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
         // of exit. An empty result alone never authorizes a replacement.
         query["all"] = json!(true);
     }
-    let response = core
+    let mut response = core
         .call_timeout("terminal.list", query, Duration::from_secs(3))
         .map_err(|e| format!("Core 查询中断 / Cannot query Core · {e:#}"))?;
-    let list = response["terminals"]
-        .as_array()
-        .ok_or("Core 缺少终端列表 / Invalid terminal.list")?;
+    response["terminals"].as_array_mut().map(std::mem::take)
+        .ok_or_else(|| "Core 缺少终端列表 / Invalid terminal.list".into())
+}
+
+pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
+    inspect_records(core, t, &route_records(core,t)?)
+}
+
+pub(super) fn inspect_records(core: &Core, t: &Target, list: &[Value]) -> Result<Probe, String> {
+    let team = t.task == "@team" && !t.bound;
     if list.len() > 1 {
         return Ok(Probe::Missing(
             "重复的会话归属，请人工核对 / Duplicate route labels".into(),
@@ -620,6 +656,9 @@ pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     {
         return Ok(Probe::Missing("会话标识冲突 / Session ID mismatch".into()));
     }
+    if team && t.member.agent == "codex" && let Err(error) = codex_session::reported(record, session) {
+        return Ok(Probe::Missing(error.into()));
+    }
     // Core may recover a kept terminal after a signal. Only ordinary exits
     // and kills are final, even when --keep was enabled.
     if team
@@ -655,16 +694,24 @@ pub(super) fn inspect(core: &Core, t: &Target) -> Result<Probe, String> {
     }))
 }
 
+pub(super) fn check_settings(t: &Target) -> Result<(), String> {
+    check_standby_args(&t.member)
+        .and_then(|()| role_settings::apply(t, &mut Vec::new(), &mut json!({})))
+        .map(|_| ())
+        .map_err(|e| format!("@{} · {e}", t.member.id))
+}
+
 // Check history and launch arguments before consenting to a terminal stop.
 // The current process is expected to own this UUID. launch() rechecks both
 // the saved transcript and exclusive use after Core has confirmed its exit.
 pub(super) fn check_restart(t: &Target, permission: Permission) -> Result<(), String> {
-    let (_, home) = super::sources::profile("claude")?;
+    let agent = &t.member.agent;
+    let (_, home) = super::sources::profile(agent)?;
     let cwd = Path::new(folder(&t.member));
-    if !herdr_cn_runtime::native::check_session("claude", &home, cwd, &t.session)
+    if !herdr_cn_runtime::native::check_session(agent, &home, cwd, &t.session)
         .is_ok_and(|item| item.is_some())
     {
-        return Err("未找到当前目录的 Claude 原会话历史，已保留终端。首次对话保存后再试 / No saved Claude history in this folder. Terminal kept. Retry after the session is saved.".into());
+        return Err("未找到当前目录的原会话历史，已保留终端。首次对话保存后再试 / No saved session history in this folder. Terminal kept. Retry after the session is saved.".into());
     }
     if permission != Permission::Inherit && !reporter()?.is_file() {
         return Err("缺少随包小队通信程序 / Missing bundled team helper".into());
@@ -676,12 +723,13 @@ pub(super) fn check_restart(t: &Target, permission: Permission) -> Result<(), St
         mode: SourceMode::Resume,
         id: std::mem::take(&mut next.session),
     });
-    command(
+    command_with_env(
         &next,
         Launch::Standby {
             key: "",
             spool: &crate::mods::app_dir().join("mission/spool"),
         },
+        &mut json!({}),
     )?;
     Ok(())
 }
@@ -712,7 +760,8 @@ fn claude_team_name(t: &Target, argv: &mut Vec<String>, untitled: bool) {
 }
 
 fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, DeliveryError> {
-    let (mut argv, session) = command(t, mode).map_err(Failed)?;
+    let mut env = hc::terminal_env(None).map_err(Failed)?;
+    let (mut argv, session) = command_with_env(t, mode, &mut env).map_err(Failed)?;
     let new = !matches!(mode, Launch::Resume);
     if new {
         // Never recreate a route if the write succeeded but its receipt was lost.
@@ -731,7 +780,6 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
             ));
         }
     }
-    let mut env = hc::terminal_env(None).map_err(Failed)?;
     let untitled = if let Some(source) = &t.source {
         super::sources::verify(
             core,
@@ -746,6 +794,10 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
     };
     directory(&t.member, new).map_err(Failed)?;
     if let Launch::Standby { key, spool } = mode {
+        if t.task == "@team" && !t.bound && t.member.agent == "codex" && t.source.is_none() {
+            let (var, home) = super::sources::profile("codex").map_err(Failed)?;
+            env[var] = json!(home);
+        }
         if t.task == "@team" && !t.bound && t.member.agent == "claude" {
             // Core can outlive the desktop. Keep new roles in the same
             // explicitly selected profile as discovery and --resume.
@@ -785,12 +837,20 @@ fn launch(core: &Core, t: &Target, mode: Launch<'_>) -> Result<Receipt, Delivery
         "keep":false,"no_parent":true,"env":env});
     let result = core
         .call("terminal.run", request)
-        .map_err(|e| match hc::error_kind(&e) {
-            Some("spawn_failed" | "invalid_params" | "denied") => Failed(format!(
-                "无法启动 {} / Agent launch failed · {e:#}",
-                t.member.agent
-            )),
-            _ => Uncertain(format!("启动结果不确定 / Launch unconfirmed · {e:#}")),
+        .map_err(|e| {
+            // A spawn error can include portions of the original RPC.
+            let detail = if t.member.args.iter().any(|a| a.starts_with("--settings")) {
+                String::new()
+            } else {
+                format!(" · {e:#}")
+            };
+            match hc::error_kind(&e) {
+                Some("spawn_failed" | "invalid_params" | "denied") => Failed(format!(
+                    "无法启动 {} / Agent launch failed{detail}",
+                    t.member.agent
+                )),
+                _ => Uncertain(format!("启动结果不确定 / Launch unconfirmed{detail}")),
+            }
         })?;
     let terminal = result["address"]
         .as_str()
@@ -852,7 +912,12 @@ impl Transport for Local {
         launch(&core, t, Launch::Standby { key, spool })
     }
     fn probe(&mut self, t: &Target) -> Result<Probe, String> {
-        inspect(connection()?.as_ref(), t)
+        let core = connection()?;
+        if t.task == "@team" && !t.bound && t.member.agent == "codex" && t.session.is_empty() {
+            let (_, home) = super::sources::profile("codex")?;
+            return codex_session::probe(&core, t, &home);
+        }
+        inspect(&core, t)
     }
     fn deliver(&mut self, t: &Target, prompt: &str) -> Result<Receipt, DeliveryError> {
         let core = connection().map_err(Retry)?;
@@ -898,6 +963,35 @@ impl Transport for Local {
             })?;
         send_receipt(t, receipt, &result)
     }
+    fn native_command(&mut self, t: &Target, command: &str) -> Result<Receipt, DeliveryError> {
+        // Slash commands are input to the existing CLI, never a shell line or
+        // an initialization prompt. A local command need not start a model turn.
+        if !matches!(command, "/compact" | "/status")
+            || !matches!(t.member.agent.as_str(), "claude" | "codex")
+            || t.task != "@team" || t.bound || !is_local_terminal(&t.terminal) {
+            return Err(Failed("不支持该命令 / Invalid CLI command".into()));
+        }
+        let core = connection().map_err(Failed)?;
+        let Probe::Live(mut receipt) = inspect(&core, t).map_err(Failed)? else {
+            return Err(Failed("角色已离线 / Role offline".into()));
+        };
+        if receipt.terminal != t.terminal || !matches!(receipt.status.as_str(), "idle" | "done") {
+            return Err(Failed("请等待角色空闲 / Wait for the role to be idle".into()));
+        }
+        let mut args = json!({"terminal":t.terminal, "text":command, "force":false});
+        // 0.1.23 exposes only idle and working as conditional send values.
+        if receipt.status == "idle" {
+            args["if"] = json!("idle");
+        }
+        let reply = core.call_timeout("terminal.send", args, Duration::from_secs(68))
+            .map_err(|e| match hc::error_kind(&e) {
+                Some("blocked" | "status_mismatch" | "not_found" | "finished" | "invalid_params" | "denied") =>
+                    Failed("命令未发送，请核对终端 / Command not sent. Check the terminal".into()),
+                _ => Uncertain("未收到回执，请检查原终端 / Unconfirmed command. Inspect the terminal".into()),
+            })?;
+        if reply["started"] == true { receipt.status = "working".into(); }
+        Ok(receipt)
+    }
     fn reconnect(&mut self, t: &Target) -> Result<Receipt, String> {
         let core = connection()?;
         match inspect(&core, t)? {
@@ -934,6 +1028,51 @@ mod tests {
             .unwrap(),
         }
     }
+    #[test]
+    fn role_settings_merge_once_without_exposing_api_credentials() {
+        let tmp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("配置 文件.json");
+        let mut t = target();
+        t.task = "@team".into();
+        t.member.agent = "claude".into();
+        t.member.cwd = tmp.to_string_lossy().into_owned();
+        t.member.args = vec!["--settings".into(), "配置 文件.json".into(), "--verbose".into()];
+        let launch = Launch::Standby { key: "init", spool: &tmp };
+        std::fs::write(&file, json!({"env":{"ANTHROPIC_AUTH_TOKEN":"test-secret"},
+            "model":"sonnet","effortLevel":"high"}).to_string()).unwrap();
+        for permission in [Permission::Inherit, Permission::Collaboration, Permission::Full] {
+            t.permission = permission;
+            let mut env = json!({"TERM":"original"});
+            let (args, _) = command_with_env(&t, launch, &mut env).unwrap();
+            assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+            assert!(args.iter().all(|a| !a.contains("test-secret")));
+            assert_eq!(env["TERM"], "original");
+            assert!(args.iter().any(|a| a == "--verbose"));
+            let settings = &args[args.iter().position(|a| a == "--settings").unwrap()+1];
+            if permission == Permission::Inherit {
+                assert_eq!(Path::new(settings), file);
+            } else {
+                let doc: Value = serde_json::from_str(settings).unwrap();
+                assert_eq!(doc["model"], "sonnet");
+                assert_eq!(doc["effortLevel"], "high");
+                assert!(doc["hooks"]["PermissionRequest"].is_array());
+                assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "test-secret");
+                assert!(doc.get("env").is_none());
+            }
+        }
+        for invalid in [
+            json!({"env":{"NODE_OPTIONS":"test-secret"}}),
+            json!({"hooks":{"PreToolUse":"test-secret"}}),
+            json!({"permissions":{"defaultMode":"bypassPermissions"}}),
+        ] {
+            std::fs::write(&file, invalid.to_string()).unwrap();
+            assert!(!command(&t, launch).unwrap_err().contains("test-secret"));
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert!(command(&t, launch).is_err());
+    }
+
     #[test]
     fn team_access_is_scoped_to_stdio_tools_and_reviewable_hooks_until_full_consent() {
         for agent in ["claude", "codex"] {
@@ -973,11 +1112,13 @@ mod tests {
                         config["mcpServers"]["herdr_team"]["command"],
                         json!(reporter().unwrap())
                     );
-                    assert!(args.windows(4).any(|p| p
+                    assert!(args.windows(6).any(|p| p
                         == [
                             "--allowedTools",
                             "mcp__herdr_team__send_message",
                             "mcp__herdr_team__ask_user",
+                            "mcp__herdr_team__list_roles",
+                            "mcp__herdr_team__update_role",
                             "--settings"
                         ]));
                     let settings: Value = serde_json::from_str(
@@ -1004,7 +1145,7 @@ mod tests {
                         .find(|s| s.starts_with("mcp_servers.herdr_team="))
                         .unwrap();
                     assert!(config.contains(&format!("args={expected},")));
-                    assert!(config.contains(r#"enabled_tools=["send_message","ask_user"]"#));
+                    assert!(config.contains(r#"enabled_tools=["send_message","ask_user","list_roles","update_role"]"#));
                     assert!(config.contains(r#"send_message={approval_mode="approve"}"#));
                     assert!(config.contains(r#"ask_user={approval_mode="approve"}"#));
                     // A path containing e.g. Windows delayed expansion marks
@@ -1332,6 +1473,41 @@ mod tests {
         };
         assert!(matches!(launch(&core, &t, mode), Err(Uncertain(_))));
     }
+    #[test]
+    fn codex_session_requires_matching_history_and_a_fresh_route() {
+        let tmp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = tmp.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut t = target();
+        t.task = "@team".into();
+        t.session.clear();
+        t.member.cwd = tmp.to_string_lossy().into_owned();
+        let core = team_core(|_| unreachable!());
+        let id = Uuid::new_v4().to_string();
+        let record = json!({"address":t.terminal,"state":"live","cwd":t.member.cwd,
+            "argv":[t.member.cli],"labels":labels(&core,&t,""),"foreground":{"pid":123},
+            "status":{"app":"codex","session_id":id,"state":"idle"}});
+        let check = |after: Value| {
+            let mut first = Some(record.clone());
+            let core = team_core(move |_| json!({"terminals":[first.take().unwrap_or_else(|| after.clone())]}));
+            codex_session::probe(&core, &t, &tmp).unwrap()
+        };
+        assert!(matches!(check(record.clone()), Probe::Live(r) if r.session.is_empty()));
+        std::fs::write(path.join(format!("rollout-2026-01-01-{id}.jsonl")),
+            json!({"type":"session_meta","payload":{"id":id,"cwd":tmp,"source":"cli"}}).to_string()).unwrap();
+        assert!(matches!(check(record.clone()), Probe::Live(r) if r.session == id));
+        let mut changed = record.clone();
+        changed["foreground"]["pid"] = json!(456);
+        assert!(matches!(check(changed),Probe::Live(r) if r.session.is_empty()));
+        let mut conflict = record.clone();
+        conflict["report"] = json!({"session_id":Uuid::new_v4().to_string()});
+        assert!(matches!(check(conflict),Probe::Missing(_)));
+        let mut moved = record.clone();
+        moved["labels"]["herdr-cn.route"] = json!("other");
+        assert!(matches!(check(moved),Probe::Missing(_)));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn codex_startup_requires_tools_for_new_launches_only() {
         let mut t = target();

@@ -7,6 +7,61 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 
 const KEY: &str = "cn.workspace.categories";
+const SELECTED: &str = "cn.workspace.selectedCategory";
+
+// space.new is asynchronous and run() returns no ID to the sidebar. Capture
+// the destination before launch, never from whichever row is active later.
+pub(super) fn capture(mut launch: super::TerminalLaunch, person: bool) -> super::TerminalLaunch {
+    if person
+        && mods::shared("cn.workspace.showCategories") != Some(Value::Bool(false))
+        && let Some(selected) = mods::shared(SELECTED)
+        && selected.get("machine") == Some(&json!(launch.machine))
+        && let Some(id) = selected["id"].as_str()
+        && let Some(groups) = mods::shared(KEY)
+        && let Some(items) = groups.as_array()
+        && !items.is_empty()
+        && (id.is_empty() || items.iter().filter(|item| item["id"] == id).count() == 1)
+        && let super::LaunchTarget::Space { category, .. } = &mut launch.target
+    {
+        *category = Some(id.to_owned());
+    }
+    launch
+}
+
+pub(super) fn assign_new(space: &model::Space, category: Option<String>) {
+    let Some(id) = category else { return };
+    let Some(mut groups) = mods::shared(KEY) else {
+        return;
+    };
+    let Some(items) = groups.as_array_mut() else {
+        return;
+    };
+    let key = Value::String(json!([space.machine, space.id]).to_string());
+    // Re-read membership so a concurrent rename/reorder survives, a deleted
+    // category is not recreated, and no existing membership can be stolen.
+    if (!id.is_empty() && items.iter().filter(|item| item["id"] == id).count() != 1)
+        || items
+            .iter()
+            .any(|item| item["members"].as_array().is_none_or(|m| m.contains(&key)))
+    {
+        return;
+    }
+    if !id.is_empty()
+        && let Some(item) = items.iter_mut().find(|item| item["id"] == id)
+        && let Some(members) = item["members"].as_array_mut()
+    {
+        members.push(key);
+        mods::set_shared(KEY.into(), groups);
+    }
+    if let Some(mut selected) = mods::shared(SELECTED)
+        && selected["machine"] == json!(space.machine)
+        && selected["id"] == id
+    {
+        selected["created"] = json!(space.id);
+        mods::set_shared(SELECTED.into(), selected);
+    }
+}
+
 const CHANGED: &str =
     "分类、工作区或会话已变化，请重新核对 / Category or workspace changed. Review again.";
 const UNAVAILABLE: &str =
@@ -64,6 +119,9 @@ fn other_categories(category: &Value) -> Result<Value, String> {
 }
 
 fn roster(space: &str) -> Result<Vec<Value>, String> {
+    if crate::cn::suspended_workspace(space) {
+        return Err(super::teams::SUSPENDED.into());
+    }
     let result = crate::cn::call(json!({"op":"teams","space":space,"roles":true}), false)?;
     let mut roster = Vec::new();
     for team in result["teams"].as_array().ok_or(CHANGED)? {

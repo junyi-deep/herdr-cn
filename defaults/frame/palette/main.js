@@ -175,7 +175,12 @@ function entries(mods = []) {
   const all = list.map((e) => ({ ...e, id: `${e.name}:${JSON.stringify(e.args)}` }));
   if (!mods.length) return all;
   const have = new Set(all.map((e) => entryId(e.name, e.args)));
-  for (const p of mods) {
+  const enabled = typeof cn !== "function" || cn({op:"team_enabled"})?.enabled !== false;
+  for (let p of mods) {
+    if (!enabled && p.command === "mod.open") {
+      if (p.args?.name === "herdr-cn") continue;
+      if (p.args?.name === "cn-search") p = {...p, title:"Search workspaces and sessions…", words:"增强搜索 快速跳转 定位 查找 工作区 会话 workspace session search"};
+    }
     const e = modEntry(p, known);
     const id = e && entryId(e.name, e.args);
     if (!e || have.has(id)) continue;

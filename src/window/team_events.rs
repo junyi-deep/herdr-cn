@@ -22,6 +22,17 @@ impl AppWindow {
     }
 
     pub(in crate::window) fn sync_team_seats(&mut self) {
+        self.recover_team_returns();
+        if self.model.tabs().any(|tab| {
+            tab.root
+                .panes()
+                .into_iter()
+                .any(|n| matches!(n.content(),Some(Content::Mod{name,..}) if name=="herdr-cn"))
+        }) && crate::cn::call(json!({"op":"team_enabled"}), false)
+            .is_ok_and(|mode| mode["enabled"] == false)
+        {
+            super::team_mode::hide_pages(&mut self.model);
+        }
         self.retain_terminal_views();
         self.watch_team_seats();
     }
@@ -63,7 +74,8 @@ impl AppWindow {
     // Revalidate before reattach_if_needed can reuse a short address.
     // Preserve the ordering: a handoff or dropped view already requires sync.
     pub(in crate::window) fn team_listing_changed(&mut self) -> bool {
-        self.check_team_handoffs(true)
+        self.recover_team_returns()
+            || self.check_team_handoffs(true)
             || (!self.swapped.is_empty()
                 && (self.retain_terminal_views() || self.refresh_team_views(true)))
     }
@@ -184,7 +196,12 @@ impl AppWindow {
             .live
             .get(addr)
             .ok_or_else(|| format!("no running terminal {addr:?}"))?;
-        if role_terminal(record) {
+        if role_terminal(record)
+            && !(self.model.pane_of(addr).is_some()
+                && record["labels"]["herdr-cn.mission"]
+                    .as_str()
+                    .is_some_and(crate::cn::suspended_team))
+        {
             return Err("请在所属小队打开角色终端 / Open the role in its own team".into());
         }
         Ok(self.model.pane_of(addr))

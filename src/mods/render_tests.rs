@@ -200,6 +200,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             "revision" => json!(1),
             "preferences" => json!({"locale": "en", "claude": "/fixture/claude", "codex": "/fixture/codex"}),
             "translate" => request["text"].clone(),
+            "team_enabled" => json!({"enabled":true,"suspended":false}),
             "team_views" => json!([{"page":"team","id":"demo","active":true,"space":"s1","tab":"tab1","pane":"p1","project":"/tmp"}]),
             "templates" | "teams" => json!({"crews":[],"teams":[]}),
             "team_snapshot" => json!({
@@ -984,6 +985,7 @@ fn proxy_address_click_retains_focus_through_input_paste_and_redraw(cx: &mut Tes
     let page = include_str!("../../defaults/frame/settings/pages/cn.js")
         .replace("import * as app from \"herdr\";", "const app = {cn: () => ({mode:'http',address:'',username:''})};");
     std::fs::write(staged.0.join("proxy.js"), page).unwrap();
+    std::fs::write(staged.0.join("team-mode.js"), include_str!("../../defaults/frame/settings/pages/team-mode.js")).unwrap();
     std::fs::write(staged.0.join("main.js"), r##"
 import { View, div } from "gpui-kit";
 import { cnPage } from "./proxy.js";

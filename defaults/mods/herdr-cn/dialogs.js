@@ -5,6 +5,7 @@ import { actions, row, column, title, label, button, field, fields, release, val
 import { currentPermission } from "./permissions.js";
 import { avatarPicker, initAvatar } from "./avatars.js";
 import { initRole, commitRole, rolePicker } from "./members.js";
+import { initLaunch, launchDialog, resetLaunch } from "./launch-args.js";
 
 // Keep the editor in its own overlay. Only pass the route, never field values
 // or the current terminal contents, through overlay props.
@@ -33,6 +34,7 @@ export const dialogs = {
       if (!data) return this.fail("The workspace is unavailable.");
       this.data = data;
       const team = data.team;
+      if (this.page==="launch-args") return initLaunch(this);
       if (this.page==="template-copy") {
         if (!team.crew.members.length) return this.fail("Add a role before saving a template.");
         this.editCrew({name:team.name,members:team.crew.members,layout:team.layout,tab_names:team.tab_names});
@@ -51,6 +53,7 @@ export const dialogs = {
   closeDialog() {
     if (this.closed) return;
     this.closed = true;
+    resetLaunch(this);
     this.releaseForm();
     release(this.edit?.input);
     release(this.edit?.avatarInput);
@@ -76,6 +79,7 @@ export const dialogs = {
   },
 
   dialogBody(t) {
+    if (this.page==="launch-args") return launchDialog(this,t);
     if (this.form) return this.editor(t);
     const {l} = t, edit = this.edit;
     const box = column().gap(t.shortEditor?8:12).child(row().justify_between()

@@ -2,9 +2,10 @@ import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { cn } from "herdr";
 import { teamTip } from "./workspace-folders.js";
-import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, teamStatus, contextMenu, teamMenu } from "./teams.js";
+import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, teamStatus, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
 
 export function withTeamAgents(native, sp, grouped) {
+  if (!teamsEnabled()) return native;
   const bySpace = readTeams(sp);
   const active = cn({op:"team_views"})?.find(v=>v.active && v.page==="team");
   const verified = new Map();

@@ -475,7 +475,7 @@ fn release_request(f: &Fixture) -> Value {
     json!({"op":"team_delete","id":id,"space":"s","project":f.home.path(),
         "operation_id":format!("team-delete-{id}"), "release":{"name":"测试","roles":[
             {"member":MEMBER,"owner":f.owner,"status":"idle","terminal":"t1b"}
-        ],"confirm_idle":false}})
+        ],"confirm_idle":false,"tool_owners":[f.owner],"tools_only":false}})
 }
 
 fn workspace_review(rt: &Runtime, space: &str) -> Vec<Value> {
@@ -755,6 +755,14 @@ fn release_checks_the_review_then_frees_only_the_confirmed_session() {
     let f = Fixture::new();
     let req = release_request(&f);
     let reject = |_: &Target, _: &str| panic!("stale or replayed stop");
+    let mut direct = req.clone();
+    direct.as_object_mut().unwrap().remove("release");
+    assert!(f.rt.request(direct).unwrap_err().contains("MCP"));
+    for field in ["tool_owners", "tools_only"] {
+        let mut stale = req.clone();
+        stale["release"].as_object_mut().unwrap().remove(field);
+        assert!(f.rt.delete_releasing_roles(stale, reject).is_err());
+    }
     for field in ["owner", "member", "terminal", "status"] {
         let mut stale = req.clone();
         stale["release"]["roles"][0][field] = json!("changed");
@@ -791,6 +799,48 @@ fn release_checks_the_review_then_frees_only_the_confirmed_session() {
     let remaining = f.rt.request(json!({"op":"teams","space":"s"})).unwrap();
     assert_eq!(remaining["teams"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["teams"][0]["id"], f.other);
+    // The old hook cannot request approval using a saved launch credential.
+    assert!(
+        f.live(approval(), Duration::from_secs(2))
+            .join()
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn delete_only_tool_roles_leaves_the_inherited_terminal_running() {
+    let f = Fixture::with_second_status("working");
+    let snapshot = f.rt.request(f.scope.clone()).unwrap();
+    f.rt.request(
+        json!({"op":"team_add","space":"s","project":f.home.path(),"id":f.scope["id"],
+        "expected_crew":snapshot["team"]["crew"],"permission":"inherit",
+        "member":{"id":"manual","agent":"claude","role":"Dev"}}),
+    )
+    .unwrap();
+    f.wait(|s| s["conversations"][1]["status"] == "working");
+    let roles = workspace_review(&f.rt, "s")
+        .into_iter()
+        .find(|team| team["id"] == f.scope["id"])
+        .unwrap()["roles"]
+        .clone();
+    let mut req = release_request(&f);
+    req["release"]["roles"] = roles.clone();
+    let reject = |_: &Target, _: &str| panic!("unreviewed stop");
+    assert!(f.rt.delete_releasing_roles(req.clone(), reject).is_err());
+    req["release"]["tools_only"] = json!(true);
+    let mut altered = req.clone();
+    altered["release"]["tool_owners"] = json!([roles[1]["owner"]]);
+    assert!(f.rt.delete_releasing_roles(altered, reject).is_err());
+    let mut stopped = Vec::new();
+    f.rt.delete_releasing_roles(req, |t, _| {
+        stopped.push(t.ownership.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(stopped, [f.owner.clone()]);
+    assert!(f.rt.request(f.scope.clone()).is_err());
+    assert_eq!(workspace_review(&f.rt, "s").len(), 1);
 }
 
 #[test]
@@ -811,3 +861,6 @@ fn release_does_not_delete_or_repeat_an_unconfirmed_stop_after_restart() {
     assert_eq!(role["session"], SESSION);
     assert_eq!(role["status"], "exited");
 }
+
+#[path = "role_tools_tests.rs"]
+mod role_tools_tests;

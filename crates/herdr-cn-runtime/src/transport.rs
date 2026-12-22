@@ -126,11 +126,24 @@ fn bypass_config(config: &str) -> bool {
     }
 }
 
+/// Shape only. The native launcher resolves the path and checks the file
+/// before a stop or launch. Never read configuration files into the runtime.
+pub fn settings_path(value: &str) -> bool {
+    value.to_ascii_lowercase().ends_with(".json")
+        && !value.starts_with(['-', '{', '['])
+        && !value.starts_with("//")
+        && !value.starts_with(r"\\")
+        && (!value.starts_with('~') || value.starts_with("~/") || value.starts_with(r"~\"))
+        && !value.contains("://")
+        && !value.chars().any(char::is_control)
+}
+
 pub fn check_permission_args(m: &Member, permission: Permission) -> Result<(), String> {
     let inherit = permission == Permission::Inherit;
     let conflict = || {
         "启动参数与小队权限冲突，请移除自定义授权或 MCP 参数 / Conflicting role permission or MCP arguments".to_owned()
     };
+    let mut settings = false;
     for (i, arg) in m.args.iter().enumerate() {
         let (name, inline) = arg
             .split_once('=')
@@ -151,13 +164,18 @@ pub fn check_permission_args(m: &Member, permission: Permission) -> Result<(), S
                 && matches!(
                     name,
                     "--mcp-config"
-                        | "--settings"
                         | "--allowedTools"
                         | "--allowed-tools"
                         | "--remote"
                 ))
         {
             return Err(conflict());
+        }
+        if name == "--settings" {
+            if settings || (!inherit && (m.agent != "claude" || !settings_path(value))) {
+                return Err(conflict());
+            }
+            settings = true;
         }
         let full = permission == Permission::Full;
         if m.agent == "claude" {
@@ -300,6 +318,9 @@ pub trait Transport: Send + 'static {
     }
     fn probe(&mut self, target: &Target) -> Result<Probe, String>;
     fn deliver(&mut self, target: &Target, prompt: &str) -> Result<Receipt, DeliveryError>;
+    fn native_command(&mut self, _target: &Target, _command: &str) -> Result<Receipt, DeliveryError> {
+        Err(DeliveryError::Failed("Native commands unavailable".into()))
+    }
     /// Restore the session without injecting any user input.
     fn reconnect(&mut self, target: &Target) -> Result<Receipt, String>;
 }

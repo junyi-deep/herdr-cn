@@ -161,6 +161,14 @@ fn busy(records: &[Value], agent: &str, cwd: &Path, home: &Path) -> Busy {
             result.ids.insert(id);
             identified = true;
         }
+        if !identified && agent == "codex" && foreground
+            && r["labels"]["herdr-cn.task"] == "@team"
+            && r["labels"]["herdr-cn.agent"] == "codex"
+            && let Some(id) = super::adapter::codex_session::discover(r, home, cwd)
+        {
+            result.ids.insert(id);
+            identified = true;
+        }
         if !identified
             && r["cwd"]
                 .as_str()

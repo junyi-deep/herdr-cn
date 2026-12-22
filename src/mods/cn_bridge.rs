@@ -8,6 +8,8 @@ use herdr_shell::{HostArguments, HostError, HostResult};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+mod composer;
+
 const RUNTIME: &str = "herdr-cn";
 const VIEWS: &str = "team_views";
 const PANES: &str = "team_panes";
@@ -108,12 +110,14 @@ pub(super) fn panes(
 
 // Scope comes from the loaded instance, never from the JS request body.
 struct Scope {
+    composer: composer::Draft,
     settings: bool,
     reads_workspace_folders: bool,
     category_menu: Option<Value>,
     category_dialog: Option<String>,
     folder_menu: Option<(String, String)>,
     team: bool,
+    launch_dialog: Option<Value>,
     layout_editor: bool,
     reply_to: Option<String>,
     pending: RefCell<Option<Draft>>,
@@ -131,6 +135,7 @@ impl Scope {
         };
         let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
         Self {
+            composer: composer::Draft::new(inst),
             settings: inst.name == "frame-settings",
             reads_workspace_folders: inst.name == "sheet-side"
                 || (inst.name == "cn-search" && inst.props["overlay"].is_string()),
@@ -157,6 +162,13 @@ impl Scope {
             })
             .flatten(),
             team: inst.name == RUNTIME,
+            launch_dialog: (inst.name == RUNTIME
+                && matches!(
+                    inst.props["page"].as_str(),
+                    Some("launch-args" | "team-batch")
+                )
+                && inst.props["overlay"].is_string())
+            .then(|| inst.props.clone()),
             layout_editor,
             reply_to: inst.props["draft"]["token"]
                 .as_str()
@@ -186,6 +198,18 @@ impl Scope {
 
     fn authorize(&self, req: &Value) -> Result<(), &'static str> {
         let op = req["op"].as_str().unwrap_or_default();
+        if op.starts_with("team_mode")
+            && (!self.settings || checking() || !matches!(op, "team_mode" | "team_mode_apply"))
+        {
+            return Err("team configuration requires the settings window");
+        }
+        if (matches!(op, "team_paste_image" | "team_discard_image")
+            || req.get("attachments").is_some()
+            || req.get("native_command").is_some())
+            && (checking() || !self.composer.active(req))
+        {
+            return Err("请返回当前小队动态 / Return to the active team feed");
+        }
         if (op == "category_review" && (checking() || self.category_menu.is_none()))
             || (op == "category_commit"
                 && (checking()
@@ -221,6 +245,39 @@ impl Scope {
         }
         if op.starts_with("layout_draft.") && !self.team {
             return Err("layout drafts require the team panel");
+        }
+        if req.get("launch_args").is_some() && (op != "team_create" || self.create_origin.is_none())
+        {
+            return Err("launch overrides require the team creation form");
+        }
+        if matches!(op, "team_launch_args" | "team_batch_review" | "team_batch")
+            && !self.launch_dialog.as_ref().is_some_and(|dialog| {
+                (if op == "team_launch_args" {
+                    dialog["page"] == "launch-args"
+                } else {
+                    dialog["page"] == "team-batch"
+                        && dialog["action"] == req["action"]
+                        && matches!(req["action"].as_str(), Some("offline" | "online"))
+                }) && req["id"].is_string()
+                    && req["id"] == dialog["team"]
+                    && req["space"] == dialog["space"]
+                    && req["project"] == dialog["project"]
+                    && dialog["pane"].is_string()
+                    && SNAPSHOT.with_borrow(|s| {
+                        s.cn.views.as_array().is_some_and(|views| {
+                            views.iter().any(|v| {
+                                v["active"] == true
+                                    && v["page"] == "team"
+                                    && v["pane"] == dialog["pane"]
+                                    && v["id"] == req["id"]
+                                    && v["space"] == req["space"]
+                                    && v["project"] == req["project"]
+                            })
+                        })
+                    })
+            })
+        {
+            return Err("请重新打开当前小队的操作窗口 / Reopen the dialog for the active team");
         }
         if !self.settings && op.starts_with("proxy.") {
             return Err("network settings are settings-frame only");
@@ -362,6 +419,31 @@ impl Scope {
 
     fn invoke(&self, req: Value, reads: &RefCell<LiveReads>) -> HostResult {
         self.authorize(&req).map_err(HostError::new)?;
+        match req["op"].as_str() {
+            Some("team_paste_image") => return self.composer.paste(),
+            Some("team_discard_image") => {
+                self.composer
+                    .discard(req["path"].as_str().unwrap_or_default());
+                return Ok(to_host(&Value::Null));
+            }
+            Some("team_mode_apply") => {
+                if !req["expected"].is_object()
+                    || req["confirmed"] != true
+                    || !matches!(
+                        req["action"].as_str(),
+                        Some("exit" | "keep" | "restore" | "enable")
+                    )
+                {
+                    return Err(HostError::new("请确认操作 / Review this change"));
+                }
+                request(Request::TeamMode(
+                    json!({"op":"team_mode_apply","action":req["action"],
+                    "expected":req["expected"],"confirmed":true}),
+                ));
+                return Ok(to_host(&Value::Null));
+            }
+            _ => (),
+        }
         if req["op"] == "category_review" {
             let category = self
                 .category_menu
@@ -416,7 +498,11 @@ impl Scope {
             project: req["project"].as_str().unwrap_or_default().to_owned(),
             team: req["id"].as_str().unwrap_or_default().to_owned(),
         });
+        let files = req.get("attachments").cloned();
         let mut value = crate::cn::call(req, checking()).map_err(HostError::new)?;
+        if let Some(files) = files {
+            self.composer.commit(&files);
+        }
         if let Some(applied) = applied {
             request(applied);
         }
@@ -499,6 +585,19 @@ mod tests {
     }
 
     #[test]
+    fn team_mode_only_settings_can_review_or_confirm() {
+        let apply = json!({"op":"team_mode_apply","action":"keep","expected":{}});
+        for name in ["sheet-side", "herdr-cn", "cn-search", "frame-palette"] {
+            let s = scope(name, json!({}));
+            assert!(s.authorize(&apply).is_err());
+            assert!(s.authorize(&json!({"op":"team_mode"})).is_err());
+            assert!(s.authorize(&json!({"op":"team_enabled"})).is_ok());
+        }
+        let settings = scope("frame-settings", json!({}));
+        assert!(settings.authorize(&apply).is_ok());
+        assert!(settings.invoke(apply, &RefCell::default()).is_err());
+    }
+    #[test]
     fn category_actions_belong_to_different_sidebar_instances() {
         let show = json!({"op":"category_review"});
         let apply = json!({"op":"category_commit","confirm_idle":false});
@@ -546,9 +645,16 @@ mod tests {
         let search = scope("cn-search", json!({"overlay":"popup"}));
         assert!(search.authorize(&json!({"op":FOLDERS})).is_ok());
         assert!(search.authorize(&req).is_err());
-        assert!(scope("cn-search", Value::Null).authorize(&json!({"op":FOLDERS})).is_err());
-        assert!(scope("clone", json!({"overlay":"popup","name":"cn-search"}))
-            .authorize(&json!({"op":FOLDERS})).is_err());
+        assert!(
+            scope("cn-search", Value::Null)
+                .authorize(&json!({"op":FOLDERS}))
+                .is_err()
+        );
+        assert!(
+            scope("clone", json!({"overlay":"popup","name":"cn-search"}))
+                .authorize(&json!({"op":FOLDERS}))
+                .is_err()
+        );
         assert!(scope("sheet-side", Value::Null).authorize(&req).is_err());
         for spaces in [
             json!([]),
@@ -605,6 +711,48 @@ mod tests {
         assert!(call(&popup, reply.clone()).is_err());
         drop(other);
         assert!(call(&editor(&second), reply).is_err());
+    }
+
+    #[test]
+    fn launch_options_require_the_original_dialog_and_active_team_pane() {
+        let views = SNAPSHOT.with_borrow(|s| s.cn.views.clone());
+        publish_team_views(
+            json!([{"page":"team","id":"a","active":true,"space":"s","project":"/p","pane":"p1"}]),
+        );
+        let req = json!({"op":"team_launch_args","id":"a","space":"s","project":"/p"});
+        let dialog = json!({"page":"launch-args","overlay":"popup","team":"a","space":"s","project":"/p","pane":"p1"});
+        let editor = scope("herdr-cn", dialog.clone());
+        let batch =
+            json!({"op":"team_batch","action":"offline","id":"a","space":"s","project":"/p"});
+        let batch_dialog = scope(
+            "herdr-cn",
+            json!({"page":"team-batch","action":"offline","overlay":"popup","team":"a","space":"s","project":"/p","pane":"p1"}),
+        );
+        assert!(batch_dialog.authorize(&batch).is_ok());
+        assert!(editor.authorize(&batch).is_err());
+        assert!(batch_dialog.authorize(&req).is_err());
+        let mut other = batch.clone();
+        other["action"] = json!("online");
+        assert!(batch_dialog.authorize(&other).is_err());
+        assert!(editor.authorize(&req).is_ok());
+        assert!(scope("clone", dialog.clone()).authorize(&req).is_err());
+        assert!(scope("herdr-cn", Value::Null).authorize(&req).is_err());
+        for key in ["id", "space", "project"] {
+            let mut stale = req.clone();
+            stale[key] = json!("different");
+            assert!(editor.authorize(&stale).is_err());
+        }
+        assert!(
+            editor
+                .authorize(&json!({"op":"team_create","launch_args":[]}))
+                .is_err()
+        );
+        publish_team_views(
+            json!([{"page":"team","id":"a","active":true,"space":"s","project":"/p","pane":"p2"}]),
+        );
+        assert!(editor.authorize(&req).is_err());
+        assert!(batch_dialog.authorize(&batch).is_err());
+        publish_team_views(views);
     }
 
     #[test]

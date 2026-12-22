@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, Popup } from "gpui-base";
 import { spaces } from "herdr";
 import { SidebarMenu, icon } from "./menus.js";
-import { categoriesVisible, openCategories, toggleCategories } from "./categories.js";
+import { categoriesVisible, newSpaceButton, openCategories, toggleCategories } from "./categories.js";
 import { sessionFilter, toggleSessionType } from "./workspace-tree.js";
 
 // Fold changes belong to this view's machines, workspaces and agent list.
@@ -59,11 +59,12 @@ export function agentControls(side,t,sort) {
   return h_flex().items_center().flex_none().child(foldMenu(side,t,true)).child(sort);
 }
 
-export function spaceControls(side,t,add,narrow) {
+export function spaceControls(side,t,narrow) {
+  const add = newSpaceButton(side,t);
   if (narrow) return add;
-  const {selected,all} = sessionFilter();
+  const {selected,all,enabled} = sessionFilter();
   const show = categoriesVisible();
-  const items = [["all","All","layers"],["teams","Teams","team"],["agents","Agent sessions","monitor"],
+  const items = [["all","All","layers"],...(enabled?[["teams","Teams","team"]]:[]),["agents","Agent sessions","monitor"],
     ["commands","Command lines","terminal"],["categories","Show categories","folder"]].map(([value,label,glyph]) => {
     const master = value === "all";
     const category = value === "categories";

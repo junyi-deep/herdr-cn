@@ -14,14 +14,16 @@ mod permission_restart;
 mod scheduler;
 mod sidebar;
 mod store;
+mod team_composer;
 mod team_layout;
 mod team_lifecycle;
+mod team_mode;
 mod team_release;
 mod teams;
 mod transport;
 mod workspace_permission;
 
-pub use bridge::interact;
+pub use bridge::{interact, role_tool};
 pub use inbox::validate_report;
 pub use transport::*;
 
@@ -38,7 +40,7 @@ use std::{
 };
 use store::Store;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone)]
 pub struct Runtime(Arc<Control>);
@@ -57,6 +59,7 @@ impl Drop for Control {
 }
 struct Shared {
     store: Mutex<Option<Store>>,
+    team_flags: Mutex<Value>,
     stop: AtomicBool,
     revision: AtomicU64,
 }
@@ -102,6 +105,7 @@ impl Runtime {
         scheduler::recover(&mut store).map_err(diagnostic)?;
         let root = store.root.clone();
         let shared = Arc::new(Shared {
+            team_flags: Mutex::new(team_mode::flags(&store.db).map_err(diagnostic)?),
             store: Mutex::new(Some(store)),
             stop: AtomicBool::new(false),
             revision: AtomicU64::new(1),
@@ -145,9 +149,13 @@ impl Runtime {
         request: Value,
         mut probe: impl FnMut(&Target) -> Result<Probe, String>,
     ) -> Result<Value, String> {
+        let launch_args = request["op"] == "team_launch_args";
         self.request_with_restart(
             request,
             |t| {
+                if launch_args {
+                    return Err("请通过本地终端恢复角色 / Local role restart required".into());
+                }
                 if t.member.agent == "claude" {
                     return Err("请通过本地终端恢复 Claude / Local Claude restart required".into());
                 }
@@ -157,7 +165,7 @@ impl Runtime {
         )
     }
 
-    /// The host checks that a live Claude role has saved history before any
+    /// The host checks that a live role has saved history before any
     /// stop. Its stop callback must verify ownership and idleness again and
     /// return success only after the exact terminal has exited.
     pub fn request_with_restart(
@@ -172,7 +180,7 @@ impl Runtime {
         let mut guard = self.0.shared.lock()?;
         if matches!(
             request["op"].as_str(),
-            Some("team_edit" | "team_permission")
+            Some("team_edit" | "team_permission" | "team_launch_args")
         ) && request["confirm_replace"] == true
         {
             let live = |store: &Store| store.live_replacements(&request).map_err(diagnostic);
@@ -201,12 +209,12 @@ impl Runtime {
                     }) {
                         return Err("会话已变更 / Session changed".into());
                     }
-                    if current.member.agent == "claude" {
+                    if current.member.agent == "claude" || request["op"] == "team_launch_args" {
                         restarts.push((current, status));
                     }
                 }
                 if !restarts.is_empty() {
-                    return self.restart_claude(guard, &request, &restarts, stop);
+                    return self.restart_roles(guard, &request, &restarts, stop);
                 }
             }
             // Store::request checks the current owner, profile, status and all

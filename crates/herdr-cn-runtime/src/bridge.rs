@@ -18,9 +18,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "role_tools.rs"]
+mod roles;
+
 const ENDPOINT: &str = "interaction.local";
 const IO: Duration = Duration::from_secs(2);
 const MAX: usize = 64 * 1024;
+// A role list can contain up to 64 existing profiles. Keep the smaller
+// original request, hook and approval frame limit in both directions.
+const MAX_PROFILES: usize = 3 * 1024 * 1024;
 const EXPIRED: &str = "请求已失效，请在原终端核对 / Request expired. Check the original terminal";
 
 #[derive(Serialize, Deserialize)]
@@ -31,17 +37,23 @@ struct Endpoint {
 }
 
 fn send(socket: &mut TcpStream, data: &Value) -> Result<()> {
+    send_limited(socket, data, MAX)
+}
+fn send_limited(socket: &mut TcpStream, data: &Value, max: usize) -> Result<()> {
     let bytes = serde_json::to_vec(data)?;
-    ensure!(bytes.len() <= MAX, "Frame too large");
+    ensure!(bytes.len() <= max, "Frame too large");
     socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
     socket.write_all(&bytes)?;
     Ok(())
 }
 fn recv(socket: &mut TcpStream) -> Result<Value> {
+    recv_limited(socket, MAX)
+}
+fn recv_limited(socket: &mut TcpStream, max: usize) -> Result<Value> {
     let mut size = [0; 4];
     socket.read_exact(&mut size)?;
     let n = u32::from_be_bytes(size) as usize;
-    ensure!(n <= MAX, "Frame too large");
+    ensure!(n <= max, "Frame too large");
     let mut bytes = vec![0; n];
     socket.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
@@ -60,6 +72,48 @@ pub fn interact(
     card: Value,
     timeout: Duration,
 ) -> Result<Value> {
+    exchange(
+        spool,
+        json!({"team":team,"owner":owner,"member":member,"agent":agent,"session":session,"card":card}),
+        timeout,
+        MAX,
+    )
+}
+
+/// Team, owner and caller are fixed by the sidecar's original launch arguments.
+/// Only the nested tool arguments are provided by the agent.
+pub fn role_tool(
+    spool: &Path,
+    team: &str,
+    owner: &str,
+    member: &str,
+    tool: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let response = exchange(
+        spool,
+        json!({"team":team,"owner":owner,"member":member,"role_tool":tool,"arguments":arguments}),
+        timeout,
+        MAX_PROFILES,
+    )
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Team request unavailable or response lost. Check team activity before trying again."
+        )
+    })?;
+    if let Some(reason) = response["role_error"].as_str() {
+        anyhow::bail!("{reason}");
+    }
+    Ok(response)
+}
+
+fn exchange(
+    spool: &Path,
+    mut request: Value,
+    timeout: Duration,
+    max_reply: usize,
+) -> Result<Value> {
     ensure!(
         spool.is_absolute() && spool.ends_with("spool") && spool.is_dir(),
         "Invalid spool"
@@ -74,12 +128,10 @@ pub fn interact(
     send(&mut socket, &json!(endpoint.client))?;
     ensure!(recv(&mut socket)? == endpoint.host, "Wrong runtime");
     let wait = timeout.checked_sub(start.elapsed()).context(EXPIRED)?;
-    send(
-        &mut socket,
-        &json!({"team":team,"owner":owner,"member":member,"agent":agent,"session":session,"card":card,"wait":wait.as_millis()}),
-    )?;
+    request["wait"] = json!(wait.as_millis());
+    send(&mut socket, &request)?;
     socket.set_read_timeout(Some(wait))?;
-    let reply = recv(&mut socket)?;
+    let reply = recv_limited(&mut socket, max_reply)?;
     ensure!(start.elapsed() < timeout, "{EXPIRED}");
     Ok(reply)
 }
@@ -100,7 +152,13 @@ impl Pending {
 }
 
 fn bind(s: &Store, data: &Value) -> Result<()> {
-    ensure!(!s.updating, "{EXPIRED}");
+    if data.get("role_tool").is_some() {
+        return roles::proposal(s, data)
+            .map(|_| ())
+            .map_err(|_| anyhow::anyhow!(EXPIRED));
+    }
+    ensure!(!s.updating && !s.switching, "{EXPIRED}");
+    crate::team_mode::active(&s.db, required(data, "team")?)?;
     let owner = required(data, "owner")?;
     let t = target(&s.db, owner)?;
     let m = load(&s.db, required(data, "team")?)?;
@@ -116,9 +174,9 @@ fn bind(s: &Store, data: &Value) -> Result<()> {
     Ok(())
 }
 
-fn card(data: &Value, ttl: Duration) -> Result<Value> {
+fn card(data: &Value) -> Result<Value> {
     let input = &data["card"];
-    let mut result = match required(input, "kind")? {
+    let result = match required(input, "kind")? {
         "approval" => {
             ensure!(
                 input.get("option_labels").is_none() && input.get("questions").is_none(),
@@ -135,11 +193,6 @@ fn card(data: &Value, ttl: Duration) -> Result<Value> {
         }
         _ => anyhow::bail!("Unknown interaction"),
     };
-    result["id"] = json!(id());
-    result["owner"] = data["owner"].clone();
-    result["member"] = data["member"].clone();
-    result["live"] = json!(true);
-    result["expires"] = json!(now() + ttl.as_secs() as i64);
     Ok(result)
 }
 
@@ -153,7 +206,7 @@ pub fn snapshot(s: &Store, out: &mut Value) {
                     && p.until > Instant::now()
                     && bind(s, &p.request).is_ok()
             }) {
-                role["status"] = json!(if wait.card["kind"] == "approval" {
+                role["status"] = json!(if wait.card["kind"] != "question" {
                     "waiting_permission"
                 } else {
                     "waiting_input"
@@ -193,7 +246,32 @@ pub fn respond(s: &mut Store, req: &Value) -> Result<Value> {
         req.get("option_labels").is_none(),
         "Unexpected option metadata"
     );
-    let res = if p.card["kind"] == "approval" {
+    let role_update = p.card["kind"] == "role_update";
+    ensure!(
+        role_update == (req["kind"] == "role_update"),
+        "Unexpected interaction kind"
+    );
+    if role_update {
+        ensure!(
+            roles::allowed(
+                req,
+                &[
+                    "op",
+                    "operation_id",
+                    "id",
+                    "space",
+                    "project",
+                    "owner",
+                    "member",
+                    "kind",
+                    "request",
+                    "decision"
+                ]
+            ),
+            "Unexpected decision fields"
+        );
+    }
+    let res = if role_update || p.card["kind"] == "approval" {
         ensure!(
             matches!(req["decision"].as_str(), Some("allow" | "deny"))
                 && req.get("answers").is_none(),
@@ -240,6 +318,38 @@ pub fn pending(s: &Store, owner: &Value) -> bool {
     s.waiting.iter().any(|p| p.card["owner"] == *owner)
 }
 
+fn client_waiting(socket: &TcpStream) -> bool {
+    // FIN, a broken socket, or an unexpected second request revokes the card.
+    matches!(socket.peek(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+}
+
+fn apply_decision(
+    socket: &TcpStream,
+    shared: &Shared,
+    until: Instant,
+    proposal: &Value,
+    reply: &Value,
+) -> Result<Value> {
+    if reply["decision"] != "allow" {
+        return Ok(json!({"role_error":"User declined the proposed role update."}));
+    }
+    // Approval never survives a disconnected caller or a stale binding.
+    let mut guard = shared.lock().map_err(anyhow::Error::msg)?;
+    ensure!(
+        Instant::now() < until && !shared.stop.load(Ordering::Acquire) && client_waiting(socket),
+        "{EXPIRED}"
+    );
+    match roles::apply(guard.as_mut().context(EXPIRED)?, proposal) {
+        Ok(result) => {
+            shared.changed();
+            Ok(result)
+        }
+        Err(_) => Ok(
+            json!({"role_error":"Role or session changed. Read the current role before trying again."}),
+        ),
+    }
+}
+
 fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<()> {
     // WinSock propagates the listener's nonblocking mode to accepted streams.
     // The two frames may arrive in separate packets, even on loopback.
@@ -254,12 +364,45 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
         .checked_sub(Duration::from_millis(350))
         .context(EXPIRED)?;
     let until = Instant::now() + ttl;
-    let card = card(&request, ttl)?;
-    let id = card["id"].clone();
+    if request["role_tool"] == "list_roles" {
+        let result = {
+            let guard = shared.lock().map_err(anyhow::Error::msg)?;
+            roles::list(guard.as_ref().context(EXPIRED)?, &request)
+        };
+        let reply = result.unwrap_or_else(
+            |_| json!({"role_error":"Check the current team, role ID and session."}),
+        );
+        return send_limited(&mut socket, &reply, MAX_PROFILES);
+    }
+    let update = request.get("role_tool").is_some();
+    let mut card = if update {
+        let result = {
+            let guard = shared.lock().map_err(anyhow::Error::msg)?;
+            roles::proposal(guard.as_ref().context(EXPIRED)?, &request)
+        };
+        let Ok(proposal) = result else {
+            return send(
+                &mut socket,
+                &json!({"role_error":"Check the current role, revision and proposed changes."}),
+            );
+        };
+        proposal
+    } else {
+        card(&request)?
+    };
+    let id = json!(id());
+    card["id"] = id.clone();
+    card["owner"] = request["owner"].clone();
+    card["member"] = request["member"].clone();
+    card["live"] = json!(true);
+    card["expires"] = json!(now() + ttl.as_secs() as i64);
     // Older helpers submit display strings alone. Only a native Claude
     // question may attach label metadata to its own transient request.
-    let option_labels: Option<Vec<Vec<String>>> =
-        serde_json::from_value(request["card"]["option_labels"].take())?;
+    let option_labels: Option<Vec<Vec<String>>> = if update {
+        None
+    } else {
+        serde_json::from_value(request["card"]["option_labels"].take())?
+    };
     if let Some(labels) = &option_labels {
         ensure!(request["agent"] == "claude" && card["kind"] == "question");
         let rows = card["questions"].as_array().context("Missing questions")?;
@@ -278,7 +421,10 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
             }
         }
     }
-    request["card"] = Value::Null;
+    if !update {
+        request["card"] = Value::Null;
+    }
+    let proposal = update.then(|| request.clone());
     let (output, rx) = mpsc::channel();
     {
         let mut guard = shared.lock().map_err(anyhow::Error::msg)?;
@@ -287,7 +433,7 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
         ensure!(
             s.waiting.len() < 64
                 && !s.waiting.iter().any(|p| p.card["owner"] == card["owner"]
-                    && p.request["session"] != request["session"]),
+                    && (update || p.request["session"] != request["session"])),
             "Invalid concurrency"
         );
         socket.set_nonblocking(true)?;
@@ -302,16 +448,17 @@ fn serve(mut socket: TcpStream, endpoint: &Endpoint, shared: &Shared) -> Result<
     }
     let mut next_check = Instant::now() + Duration::from_millis(500);
     while !shared.stop.load(Ordering::Acquire) && Instant::now() < until {
-        // No further client frames are valid. FIN, an unexpected write or a
-        // broken connection immediately revokes the pending decision.
-        if !matches!(socket.peek(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock) {
+        if !client_waiting(&socket) {
             break;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(reply) => {
+            Ok(mut reply) => {
                 if Instant::now() < until {
+                    if let Some(proposal) = &proposal {
+                        reply = apply_decision(&socket, shared, until, proposal, &reply)?;
+                    }
                     socket.set_nonblocking(false)?;
-                    send(&mut socket, &reply)?;
+                    send_limited(&mut socket, &reply, if update { MAX_PROFILES } else { MAX })?;
                 }
                 return Ok(());
             }

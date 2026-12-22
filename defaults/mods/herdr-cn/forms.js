@@ -4,6 +4,8 @@ import { row, column, text, title, label, block, button, fields, values, release
 import { member, initRole, commitRole, rolePicker, roleLabel, directoryPicker, submitFolder, overrides, switchAgent } from "./members.js";
 import { avatar, avatarPicker, initAvatar } from "./avatars.js";
 import { sourceArgs, addSourcePicker } from "./session-sources.js";
+import { launchHint } from "./launch-args.js";
+import { formArgs } from "./launch-options.js";
 
 function initMember(view,m) {
   const key = "member-"+m.key;
@@ -84,7 +86,13 @@ export const forms = {
       value.prompt = m.input.prompt.ref.value();
       if (m.avatar) value.avatar=m.avatar;
       ids.add(value.id);
-      members.push({...value, agent:m.agent, args:args.split(/\r?\n/).filter(Boolean),
+      let argv;
+      try { argv=formArgs(m.agent,args,m.original); }
+      catch {
+        f.open=m.key; m.advanced=true;
+        return this.fail("@"+value.id+" · "+(this.t.en?"Check the argument values and quotes.":"请核对启动参数值和引号。"));
+      }
+      members.push({...value, agent:m.agent, args:argv,
         ...(cli.trim() ? {cli:cli.trim()} : {}), ...(worktree ? {worktree} : {})});
     }
     if (f.target) {
@@ -208,6 +216,6 @@ export const forms = {
           .child(directoryPicker(this,t,m,k,false))
           .child(directoryPicker(this,t,m,k,true))
           .child(pathField(this,t,k+"-cli",n,"cli",l("CLI executable")))
-          .child(field(t,n,"args",l("CLI arguments"),l("One argument per line. Never enter credentials.")))))));
+          .child(field(t,n,"args",l("CLI arguments"),(t.en?"One argument per line or paste supported options. ":"每行一个参数，或按示例粘贴。")+launchHint(t,m.agent)))))));
   },
 };

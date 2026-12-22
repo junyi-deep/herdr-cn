@@ -226,3 +226,96 @@ fn cli_hooks_wait_for_a_single_matching_decision_and_return_only_to_their_caller
     rt.shutdown();
     assert_eq!(finish(child), json!({}));
 }
+
+#[test]
+fn role_tools_use_the_live_sidecar_and_apply_only_the_reviewed_patch() {
+    use std::io::{BufRead, BufReader};
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let rt = Runtime::start_teams(home.to_owned(), Offline).unwrap();
+    rt.request(
+        json!({"op":"save_crew","crew":{"id":"qa","name":"QA","members":[
+            {"id":"dev","agent":"claude","role":"developer","prompt":"old"}
+        ]}}),
+    )
+    .unwrap();
+    let template = rt.request(json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let id = rt
+        .request(
+            json!({"op":"team_create","space":"s","project":home,"name":"QA",
+        "permission":"collaboration","template":template}),
+        )
+        .unwrap()["id"]
+        .clone();
+    let wait = |ready: fn(&Value) -> bool| {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let s = rt
+                .request(json!({"op":"team_snapshot","space":"s","project":home,"id":id}))
+                .unwrap();
+            if ready(&s) {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for role tools"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let owner =
+        wait(|s| s["conversations"][0]["status"] == "idle")["conversations"][0]["owner"].clone();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herdr-cn-report"))
+        .arg("--mcp")
+        .arg(home.join("mission/spool"))
+        .args([id.as_str().unwrap(), owner.as_str().unwrap(), "dev"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |id: u32, method: &str, params: Value| {
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(input, "{frame}").unwrap();
+    };
+    let mut read = |id: u32| {
+        let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+        reply["result"].clone()
+    };
+    send(1, "initialize", json!({}));
+    assert!(read(1).is_object());
+    send(2, "tools/call", json!({"name":"list_roles"}));
+    let data = read(2);
+    assert_eq!(data["isError"], false);
+    let roles: Value = serde_json::from_str(data["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(roles["roles"][0]["prompt"], "old");
+    let edit = json!({"name":"update_role","arguments":{"revision":roles["roles"][0]["revision"],
+        "member":"dev","display_name":"开发者","prompt":"new"}});
+    send(3, "tools/call", edit.clone());
+    let pending = wait(|s| s["interactions"][0]["kind"] == "role_update");
+    let card = &pending["interactions"][0];
+    assert_eq!(card["before"]["prompt"], "old");
+    assert_eq!(card["after"]["prompt"], "new");
+    rt.request(
+        json!({"op":"team_respond","space":"s","project":home,"id":id,
+        "member":"dev","owner":owner,"request":card["id"],"kind":"role_update","decision":"allow"}),
+    )
+    .unwrap();
+    let reply = read(3);
+    assert_eq!(reply["isError"], false);
+    let result: Value =
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["updated"], true);
+    assert_eq!(result["role"]["prompt"], "new");
+    assert_eq!(result["role"]["display_name"], "开发者");
+    assert_eq!(result["role"]["role"], "developer");
+    assert_ne!(result["role"]["revision"], roles["roles"][0]["revision"]);
+    send(4, "tools/call", edit);
+    assert_eq!(read(4)["isError"], true);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    rt.shutdown();
+}

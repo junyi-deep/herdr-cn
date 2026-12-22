@@ -1,6 +1,6 @@
 import {View,div,svg} from "gpui-kit";
 import {h_flex,v_flex,Input,InputState} from "gpui-base";
-import {cn,spaces,panes,terminals,theme,settings,props,run,closeOverlay} from "herdr";
+import {cn,checking,spaces,panes,terminals,theme,settings,props,run,closeOverlay} from "herdr";
 import {build,search} from "./model.js";
 
 const zh = {all:"全部",space:"工作区",team:"小队",role:"角色",session:"会话"};
@@ -22,7 +22,7 @@ export default class Jump extends View {
   init(_props,cx) {
     this.en=cn({op:"preferences"}).locale==="en";
     this.tabs=this.en?en:zh;
-    this.hint=this.en?"Search workspaces, teams, roles or sessions":"搜索工作区、小队、角色或会话";
+    this.hint=this.en?"Search by name, folder or session":"搜索名称、目录或会话";
     this.stale=this.en?"Target changed. Select again.":"目标已变化，请重新选择";
     this.filter="all";
     this.query="";
@@ -46,12 +46,13 @@ export default class Jump extends View {
 
   snapshot(force=false) {
     const work=spaces();
+    const enabled=checking() || cn({op:"team_enabled"})?.enabled!==false;
     const rev=cn({op:"revision",roles:true});
     const ids=JSON.stringify(work.map(w=>[w.machine,w.id,w.folder]));
-    if (force || !this.cache || rev!==this.cache.rev || ids!==this.cache.ids) {
+    if (force || !this.cache || rev!==this.cache.rev || ids!==this.cache.ids || enabled!==this.cache.enabled) {
       const teams=[];
       let failed=false, needsHistory=false;
-      for (const w of work) {
+      for (const w of enabled ? work : []) {
         if (w.machine) continue;
         try {
           const data=cn({op:"teams",space:w.id,roles:true});
@@ -62,13 +63,13 @@ export default class Jump extends View {
           }
         } catch { failed=true; }
       }
-      this.cache={teams,failed,rev,ids,needsHistory};
+      this.cache={teams,failed,rev,ids,needsHistory,enabled};
     }
     // Only this popup may ask the host about previous workspace roots.
     // Standalone mod checks and docked copies use current roots only.
     const history=this.cache.needsHistory && typeof props().overlay==="string"
       ? cn({op:"workspace_folders"}) : {};
-    return build({spaces:work,teams:this.cache.teams,views:cn({op:"team_views"}),
+    return build({spaces:work,teams:this.cache.teams,views:enabled?cn({op:"team_views"}):[],
       history,panes:panes(),terminals:terminals(),en:this.en});
   }
 
@@ -125,6 +126,8 @@ export default class Jump extends View {
   render() {
     const t=theme(), tabs=this.tabs;
     const rows=search(this.snapshot(),this.query);
+    const groups=this.cache.enabled ? Object.keys(tabs) : ["all","space","session"];
+    if (!groups.includes(this.filter)) this.filter="all";
     const list=rows.filter(r=>belongs(r,this.filter));
     this.list=list;
     const at=list.findIndex(r=>r.key===this.selected);
@@ -153,6 +156,7 @@ export default class Jump extends View {
     const display=list.slice(this.offset,this.offset+this.limit);
     const note=this.note || (this.cache.failed?(this.en?"Some teams are unavailable":"部分小队暂时不可用"):"");
     const empty=rows.length ? (this.en?"No results in this filter. Try All.":"此类型下没有匹配项，可切换到全部")
+      : !this.cache.enabled ? (this.en?"No results. Try a workspace or terminal title.":"没有匹配项，试试工作区名称或终端标题")
       : (this.en?"No results. Try a workspace, role or terminal title.":"没有匹配项，试试工作区名称、角色或终端标题");
     return root
       .child(h_flex().h(39).flex_none().px(11).items_center().gap(9).rounded(9)
@@ -160,7 +164,7 @@ export default class Jump extends View {
         .child(Input.new(this.input).accessibility_label(this.hint).h_full().min_w(0).flex_1()
           .text_size(13.5).text_color(t.foreground))
         .child(button(t,"jump-close",this.en?"Close search":"关闭搜索",()=>this.close()).h(23).px(5).text_color(t.dim).child("Esc")))
-      .child(h_flex().w_full().flex_none().flex_wrap().gap(3).children(Object.keys(tabs).map(group)))
+      .child(h_flex().w_full().flex_none().flex_wrap().gap(3).children(groups.map(group)))
       .child(v_flex().id("jump-results").w_full().min_h(0).overflow_hidden()
         .on_scroll_wheel((e,cx)=>{
           if (!e.delta.y || list.length<=this.limit) return;

@@ -4,12 +4,16 @@
 mod team_events;
 #[path = "team_layout.rs"]
 mod team_layout;
+#[path = "team_mode.rs"]
+mod team_mode;
 #[path = "team_panes.rs"]
 mod team_panes;
 use super::{AppWindow, Content, Kind, Node, Value, json, model};
 use std::collections::HashMap;
 pub(super) use team_layout::{TeamDrag, owner_pane};
 pub(super) use team_panes::ShellLaunch;
+
+pub(super) const SUSPENDED: &str = "此工作区有尚未恢复的小队，请先恢复 / Restore suspended teams in this workspace first.";
 
 /// Ephemeral projection only. Team membership, routes and layout remain
 /// authoritative in the runtime. Never serialize this with the native tabs.
@@ -65,6 +69,12 @@ fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
 }
 
 pub(super) fn check_open(name: &str, props: &Value) -> Result<(), String> {
+    if name == "herdr-cn"
+        && (!crate::cn::team_enabled()
+            || props["team"].as_str().is_some_and(crate::cn::suspended_team))
+    {
+        return Err("小队功能已关闭或尚未恢复 / Teams disabled or suspended".into());
+    }
     if name == "herdr-cn"
         && props["page"] == "team"
         && let Some(id) = props["team"].as_str()

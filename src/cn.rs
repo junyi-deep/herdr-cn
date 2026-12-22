@@ -32,6 +32,28 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static CHANGES: AtomicU64 = AtomicU64::new(1);
 static PREFERENCES: OnceLock<RwLock<Preferences>> = OnceLock::new();
 
+pub(crate) use team_control::mode::{apply_team_mode, team_mode};
+
+pub(crate) fn team_enabled() -> bool {
+    RUNTIME.get().is_none() || runtime().and_then(Runtime::team_mode_flags)
+        .is_ok_and(|v| v["enabled"] == true)
+}
+
+pub(crate) fn suspended_workspace(space: &str) -> bool {
+    RUNTIME.get().is_some() && runtime().and_then(|rt| rt.suspended_workspace(space)).unwrap_or(true)
+}
+
+pub(crate) fn workspace_teams(space: &str) -> Result<Value, String> {
+    if RUNTIME.get().is_none() {
+        return Ok(json!([]));
+    }
+    runtime()?.workspace_teams(space)
+}
+
+pub(crate) fn suspended_team(id: &str) -> bool {
+    RUNTIME.get().is_some() && runtime().and_then(|rt| rt.suspended_team(id)).unwrap_or(true)
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Preferences {
@@ -231,6 +253,9 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
         "translate" => Ok(json!(tr(req["text"].as_str().unwrap_or_default()))),
         "preferences" => Ok(preferences().read().unwrap().snapshot()),
         "proxy.get" => crate::update::proxy(req),
+        "team_enabled" if checking || RUNTIME.get().is_none() => Ok(json!({"enabled":true,"suspended":false})),
+        "team_enabled" => Ok(runtime().and_then(Runtime::team_mode_flags)
+            .unwrap_or_else(|_| json!({"enabled":false,"suspended":false}))),
         "templates" | "teams" if checking || RUNTIME.get().is_none() => Ok(json!({"teams":[],"crews":[]})),
         "attention" if checking || RUNTIME.get().is_none() => Ok(json!({"count":0})),
         "snapshot" if checking || RUNTIME.get().is_none() => {
@@ -240,7 +265,12 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
             Err("检查或退出时无法修改 / Read-only during check or shutdown".into())
         }
         "preferences.save" => save_preferences(req),
+        "team_mode" => team_mode(),
+        op if op.starts_with("team_") && !team_enabled() => {
+            Err("小队已暂停，请在设置中恢复 / Teams paused. Restore in settings.".into())
+        }
         "team_sources" => sources::discover(&req),
+        "team_batch_review" | "team_batch" => team_control::batch::run(&req),
         "artifact.read" => read_artifact(&req).map(Value::String),
         "proxy.test" | "proxy.set" => {
             let result = crate::update::proxy(req)?;
@@ -249,6 +279,17 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
         }
         "team_delete" if req.get("release").is_some() => team_control::action(req),
         "team_close" | "team_offline" | "team_online" | "team_remove" | "team_shell" => team_control::action(req),
+        "team_add" | "team_create" | "team_launch_args" => {
+            let rt = runtime()?;
+            for t in rt.preview_role_settings(&req)? {
+                adapter::check_settings(&t)?;
+            }
+            if req["op"] == "team_launch_args" {
+                team_control::permission(req)
+            } else {
+                rt.request(req)
+            }
+        }
         "team_edit" | "team_permission" => team_control::permission(req),
         _ => runtime()?.request(req),
     }

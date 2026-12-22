@@ -167,7 +167,7 @@ export const mentions = {
     return {key,body,start:token.index,end,matches,index:this.mentionKey===key ? this.mentionIndex : 0};
   },
 
-  recipientPicker(t,target,to,bad) {
+  recipientPicker(t,target,to,bad,explicitOnly=false) {
     const open=this.menu==="recipients", ref=this.chat.body.ref, body=ref.value();
     const team=this.data.team, members=team.crew.members;
     const names=to?.length>1 ? " · "+to.map(id=>"@"+id).join(" ") : "";
@@ -219,8 +219,9 @@ export const mentions = {
         .border_1().border_color(t.border).bg(t.popover || t.surface).shadow_md()
         .on_mouse_down_out(dismiss).on_scroll_wheel((_e,cx)=>cx.stop_propagation())
         .child(h_flex().gap(4).pb(4).border_b(1).border_color(t.border)
-          .child(button(t,"recipient-all",t.l("Everyone"),()=>choose(null),"plain","team")
-            .aria_selected(everyone).flex_1().px(6).gap(4).child(h_flex().flex_1()).when(everyone,mark))
+          .when(explicitOnly,el=>el.child(label(t,t.l("Choose a member")).flex_1().truncate()))
+          .when(!explicitOnly,el=>el.child(button(t,"recipient-all",t.l("Everyone"),()=>choose(null),"plain","team")
+            .aria_selected(everyone).flex_1().px(6).gap(4).child(h_flex().flex_1()).when(everyone,mark)))
           .child(grip))
         .child(list));
     }

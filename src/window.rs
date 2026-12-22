@@ -469,7 +469,7 @@ pub fn follow_notification_clicks(cx: &mut App) {
 }
 
 enum LaunchTarget {
-    Space { name: String, tab_name: String },
+    Space { name: String, tab_name: String, category: Option<String> },
     Tab { name: String },
     Split { target: String, axis: Axis },
     TeamSplit(teams::ShellLaunch),
@@ -1815,6 +1815,7 @@ impl AppWindow {
 
     fn sync_with_launch(&mut self, launch: Option<FreshLaunch<'_>>, window: &mut Window, cx: &mut Context<Self>) {
         self.enroll_link_handlers();
+        self.close_disabled_team_panel();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
             self.refresh_option_projection();
@@ -3075,12 +3076,13 @@ impl AppWindow {
         }
         let focus = focus && same_view;
         let result = match target {
-            LaunchTarget::Space { name, tab_name } => {
+            LaunchTarget::Space { name, tab_name, category } => {
                 let first_tab = Tab::new(&tab, &tab_name, &pane, address);
                 if focus { self.model.add_space(&space, &name, &cwd, first_tab) }
                 else { self.model.add_space_unshown(&space, &name, &cwd, first_tab) }
                 if let Some(new_space) = self.model.space_mut(&space) {
                     new_space.machine = machine;
+                    workspace_category::assign_new(new_space, category);
                 }
                 json!({ "space": space, "tab": tab, "terminal": address })
             }
@@ -3164,6 +3166,7 @@ impl AppWindow {
             target: LaunchTarget::Space {
                 name: name.trim().to_owned(),
                 tab_name: ctx_name.unwrap_or_default().trim().to_owned(),
+                category: None,
             },
             argv: Self::agent_argv(argv, task, on),
             machine, space, tab: ctx, pane, focus, cwd: folder, follow, size,
@@ -3639,7 +3642,8 @@ impl AppWindow {
                 let (title, folder, argv, task) = tab_args();
                 let focus = Self::focus(args).ok_or("space.new focus is true or false")?;
                 let machine = Self::owned(args, "machine").filter(|m| !m.is_empty());
-                self.prepare_space(title, folder, Self::arg(args, "tab"), argv, task, machine, focus, window)
+                let launch = self.prepare_space(title, folder, Self::arg(args, "tab"), argv, task, machine, focus, window);
+                workspace_category::capture(launch, person)
             }
             "tab.new" if Self::arg(args, "mod").is_none() => {
                 let (title, folder, argv, task) = tab_args();
@@ -3720,6 +3724,7 @@ impl AppWindow {
             "space.close" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to close") };
                 let Some(p) = self.model.space(&id) else { return self.fail(format!("no space {id:?}")) };
+                if p.machine.is_none() && crate::cn::suspended_workspace(&id) { return self.fail(teams::SUSPENDED); }
                 if a.get("confirmed").and_then(Value::as_bool) != Some(true) {
                     if !person {
                         return self.fail("space.close ends its terminals: pass confirmed: true");
@@ -4228,6 +4233,7 @@ impl AppWindow {
             }
             "layout.select" => {
                 let (s, ch) = (Self::arg(a, "stack").unwrap_or_default(), Self::arg(a, "child").unwrap_or_default());
+                if let Err(error) = self.check_team_panel(ch) { return self.fail(error); }
                 if !self.chrome_mut().select(s, ch) {
                     return self.fail(format!("no stack {s:?} with a child {ch:?}"));
                 }
@@ -4572,6 +4578,7 @@ impl AppWindow {
     }
 
     fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if spec["mod"] == "herdr-cn" && let Err(error) = teams::check_open("herdr-cn", &spec["props"]) { return self.fail(error); }
         let kind = match spec.get("kind").and_then(Value::as_str) {
             Some("popup") => OverlayKind::Popup,
             Some("toast") => OverlayKind::Toast,
@@ -4805,6 +4812,7 @@ impl AppWindow {
             Request::WorkspaceFolderPick { space, project } => self.pick_workspace_folder(space, project, window, cx),
             Request::ReviewCategory { category } => self.review_category(category, window, cx),
             Request::CommitCategory { overlay, confirm_idle } => self.commit_category(&overlay, confirm_idle, window, cx),
+            Request::TeamMode(req) => self.apply_team_mode(req, window, cx),
             Request::TeamLayoutApplied { space, project, team } => {
                 self.restore_team_proportions(&space, &project, &team);
                 cx.notify();

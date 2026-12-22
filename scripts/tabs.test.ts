@@ -286,7 +286,7 @@ function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
   };
   const path = { move_to: () => path, line_to: () => path, close: () => path, build() {} };
   const globals = {
-    ...values, v_flex: element, cn: () => [],
+    ...values, v_flex: element, checking: () => false, cn: () => [],
     spaces: () => ids.length ? [{ active: true, tabs: ids.map(id => ({ id, named: true, name: id })) }] : [],
     props: () => ({ hidden }), closeOverlay() {},
     run: (_command: string, { id }: { id: string }) => picked.push(id),
@@ -319,7 +319,7 @@ function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
 }
 
 function panelHarness(initial = "files", storage: Record<string, string> = { panels: '{"s1":"files","s2":"changes"}' }) {
-  let selected = "shell", space = "s1";
+  let selected = "shell", space = "s1", teamsEnabled = true;
   const nodes: Record<string, { active?: string; hidden?: boolean }> = {
     panel: { hidden: false }, "panel-body": { active: initial }, "herdr-cn": {},
   };
@@ -328,7 +328,8 @@ function panelHarness(initial = "files", storage: Record<string, string> = { pan
     checking: () => false,
     spaces: () => [{ id: space, active: true, tabs: [{ id: selected, active: true }] }],
     findNode: (_root: unknown, id: string) => nodes[id],
-    cn: () => [{ space, tab: selected, active: selected !== "shell", page: selected === "create" ? "create" : "team" }],
+    cn: ({op}:{op:string}) => op==="team_enabled" ? {enabled:teamsEnabled} :
+      [{ space, tab: selected, active: selected !== "shell", page: selected === "create" ? "create" : "team" }],
     localStorage: { getItem: (key: string) => storage[key], setItem: (key: string, value: string) => { storage[key] = value; } },
     run(command: string, { child }: { child?: string }) {
       if (command === "layout.select") nodes["panel-body"].active = child;
@@ -338,6 +339,7 @@ function panelHarness(initial = "files", storage: Record<string, string> = { pan
   });
   return {
     storage, nodes, changes,
+    enableTeams(enabled:boolean){teamsEnabled=enabled;},
     render(id = selected, workspace = space) { selected = id; space = workspace; return sheet.render(); },
     click(root: Element, id: string) {
       (root.findById("panel-" + id)!.calls.on_click[0] as (e: unknown, cx: unknown) => void)(null, sheet.cx);
@@ -491,4 +493,14 @@ test("a long overflow menu scrolls to the keyboard selection in both directions"
   for (const key of ["up", "down", "down", "up", "up", "enter"]) press({ key }, sheet.cx);
   expect(sheet.scrolledTo).toEqual([11, 0, 1, 0, 11]);
   expect(sheet.picked).toEqual(["tab-11"]);
+});
+
+test("disabled teams restore ordinary panels even if the prior team view is still in the host snapshot",()=>{
+  const h=panelHarness();
+  expect(h.render("team-a").findById("panel-herdr-cn")).toBeDefined();
+  h.enableTeams(false);
+  expect(h.render().findById("panel-herdr-cn")).toBeUndefined();
+  expect(h.nodes["panel-body"].active).toBe("files");
+  h.enableTeams(true);
+  expect(h.render().findById("panel-herdr-cn")).toBeDefined();
 });

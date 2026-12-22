@@ -1,4 +1,4 @@
-//! An idle Claude process owns the transcript we must resume. Validate the
+//! An idle role process owns the transcript we must resume. Validate the
 //! whole operation before stopping anything, then hand off the original session
 //! only after all exits are confirmed. No Core calls under the storage lock.
 use crate::{Runtime, STOPPED, Target, diagnostic, model::*, store::Store};
@@ -11,6 +11,8 @@ pub(crate) type Live = (Target, &'static str);
 
 pub(crate) enum Phase<'a> {
     Normal,
+    /// Only the host's dedicated reviewed stop entry point can set this.
+    ForceClose,
     Prepare(&'a [Live]),
     Complete(&'a [Live]),
 }
@@ -101,7 +103,7 @@ fn abort(db: &mut Connection, roles: &[Live], stopped: usize) -> Result<()> {
 }
 
 impl Runtime {
-    pub(crate) fn restart_claude(
+    pub(crate) fn restart_roles(
         &self,
         mut guard: MutexGuard<'_, Option<Store>>,
         req: &Value,
@@ -140,6 +142,13 @@ impl Runtime {
         }
         shared.changed();
         self.0.worker.unpark();
-        outcome.map_err(|e| format!("权限未更改，请核对终端并重新上线已退出角色 / Permissions unchanged. Check terminals and reconnect stopped roles · {e}"))
+        outcome.map_err(|e| {
+            let reason = if req["op"] == "team_launch_args" {
+                "启动参数未更改，请核对终端并重新上线已退出角色 / Launch options unchanged. Check terminals and reconnect stopped roles"
+            } else {
+                "权限未更改，请核对终端并重新上线已退出角色 / Permissions unchanged. Check terminals and reconnect stopped roles"
+            };
+            format!("{reason} · {e}")
+        })
     }
 }

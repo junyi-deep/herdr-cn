@@ -5,6 +5,9 @@ import { row, column, text, label, title, badge, stateColor, button, time, agent
 import { avatar } from "./avatars.js";
 import { addresses, hasMessage, composerWidth } from "./mentions.js";
 import { layoutOf, leaves } from "./team-layout.js";
+import { openLaunch } from "./launch-args.js";
+import { batchControls } from "./team-batch.js";
+import { extras, review, special, tools } from "./composer.js";
 
 // Mirrored 5x5 identicons are deterministic across reloads, including for
 // Chinese handles. No remote avatar service or personal identifiers leave the app.
@@ -268,7 +271,9 @@ export const activity = {
         .when(!wrapDefault,el=>el.child(teamControl))
         .child(h_flex().flex_1())
         .child(h_flex().flex_none().gap(1)
-          .when(members.length>0,el=>el.child(action("layout-edit",l("Edit layout"),"layout-grid",() => this.openLayout(team))))
+          .when(members.length>0,el=>el
+            .child(action("launch-settings",l("CLI arguments"),"terminal",() => openLaunch(this,team)))
+            .child(action("layout-edit",l("Edit layout"),"layout-grid",() => this.openLayout(team))))
           .child(action("save-as-template",l("Save as template"),"layers",() => this.openTeamDialog()))
           .when(members.length<64,el => el.child(action("live-add",l("Add role"),"plus",() => this.addToSession(team))))
           .child(action("hide-people",l(this.docked?"Hide panel":"Back to activity"),"x",() => {
@@ -278,6 +283,7 @@ export const activity = {
       .when(wrapDefault,el=>el.child(h_flex().w_full().gap(6).items_center().justify_between()
         .child(label(t,l("Team permissions")).truncate().tooltip(l("Team permissions"))).child(teamControl)))
       .when(this.review?.request.op==="team_permission",el=>el.child(this.teamConfirmation(t)))
+      .when(members.length>0,el=>el.child(batchControls(this,t,team)))
       .when(!members.length,el => el.child(label(t,l("No roles yet"))))
       .children(members.map(p => {
         const r = this.role(p.id), active = r.terminal && this.view?.terminal===r.terminal;
@@ -424,6 +430,7 @@ export const activity = {
       this.menu=null;
       if (!fromButton) { ref.focus(); return; }
     }
+    if (special(this,body)) { review(this); return; }
     if (!body) { ref.focus(); return; }
     const to = recipients(body,team.crew.members,this.requireRecipient);
     if (!to) { this.composeError = this.t.l("Check the @member name."); ref.focus(); return; }
@@ -438,13 +445,15 @@ export const activity = {
 
   chatBox(t) {
     const {l} = t, n = this.chat.body, ref = n.ref, body = ref.value(), members = this.data.team.crew.members;
-    const to = recipients(body,members,this.requireRecipient);
+    const guarded = special(this,body);
+    const to = recipients(body,members,this.requireRecipient || guarded);
     const menu = this.mentionAtCaret();
     const missing = l(!to && !menu ? "Check the @member name." : "Choose a member");
     const target = this.composeError || (!to?.length ? missing : to[0] === "*" ? l("Everyone")
       : to.length===1 ? "@"+to[0] : t.en ? "Some members" : "部分成员");
-    const shortcut = l(menu ? "↑ ↓ to choose · Enter to insert" : "Enter to send · Shift+Enter for a new line");
-    const enabled = to?.length && hasMessage(body);
+    const shortcut = guarded && !menu ? (t.en?"Review before sending":"发送前需确认") :
+      l(menu ? "↑ ↓ to choose · Enter to insert" : "Enter to send · Shift+Enter for a new line");
+    const enabled = to?.length && (hasMessage(body) || this.files.length);
     return column().gap(8).px(this.compactChat?12:18).pb(this.compactChat?12:16).pt(6).items_center()
       .when(this.offset>0 || this.unread,el=>el.child(button(t,"latest",l("Back to latest"),() => {
         this.unread=false; this.offset=0; this.scroll.scroll_to_item(1);
@@ -459,11 +468,12 @@ export const activity = {
           .on_action("herdr_mention_up",(_e,cx)=>this.mentionMove("up",cx))
           .on_action("herdr_mention_down",(_e,cx)=>this.mentionMove("down",cx))
           .on_action("herdr_mention_escape",(_e,cx)=>this.mentionMove("escape",cx)))
+        .when(this.commandList || this.files.length>0 || !!this.composerReview,el=>extras(this,t,el))
         .child(Textarea.new(ref).w_full().min_h(48).px(6).py(4).text_size(14).text_color(t.foreground).accessibility_label(l("Message")))
-        .child(h_flex().w_full().min_w(0).items_center().gap(8)
-          .child(this.recipientPicker(t,target,to,(!to?.length && !menu) || this.composeError))
+        .child(tools(this,t,h_flex().w_full().min_w(0).items_center().gap(this.compactChat?3:8)
+          .child(this.recipientPicker(t,target,to,(!to?.length && !menu) || this.composeError,guarded)))
           .when(!this.compactChat && !(t.en && this.chatWidth<490),el=>el.child(label(t,shortcut).truncate()))
-          .child(button(t,"team-send",l("Send"),() => this.sendNote(true),"primary","corner-down-left",l("Send")+" · "+target+" · "+shortcut)
+          .child(button(t,"team-send",guarded?(t.en?"Review":"核对"):l("Send"),() => this.sendNote(true),"primary","corner-down-left",l("Send")+" · "+target+" · "+shortcut)
             .flex_none().when(!enabled,el=>el.opacity(0.45)))),menu));
   },
 };

@@ -4,6 +4,7 @@ import { cn, panes, pickFolder, spaces } from "herdr";
 import { button, column, label, text } from "./controls.js";
 import { picker } from "./members.js";
 import { closeSearch, current, searchMenu, startSearch } from "./search-picker.js";
+import { resetLaunch } from "./launch-args.js";
 
 const local = id => spaces().find(s=>s.id===id && !s.machine);
 
@@ -47,6 +48,7 @@ export function readEntry(view) {
 
 function changeScope(view,space,project,oneOff=false) {
   if (space===view.scope.space && project===view.scope.project) return;
+  resetLaunch(view);
   view.scope = {space,project};
   view.oneOff = oneOff ? view.scope : null;
   view.sourceChoices = view.review = view.search = view.menu = null;

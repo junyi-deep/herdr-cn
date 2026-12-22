@@ -1,4 +1,4 @@
-import { tr, zh } from "./kit.js";
+import { tr, zh, teamsEnabled } from "./kit.js";
 // The taskbar: Start, Quick Launch, the shown space's tabs as windows (the
 // shown one pressed in; click it to minimize = settle), open games, and the
 // tray: agents, the speaker, the clock. It also owns the layout's key
@@ -214,7 +214,7 @@ export default class Taskbar {
       act: { run: ["layout.switch", { name }] },
     }));
     return [
-      { label: "Missions and crews", icon: "programs", act: { run: ["mod.open", { name: "herdr-cn" }] } },
+      ...(teamsEnabled() ? [{ label: "Missions and crews", icon: "programs", act: { run: ["mod.open", { name: "herdr-cn" }] } }] : []),
       { label: "Herdr Update", icon: "update", act: { run: ["app.settings", { section: "updates" }] } },
       { sep: true },
       {

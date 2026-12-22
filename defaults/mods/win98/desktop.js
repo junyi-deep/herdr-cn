@@ -1,4 +1,4 @@
-import { tr, zh } from "./kit.js";
+import { tr, zh, teamsEnabled } from "./kit.js";
 // The desktop's icons, down the left edge of the teal: My Computer, the
 // Recycle Bin, every space as a folder (the shown one selected, its agents'
 // state as a badge), the games, Network Neighborhood. One click opens (Win98's
@@ -106,7 +106,7 @@ export default class Desktop {
       ),
       this.item(u, "mines", "mines", "Mines", { open: () => perform({ app: "mines" }) }),
       this.item(u, "sol", "sol", "Solitaire", { open: () => perform({ app: "sol" }) }),
-      this.item(u, "missions", "programs", "Missions", { open: () => run("mod.open", { name: "herdr-cn" }) }),
+      ...(teamsEnabled() ? [this.item(u, "missions", "programs", "Missions", { open: () => run("mod.open", { name: "herdr-cn" }) })] : []),
     ];
     return root(
       u,

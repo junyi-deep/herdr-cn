@@ -22,7 +22,8 @@ function teamChoice(space, enabled) {
 
 export function syncTeamPanel(tabs, root, space, selected, shown, enabled, cx) {
   const { id } = TEAM_PANEL;
-  const team = space && selected && findNode(root, id) &&
+  tabs.teamsEnabled = checking() || cn({op:"team_enabled"})?.enabled!==false;
+  const team = tabs.teamsEnabled && space && selected && findNode(root, id) &&
     cn({ op: "team_views" })?.some(view => view.active && view.space === space && view.tab === selected && view.page === "team");
   if (team) {
     if (tabs.teamSpace !== space) {

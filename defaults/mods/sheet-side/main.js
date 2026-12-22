@@ -1,11 +1,12 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { checking, closeOverlay, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { spaceControls, agentControls } from "./sidebar-controls.js";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { sidebarDialog, templateButton } from "./team-actions.js";
+import { teamsEnabled } from "./teams.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -72,16 +73,16 @@ export default class SheetSide extends View {
   }
 
   footer(t, narrow) {
-    const templates = templateButton(t, narrow, this.button.bind(this));
+    const templates = teamsEnabled() && templateButton(t, narrow, this.button.bind(this));
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(templates)
+      .when(!!templates,el=>el.child(templates))
       .child(settings.w(22));
 
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
-      .child(templates)
+      .when(!!templates,el=>el.child(templates)).when(!templates,el=>el.justify_end())
       .child(settings);
   }
 
@@ -113,7 +114,7 @@ export default class SheetSide extends View {
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : div().min_w(0).flex_1().truncate().child("Spaces")).mt(1).mx(narrow || width < 190 ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
-        .child(spaceControls(this,t,this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new")),narrow)))
+        .child(spaceControls(this,t,narrow)))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
@@ -145,7 +146,12 @@ export default class SheetSide extends View {
 
   render() {
     const t = theme();
-    if (this.menu) return this.menu.render(t);
+    if (this.menu) {
+      const o = props();
+      if ((o?.renameTeam || o?.deleteTeam || ["team","role"].includes(o?.menu)) && !teamsEnabled())
+        return this.button(t,"disabled-close","x","Close",()=>closeOverlay(o.overlay));
+      return this.menu.render(t);
+    }
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

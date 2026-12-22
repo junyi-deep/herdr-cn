@@ -26,6 +26,7 @@ pub fn teams(store: &Store, req: &Value) -> Result<Value> {
            LEFT JOIN sessions s ON s.mission=m.id AND s.member=json_extract(c.value,'$.id')
                     AND s.task=?3 AND s.status!='retired'
           WHERE m.state='paused' AND json_extract(m.doc,'$.space')=?1
+            AND m.id NOT IN (SELECT mission FROM suspended_teams)
             AND (?2='' OR json_extract(m.doc,'$.project')=?2)
           ORDER BY m.rowid DESC,c.key",
     )?;
@@ -36,6 +37,19 @@ pub fn teams(store: &Store, req: &Value) -> Result<Value> {
         if teams.last().is_none_or(|v| v["id"] != id) {
             teams.push(json!({"space":space,"project":row.get::<_,String>(2)?,
                 "id":id,"name":row.get::<_,String>(1)?,"roles":[]}));
+            if req["delete_review"] == id {
+                let team = teams.last_mut().unwrap();
+                team["tool_owners"] = json!(crate::teams::tool_owners(&store.db, &id)?);
+                // An older permission change could retire a route but leave
+                // the CLI in a regular tab. Never authorize a kill on it.
+                team["prior_tools"] = json!(store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE mission=? AND task=?
+                     AND status='retired' AND json_extract(target,'$.terminal')!=''
+                     AND json_extract(target,'$.permission') IN ('collaboration','full'))",
+                    params![id, TEAM_NOTE],
+                    |row| row.get::<_, bool>(0),
+                )?);
+            }
         }
         let Some(member) = row.get::<_, Option<String>>(3)? else {
             continue;

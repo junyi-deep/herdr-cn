@@ -18,6 +18,7 @@ pub struct Store {
     _owner: File,
     pub updating: bool,
     pub busy: bool,
+    pub switching: bool,
     pub diagnostic: String,
     pub teams_only: bool,
     pub waiting: Vec<crate::bridge::Pending>,
@@ -30,11 +31,12 @@ fn replacements(req: &Value) -> impl Iterator<Item = &Value> {
     let roles = match req["op"].as_str() {
         Some("team_edit") => std::slice::from_ref(req),
         Some("team_permission") => req["roles"].as_array().map_or(&[][..], Vec::as_slice),
+        Some("team_launch_args") => req["changes"].as_array().map_or(&[][..], Vec::as_slice),
         _ => &[],
     };
     roles.iter().filter(|role| {
         req["confirm_replace"] == true
-            && (req["op"] == "team_edit" || role["permission"] != req["permission"])
+            && (req["op"] != "team_permission" || role["permission"] != req["permission"])
     })
 }
 
@@ -81,6 +83,7 @@ impl Store {
             _owner: owner,
             updating: false,
             busy: false,
+            switching: false,
             diagnostic: String::new(),
             teams_only: false,
             waiting: Vec::new(),
@@ -93,6 +96,9 @@ impl Store {
             let tx = store.db.transaction()?;
             if version == 0 {
                 tx.execute_batch(include_str!("schema-v1.sql"))?;
+            }
+            if version <= 1 {
+                tx.execute_batch(include_str!("schema-v2.sql"))?;
             }
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.commit()?;
@@ -111,7 +117,7 @@ impl Store {
 
     pub fn prepare_update(&mut self) -> Result<()> {
         ensure!(
-            !self.busy,
+            !self.busy && !self.switching,
             "正在核对会话或投递，请稍后重试 / Session operation in progress. Retry soon"
         );
         crate::team_lifecycle::no_stops(&self.db, None)?;
@@ -136,9 +142,10 @@ impl Store {
 
     pub fn live_replacements(&self, req: &Value) -> Result<Vec<(Target, &'static str)>> {
         let m = crate::teams::scoped(&self.db, req)?;
-        if req["op"] == "team_permission" {
+        if matches!(req["op"].as_str(), Some("team_permission" | "team_launch_args")) {
+            let field = if req["op"] == "team_permission" { "roles" } else { "changes" };
             ensure!(
-                req["roles"].as_array().is_some_and(|a| a.len() <= 64),
+                req[field].as_array().is_some_and(|a| a.len() <= 64),
                 "请核对角色 / Invalid role list"
             );
         }
@@ -197,6 +204,7 @@ impl Store {
                         | "team_layout"
                         | "team_edit"
                         | "team_permission"
+                        | "team_launch_args"
                         | "team_retry"
                         | "team_offline"
                         | "team_close"
@@ -214,6 +222,16 @@ impl Store {
                 ) && req.get("mission").is_none(),
                 "请使用工作区小队 / Use workspace teams"
             );
+        }
+        if self.teams_only || op.starts_with("team") {
+            if !crate::team_mode::enabled(&self.db)? {
+                match op {
+                    "teams" | "templates" => return Ok(json!({"teams":[],"crews":[],"disabled":true})),
+                    "backup" | "workspace_permission_reset" => {}
+                    _ => anyhow::bail!(crate::team_mode::PAUSED),
+                }
+            }
+            ensure!(!self.switching, crate::team_mode::PAUSED);
         }
         match op {
             "teams" if req["roles"] == true => return crate::sidebar::teams(self, req),
@@ -238,12 +256,18 @@ impl Store {
             }
             _ if self.updating => anyhow::bail!("升级中，已停止派发 / Dispatch frozen for update"),
             "team_respond" => return crate::bridge::respond(self, req),
+            "team_chat" if req.get("native_command").is_some()
+                && req["reviewed_routes"].as_array().is_some_and(|routes|
+                    routes.iter().any(|r| crate::bridge::pending(self, &r["owner"]))) =>
+            {
+                anyhow::bail!("请先处理当前授权或提问 / Resolve the open request first")
+            }
             "team_offline" | "team_close" | "team_online" | "team_remove"
                 if crate::bridge::pending(self, &req["owner"]) =>
             {
                 anyhow::bail!("请先处理当前授权或提问 / Resolve the open request first")
             }
-            "team_edit" | "team_permission"
+            "team_edit" | "team_permission" | "team_launch_args"
                 if replacements(req).any(|role| crate::bridge::pending(self, &role["owner"])) =>
             {
                 anyhow::bail!("请先处理当前授权或提问 / Resolve the open request first")
@@ -294,10 +318,10 @@ impl Store {
             }
             return Ok(result);
         }
-        let result = if let Phase::Prepare(roles) = phase {
-            permission_restart::prepare(&mut tx, req, roles)?
-        } else {
-            crate::commands::apply(&tx, req)?
+        let result = match phase {
+            Phase::Prepare(roles) => permission_restart::prepare(&mut tx, req, roles)?,
+            Phase::ForceClose => crate::team_lifecycle::prepare_force_close(&tx, req)?,
+            _ => crate::commands::apply(&tx, req)?,
         };
         if !key.is_empty() {
             tx.execute(
@@ -317,7 +341,9 @@ impl Store {
             "team_offline" | "team_close" | "team_remove" | "team_online"
         ) {
             self.role_poll.retire(field(req, "owner"));
-        } else if op == "team_permission" || (op == "team_edit" && result["replaced"] == true) {
+        } else if matches!(op, "team_permission" | "team_launch_args")
+            || (op == "team_edit" && result["replaced"] == true)
+        {
             for role in replacements(req) {
                 self.role_poll.retire(field(role, "owner"));
             }

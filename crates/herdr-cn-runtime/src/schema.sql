@@ -1,11 +1,11 @@
--- Migration 2. New installations run schema-v1.sql first. Never derive
--- consent from existing team permissions or historical launch requests.
-CREATE TABLE workspace_permissions (
-    space TEXT NOT NULL,
-    project TEXT NOT NULL,
-    resolved BLOB NOT NULL,
-    permission TEXT NOT NULL CHECK(permission IN ('inherit', 'collaboration', 'full')),
-    revision TEXT NOT NULL,
-    PRIMARY KEY (space, project)
+-- Migration 3. Older schedulers must not open a suspended team database.
+CREATE TABLE team_mode (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+    revision INTEGER NOT NULL
 ) STRICT;
-PRAGMA user_version=2;
+INSERT INTO team_mode VALUES(1,1,0);
+CREATE TABLE suspended_teams (
+    mission TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE
+) STRICT;
+PRAGMA user_version=3;

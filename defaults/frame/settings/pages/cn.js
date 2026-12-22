@@ -3,6 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import * as app from "herdr";
+import { modeSettings } from "./team-mode.js";
 
 const input = (value = "", placeholder = "") => InputState.new({value,placeholder});
 
@@ -140,12 +141,14 @@ export const cnPage = {
   languageAndAgents(t) {
     if (!this.paths) return this.preferencesError ? this.notice(t,this.preferencesError) : div();
     const pref = this.preferences;
+    const mode = app.cn({op:"team_enabled"}) || {};
     return v_flex().gap(16)
       .child(this.group(t,"Language",[
         this.row(t,"Interface language","Terminal output stays unchanged.",this.segmented(t,"st-language",
           [["zh-CN","简体中文"],["en","English"]],pref.locale,(value,cx) => this.savePreferences(cx,value))),
       ]))
-      .child(this.group(t,"Agent executables",[
+      .child(modeSettings(this,t,mode,app.cn))
+      .when(mode.enabled!==false, group=>group.child(this.group(t,"Agent executables",[
         this.cnField(t,"claude","Claude Code",this.paths.claude,true),
         this.cnField(t,"codex","Codex CLI",this.paths.codex,true),
         this.row(t,"Absolute paths","Clear a path and save to detect again. Windows also accepts npm launchers.",
@@ -153,7 +156,7 @@ export const cnPage = {
       ],"Team members can override these paths."))
       .when(!pref.claude, el => el.child(this.notice(t,"Claude Code could not be found. Install it or choose its executable.")))
       .when(!pref.codex, el => el.child(this.notice(t,"Codex CLI could not be found. Install it or choose its executable.")))
-      .children(Object.values(pref.cli_errors ?? {}).map(message => this.notice(t,message)))
+      .children(Object.values(pref.cli_errors ?? {}).map(message => this.notice(t,message))))
       .when(!!this.preferencesError, el => el.child(this.notice(t,this.preferencesError)))
       .when(this.preferencesSaved, el => el.child(this.caption(t,"Settings saved.")));
   },

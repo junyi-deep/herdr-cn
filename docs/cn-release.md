@@ -2,6 +2,8 @@
 
 ## 选择安装包
 
+0.3.7 首次打开旧协作库时会在 `mission/backups` 自动备份，再迁移到第 3 版，记录小队功能开关和待恢复的分屏。旧版本拒绝打开迁移后的库。需要降级时先停止写入并保留最新数据，按下文的回退步骤配套使用升级前备份。
+
 到 [GitHub Releases](https://github.com/junyi-deep/herdr-cn/releases/latest) 查看签名状态并下载当前平台的安装文件。
 
 | 支持目标 | Rust target | 首次安装 | 内置 Core 来源 |
