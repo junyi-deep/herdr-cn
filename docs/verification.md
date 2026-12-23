@@ -1,5 +1,15 @@
 # 验证记录
 
+## 2026-12-23 · 0.3.9 标签页与分屏移动
+
+基于 [0.3.8](https://github.com/junyi-deep/herdr-cn/commit/73bb49b18d6f67d612c1fabd7092bbd3eff5fd58) 在 macOS 27.0.1 arm64 验证。使用独立应用目录、测试工作区与随包 Core，不涉及日常安装。
+
+- 官方 App `master` 仍为 `3178841720`，完整差异为空，Ghostty 指针仍为 `291fd050b9`。[Core 主线变动](https://github.com/herdrdev/herdr-core/compare/cd340397dc6d38fd2883e702262e0a8ed70a1b93...b7a5ad18f4c96ed49d1242d7aa43dc07abfde70e) 为一个未发布的网络邀请角色修复，涉及三个文件。OpenRPC 相对上次跟踪提交无变化。主线 49 个方法与正式版 36 个方法均覆盖宿主使用的 13 个方法。继续采用官方 0.1.23，协议代际 1。核对两平台原始归档、SHA-256、macOS 签名和实际版本、Windows PE 架构。
+- `just cn-audit` 核对 84 个上游文件。[接入说明](cn-patches.md#标签页与分屏移动) 记录新增的菜单配置及七处额度变化。`just test` 通过脚本 332 项、CN 界面 172 项、Rust 1790 项和 Python 16 项。默认忽略 9 项，另跑 `cn::real_tests::isolated_core_pty` 通过。`just build` 和菜单、侧栏、Win98、移动弹窗的 Mod 加载检查通过。
+- GPUI 测试对未聚焦分屏的原生标题栏和终端正文模拟右键。在实际菜单和弹窗中用键盘验证四个入口、搜索同名目标、取消、源终端地址复用和目标被替换。模拟另一窗口抢先保存时采用服务器布局并恢复焦点，未写终端归属或自动重试。隔离弹窗在 480×335 和 880×680 窗口检查长列表、同名和长路径。
+- 真实 Core 验收在临时配置中用测试驱动调用菜单与弹窗的选择回调。两个工作区同名，三个 zsh 终端中第一个进入含中文和空格的子目录。分别验证整页跨工作区、整页新建工作区、拆出分屏、分屏跨工作区并入指定标签。移动前后及重开应用后，逐一核对终端地址、创建时间、进程号、启动参数、运行目录、分屏 ID 和两项归属标签。移空的工作区仍在。保留预填和编辑目录均通过。新工作区进入所选分类，重开后新标签使用手动指定目录，原进程仍在子目录。
+- 本地验收未覆盖 Windows 桌面、真实远端机器、系统选目录对话框或真实 Claude Code/Codex 会话的移动。Win98 菜单、跨机拒绝、系统目录选择回调使用自动化测试。
+
 ## 2026-12-23 · 0.3.8 上游同步
 
 - 从 [0.3.7 正式提交](https://github.com/junyi-deep/herdr-cn/commit/a922e1b3d1a12f6ed17d4115e733ce3bb42e21a9) 建立独立克隆。上版修复后的 [Windows 并发恢复测试和双平台 CI](https://github.com/junyi-deep/herdr-cn/actions/runs/51114967733) 及[发布流程](https://github.com/junyi-deep/herdr-cn/actions/runs/51133997466) 均已通过。

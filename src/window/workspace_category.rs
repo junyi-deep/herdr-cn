@@ -12,20 +12,25 @@ const SELECTED: &str = "cn.workspace.selectedCategory";
 // space.new is asynchronous and run() returns no ID to the sidebar. Capture
 // the destination before launch, never from whichever row is active later.
 pub(super) fn capture(mut launch: super::TerminalLaunch, person: bool) -> super::TerminalLaunch {
-    if person
-        && mods::shared("cn.workspace.showCategories") != Some(Value::Bool(false))
+    if person && let super::LaunchTarget::Space { category, .. } = &mut launch.target {
+        *category = selected(launch.machine.as_deref());
+    }
+    launch
+}
+
+pub(super) fn selected(machine: Option<&str>) -> Option<String> {
+    if mods::shared("cn.workspace.showCategories") != Some(Value::Bool(false))
         && let Some(selected) = mods::shared(SELECTED)
-        && selected.get("machine") == Some(&json!(launch.machine))
+        && selected.get("machine") == Some(&json!(machine))
         && let Some(id) = selected["id"].as_str()
         && let Some(groups) = mods::shared(KEY)
         && let Some(items) = groups.as_array()
         && !items.is_empty()
         && (id.is_empty() || items.iter().filter(|item| item["id"] == id).count() == 1)
-        && let super::LaunchTarget::Space { category, .. } = &mut launch.target
     {
-        *category = Some(id.to_owned());
+        return Some(id.to_owned());
     }
-    launch
+    None
 }
 
 pub(super) fn assign_new(space: &model::Space, category: Option<String>) {

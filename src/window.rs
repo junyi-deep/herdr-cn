@@ -15,6 +15,7 @@ mod titlebar;
 mod teams;
 mod workspace_folder;
 mod workspace_category;
+mod workspace_move;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
@@ -521,6 +522,7 @@ pub struct AppWindow {
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
     teams: teams::WindowState,
+    workspace_move: Option<workspace_move::Review>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -669,6 +671,7 @@ impl AppWindow {
             agent_focused: None,
             swapped: HashMap::new(),
             teams: Default::default(),
+            workspace_move: None,
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -4758,6 +4761,7 @@ impl AppWindow {
     }
 
     fn remove_overlay(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_move.as_ref().is_some_and(|r| r.overlay == id) { self.workspace_move = None; }
         if let Some(i) = self.overlays.iter().position(|o| o.id == id) {
             let o = self.overlays.remove(i);
             if self.win_drag.as_ref().is_some_and(|d| d.id == o.id) {
@@ -4810,6 +4814,7 @@ impl AppWindow {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::WorkspaceFolderPick { space, project } => self.pick_workspace_folder(space, project, window, cx),
+            Request::WorkspaceMove { overlay, action, destination } => self.move_workspace_item(&overlay, &action, destination, window, cx),
             Request::ReviewCategory { category } => self.review_category(category, window, cx),
             Request::CommitCategory { overlay, confirm_idle } => self.commit_category(&overlay, confirm_idle, window, cx),
             Request::TeamMode(req) => self.apply_team_mode(req, window, cx),

@@ -208,6 +208,142 @@ function click(id:string) {
 }
 const sent = (op:string) => calls.filter(r=>r.op===op);
 
+async function openMove(kind:string) {
+  const {default:Move} = await import("../defaults/mods/cn-move/main.js");
+  const tab = (id:string) => ({id, name:"同名", named:true});
+  workspaces = [
+    {id:"a",name:"项目",folder:"/one",tabs:[tab("origin"),tab("other")]},
+    {id:"b",name:"项目",folder:"/two",tabs:[tab("t1"),tab("t2"),tab("team")]},
+    {id:"remote",name:"项目",folder:"/two",machine:"server",tabs:[tab("remote/tab")]},
+    {id:"outside",name:"项目",folder:"/three",tabs:[tab("outside/tab")]},
+  ];
+  data.panes = [
+    {tab:"origin",pane:"p",terminal:"session",title:"原窗口",cwd:"/first pane"},
+    {tab:"origin",pane:"active",terminal:"background",cwd:"/elsewhere",focused:true},
+    {tab:"t1",pane:"p1",name:"调试",terminal:"editor"},
+    {tab:"t2",pane:"p2",name:"联调",terminal:"shell"},
+  ];
+  options = {overlay:"move",kind,source:{space:"a",tab:"origin",...(kind === "pane" ? {pane:"p",terminal:"session"} : {})},
+    folder:"/first pane",targets:[{space:"a",tabs:["origin","other"]},{space:"b",tabs:["t1","t2"]},{space:"remote",tabs:["remote/tab"]}]};
+  view = new Move();
+  view.init({}, cx);
+}
+
+test("tab move filters by machine and allowlist, applies one exact workspace and leaves dismissal to the host", async () => {
+  await openMove("tab");
+  const first = draw();
+  for (const id of ["a","remote","outside"]) expect(first.buttons.has("move-choice-"+id)).toBeFalse();
+  expect(first.labels).toContain("/two");
+  first.buttons.get("move-choice-b")!({},cx);
+  expect(sent("workspace_move")).toBeEmpty();
+  const apply = draw().buttons.get("move-apply")!;
+  apply({},cx); apply({},cx);
+  expect(sent("workspace_move")).toEqual([{op:"workspace_move",destination:{space:"b"}}]);
+  expect(sent("closeOverlay")).toBeEmpty();
+});
+
+test("pane move picks a workspace then one same-named tab and supports returning to the original workspace",async () => {
+  await openMove("pane");
+  const first = draw();
+  first.buttons.get("move-choice-b")!({},cx);
+  const second = draw();
+  expect(second.buttons.has("move-choice-team")).toBeFalse();
+  expect(second.labels).toContain("#2");
+  second.buttons.get("move-back")!({},cx);
+  draw().buttons.get("move-choice-a")!({},cx);
+  const local = draw();
+  expect(local.buttons.has("move-choice-origin")).toBeFalse();
+  expect(local.buttons.has("move-choice-other")).toBeTrue();
+  second.buttons.get("move-choice-t2")!({},cx); // stale callback from the first page
+  expect(sent("workspace_move")).toBeEmpty();
+  local.buttons.get("move-back")!({},cx);
+  view.spaces.set_value("项目 /two"); draw();
+  view.spaces.listeners.get("submit")({},cx);
+  view.tabs.set_value("联调"); draw();
+  view.tabs.listeners.get("submit")({},cx);
+  expect(sent("workspace_move")).toEqual([{op:"workspace_move",destination:{space:"b",tab:"t2"}}]);
+});
+
+test("pane move uses live agent titles, keeps explicit names and allows cancelling an empty result",async () => {
+  await openMove("pane");
+  const agent = {name:"Claude Code",key:"claude",agent:true};
+  Object.assign(workspaces[1].tabs[0],{named:false,name:"1"});
+  Object.assign(data.panes[2],{title:"✳ 终端排查",program:agent});
+  Object.assign(data.panes[3],{title:"保留自定义标题",program:agent});
+  draw().buttons.get("move-choice-b")!({},cx);
+  const list = draw();
+  expect(list.labels).toContain("终端排查");
+  expect(list.labels).toContain("同名");
+  expect(list.labels).not.toContain("保留自定义标题");
+  view.tabs.set_value("无匹配");
+  const empty = draw();
+  expect(empty.labels).toContain("没有匹配的结果");
+  view.tabs.listeners.get("submit")({},cx);
+  empty.buttons.get("move-apply")!({},cx);
+  empty.actions.get("move_cn_escape")!({},cx);
+  expect(sent("workspace_move")).toBeEmpty();
+  expect(sent("closeOverlay")).toEqual([{op:"closeOverlay",id:"move"}]);
+});
+
+test("move keyboard navigation reaches long lists, cancel and stale source or target cannot redirect the action",async () => {
+  await openMove("pane");
+  for (let n=0;n<75;n++) {
+    workspaces[1].tabs.push({id:"long-"+n,name:"测试".repeat(180),named:true});
+    options.targets[1].tabs.push("long-"+n);
+  }
+  const host=globalThis as any, original=host.window;
+  host.window={viewport_size:()=>({width:370,height:380})};
+  try {
+    draw().buttons.get("move-choice-b")!({},cx);
+    const scroll:number[]=[];
+    view.scroll.scroll_to_item = (index:number) => scroll.push(index);
+    const down = draw().actions.get("move_cn_pagedown")!;
+    for(let i=0;i<80;i++) down({},cx);
+    expect(scroll.at(-1)).toBe(76);
+    expect(view.selected).toBe("long-74");
+    const clicked = draw().buttons.get("move-apply")!;
+    workspaces[1].tabs.at(-1).id="replacement";
+    clicked({},cx); draw(); view.tabs.listeners.get("submit")({},cx);
+    expect(sent("workspace_move")).toBeEmpty();
+    draw().buttons.get("move-choice-t1")!({},cx);
+    const old = draw().buttons.get("move-apply")!;
+    data.panes[0].terminal="replacement";
+    old({},cx);
+    draw().buttons.get("move-cancel")!({},cx);
+    expect(sent("closeOverlay")).toEqual([{op:"closeOverlay",id:"move"}]);
+    expect(sent("workspace_move")).toBeEmpty();
+  } finally { host.window=original; }
+});
+
+test("move to a new workspace retains edited inputs on validation failure and only uses an explicit folder pick", async () => {
+  prefs.locale="en";
+  await openMove("new-space");
+  expect(draw().labels).toContain("Move tab to a new workspace");
+  expect(view.folder.value()).toBe("/first pane");
+  view.folder.set_value(" "); draw().buttons.get("move-apply")!({},cx);
+  expect(sent("workspace_move")).toBeEmpty();
+  view.folder.set_value("/typed");
+  view.name.set_value(" Name ");
+  failure="Invalid workspace folder";
+  draw().buttons.get("move-apply")!({},cx);
+  expect(draw().labels).toContain(failure);
+  expect(sent("closeOverlay")).toBeEmpty();
+  failure="";
+  const pick = async (path?:string) => {
+    data.pickedFolder=path;
+    let pending:Promise<any>|undefined;
+    draw().buttons.get("move-browse")!({}, {...cx,spawn:(fn:Function) => { pending=fn(cx); }});
+    await pending;
+  };
+  await pick();
+  expect(view.folder.value()).toBe("/typed");
+  await pick("/new project");
+  draw().buttons.get("move-apply")!({},cx);
+  expect(sent("workspace_move").map(c => c.destination)).toEqual([
+    {folder:"/typed",name:"Name"},{folder:"/new project",name:"Name"},
+  ]);
+});
+
 test("team settings review, cancel, keep, exit, enable and optional restore use exact snapshots",()=>{
   data.mode={enabled:true,suspended:false,teams:[{name:"Ops",project:"/p",id:"m1",roles:[
     {member:"dev",owner:"o1",terminal:"t7",agent:"claude",status:"working"}]}],shells:[]};

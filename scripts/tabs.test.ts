@@ -270,6 +270,103 @@ test("the context menu targets the clicked seat only while its owning pane is in
   expect(menu("outside", "seat-b")).toEqual([["Send right-clicks to pane", "terminal.right_click", { terminal: "t2", to: "program" }]]);
 });
 
+const moveCx = {focus_handle:()=>({focus(){}}),stop_propagation(){},notify(){}};
+async function moveScript(name:string) {
+  const body = await readFile(new URL(`../defaults/mods/${name}.js`, import.meta.url), "utf8");
+  return body.replace(/^import [^;]+;\r?\n/gm,"").replace(/^export (default )?/gm,"");
+}
+function moveButton(el:Element, label:string) {
+  expect(el.calls).toMatchObject({role:["button"],tab_index:[0],tooltip:[label],accessibility_label:[label]});
+  expect(el.calls.focus[0]).toBeFunction();
+  return (key?:string) => key ? (el.calls.on_key_down[0] as Function)({key},moveCx) : (el.calls.on_click[0] as Function)({},moveCx);
+}
+
+test("popup retains the right-clicked tab, guards remote and team targets, and never closes before dispatch", async () => {
+  let p:any;
+  const calls:any[]=[], panes:any[]=[];
+  const workspaces=(values.spaces as Function)();
+  const globals={...values, v_flex:element, props:()=>p, keys:()=>[], spaces:()=>workspaces, panes:()=>panes,
+    openOverlay:(spec:any)=>p=spec.props, closeOverlay:()=>calls.push("closed"), cn:(req:any)=>calls.push(req)};
+  const {Tabs,Menu}=new Function(...Object.keys(globals),[await moveScript("tabs/main"),await moveScript("menu/move"),
+    await moveScript("menu/main"),"return {Tabs,Menu};"].join("\n"))(...Object.values(globals));
+  const tabs=new Tabs();
+  tabs.init();
+  const open=()=>{
+    tabs.render().findById("tab-t1").calls.on_mouse_down[1]({},moveCx);
+    expect(p).toEqual({tab:"tab",target:{id:"t1",space:"s1"}});
+    const menu=new Menu();
+    menu.init({},moveCx);
+    return menu.render();
+  };
+  const list=open();
+  moveButton(list.findById("mi-2"),"Move to workspace…")();
+  moveButton(list.findById("mi-3"),"Move to new workspace…")();
+  moveButton(open().findById("mi-3"),"Move to new workspace…")("space");
+  expect(calls).toEqual([{op:"workspace_move_open",kind:"tab"},{op:"workspace_move_open",kind:"new-space"}]);
+  workspaces[0].machine="remote";
+  expect(open().findById("mi-3").calls.tooltip).toEqual(["Close"]);
+  panes.push({tab:"t1",mod:"herdr-cn"});
+  expect(open().findById("mi-2").calls.tooltip).toEqual(["Close"]);
+});
+
+test("pane moves distinguish zoomed splits from single panes, team seats and stale preview targets",async()=>{
+  let target:any={pane:"p",terminal:"t"};
+  const calls:any[]=[], panes:any[]=[{pane:"p",terminal:"t",tab:"b",movable:false,zoomed:true},{pane:"q",tab:"b"}];
+  const globals={...values,v_flex:element,props:()=>({tab:"pane",target}),keys:()=>[],panes:()=>panes,
+    terminals:()=>[{address:"t",parent:"parent"},{address:"parent"}],closeOverlay:()=>calls.push("closed"),cn:(req:any)=>calls.push(req)};
+  const Menu=new Function(...Object.keys(globals),[await moveScript("menu/move"),await moveScript("menu/main"),"return Menu;"].join("\n"))(...Object.values(globals));
+  const open=()=>{const m=new Menu();m.init({},moveCx);return m;};
+  const m=open(), list=m.render();
+  expect(list.findById("mi-8").calls.tooltip).toEqual(["Close pane"]);
+  moveButton(list.findById("mi-5"),"Move to new tab")("up");
+  m.render().calls.on_key_down[0]({key:"enter"},moveCx);
+  const stale=moveButton(open().render().findById("mi-5"),"Move to new tab");
+  panes.pop();
+  stale(); // the host rechecks the split, the JS action must not turn into Close
+  expect(calls).toEqual([{op:"workspace_move_open",kind:"pane"},{op:"workspace_move_open",kind:"new-tab"}]);
+  expect(open().moves.map((it:any)=>it[2].kind)).toEqual(["pane"]);
+  for (const extra of [{teamSeat:"seat"},{pane:"outside"},{terminal:"preview"}]) {
+    target={pane:"p",terminal:"t",...extra};
+    expect(open().moves).toEqual([]);
+  }
+  target={pane:"p",terminal:"t"};
+  panes.push({pane:"team-parent",tab:"b",mod:"herdr-cn"});
+  expect(open().moves).toEqual([]);
+  panes.pop();
+  target={pane:"notes",terminal:null,mod:"notes"};
+  panes.push({...target,tab:"b"});
+  expect(open().moves.map((it:any)=>it[2].kind)).toEqual(["pane","new-tab"]);
+  target.mod="different";
+  expect(open().moves).toEqual([]);
+});
+
+test("Win98 window and taskbar route move through their own active popup without closing it",async()=>{
+  let p:any={pane:"p"}, bar:any;
+  const calls:any[]=[], panes=[{pane:"p",terminal:"t",tab:"t1"},{pane:"q",tab:"t1"}];
+  const same=(x:any)=>x;
+  const globals={...values,C:{},unit:()=>same,root:(_:any,el:any)=>el,plain:same,tr:same,scale:()=>1,home:()=>"",dosPath:same,
+    programIcon:element,label:element,titleBar:(_:any,opts:any)=>bar=opts,button:(...args:any[])=>Object.assign(element(),args.at(-1)),panes:()=>panes,
+    props:()=>p,openOverlay:(spec:any)=>p=spec.props,closeOverlay:()=>calls.push("closed"),cn:(req:any)=>calls.push(req),setShared(){}};
+  const kit=await moveScript("win98/kit");
+  const body=[kit.slice(kit.indexOf("const MENU ="),kit.indexOf("const DIALOG_W =")),await moveScript("win98/move"),
+    await moveScript("win98/menu"),await moveScript("win98/window"),await moveScript("win98/taskbar"),"return {PaneWindow,Taskbar,Menu};"].join("\n");
+  const {PaneWindow,Taskbar,Menu}=new Function(...Object.keys(globals),body)(...Object.values(globals));
+  new PaneWindow().render();
+  bar.onRight();
+  expect(p).toMatchObject({role:"menu",tab:"pane",target:{pane:"p",terminal:"t"}});
+  const choose=(kind:string,label:string)=>{
+    const m=new Menu();
+    m.init({},moveCx);
+    const i=p.items.findIndex((it:any)=>it.moveKind===kind);
+    moveButton(m.row(same,p.items[i],i,false),label)("enter");
+  };
+  choose("new-tab","Move to new tab");
+  new Taskbar().tabButton(same,{id:"t1"},panes,"s1").onRight();
+  expect(p).toMatchObject({role:"menu",tab:"tab",target:{id:"t1",space:"s1"}});
+  choose("tab","Move to workspace…");
+  expect(calls).toEqual([{op:"workspace_move_open",kind:"new-tab"},{op:"workspace_move_open",kind:"tab"}]);
+});
+
 const sheetSource = await readFile(new URL("../defaults/mods/sheet-tabs/main.js", import.meta.url), "utf8");
 const panelSource = await readFile(new URL("../defaults/mods/sheet-tabs/team-panel.js", import.meta.url), "utf8");
 

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 mod composer;
+mod workspace_move;
 
 const RUNTIME: &str = "herdr-cn";
 const VIEWS: &str = "team_views";
@@ -110,6 +111,7 @@ pub(super) fn panes(
 
 // Scope comes from the loaded instance, never from the JS request body.
 struct Scope {
+    movement: Option<workspace_move::Scope>,
     composer: composer::Draft,
     settings: bool,
     reads_workspace_folders: bool,
@@ -135,6 +137,7 @@ impl Scope {
         };
         let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
         Self {
+            movement: workspace_move::Scope::for_instance(inst),
             composer: composer::Draft::new(inst),
             settings: inst.name == "frame-settings",
             reads_workspace_folders: inst.name == "sheet-side"
@@ -419,6 +422,12 @@ impl Scope {
 
     fn invoke(&self, req: Value, reads: &RefCell<LiveReads>) -> HostResult {
         self.authorize(&req).map_err(HostError::new)?;
+        if matches!(
+            req["op"].as_str(),
+            Some("workspace_move_open" | "workspace_move")
+        ) {
+            return workspace_move::dispatch(self.movement.as_ref(), &req);
+        }
         match req["op"].as_str() {
             Some("team_paste_image") => return self.composer.paste(),
             Some("team_discard_image") => {

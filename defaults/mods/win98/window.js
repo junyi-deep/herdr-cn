@@ -6,7 +6,8 @@ import { tr } from "./kit.js";
 
 import { div } from "gpui-kit";
 import { panes, props, run, home } from "herdr";
-import { C, unit, root, titleBar, programIcon, icon, dosPath, openMenu } from "./kit.js";
+import { C, unit, root, titleBar, programIcon, icon, dosPath } from "./kit.js";
+import { openPaneMenu } from "./move.js";
 
 export function paneTitle(p) {
   if (!p) return "";
@@ -27,7 +28,7 @@ export default class PaneWindow {
     const active = Boolean(p?.focused);
     const zoomed = Boolean(p?.zoomed);
     const menu = () =>
-      openMenu([
+      openPaneMenu([
         { label: "&Restore", act: { run: ["pane.zoom", { pane: id }] }, disabled: !zoomed },
         { label: "Mi&nimize", act: { run: ["tab.settle", { id: p?.tab }] } },
         { label: "Ma&ximize", act: { run: ["pane.zoom", { pane: id }] }, disabled: zoomed },
@@ -36,7 +37,7 @@ export default class PaneWindow {
         { label: "Split &Down", shortcut: "Ctrl+Shift+E", act: { run: ["pane.split", { direction: "down", pane: id }] } },
         { sep: true },
         { label: "&Close", bold: true, shortcut: "Alt+F4", act: { run: ["pane.close", { pane: id }] } },
-      ]);
+      ], id, props()?.teamSeat ? null : p?.terminal, p?.mod);
     const bar = titleBar(u, {
       id: `pw-${id}`,
       fill: true,

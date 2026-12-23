@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
 
 const HISTORY: &str = "herdr-cn.previousFolders";
+
+pub(super) fn explicit_root(space: &mut model::Space) {
+    space.rest.entry(HISTORY).or_insert_with(|| json!([]));
+}
 const CHANGED: &str = "工作区已变更，请重新选择 / Workspace changed. Select it again.";
 const INVALID: &str = "所选目录不可用，请重新选择 / The selected directory is unavailable.";
 

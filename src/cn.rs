@@ -4,6 +4,7 @@ mod adapter;
 pub(crate) mod ordinary;
 mod ordinary_args;
 mod ordinary_store;
+pub(crate) mod relocate;
 pub(crate) mod team_control;
 mod sources;
 pub mod import;

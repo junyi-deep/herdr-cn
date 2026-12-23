@@ -1,4 +1,5 @@
 import { tr, zh, teamsEnabled } from "./kit.js";
+import { openTabMenu } from "./move.js";
 // The taskbar: Start, Quick Launch, the shown space's tabs as windows (the
 // shown one pressed in; click it to minimize = settle), open games, and the
 // tray: agents, the speaker, the clock. It also owns the layout's key
@@ -278,7 +279,7 @@ export default class Taskbar {
 
   // ---- render
 
-  tabButton(u, t, all) {
+  tabButton(u, t, all, space) {
     const p = lead(all, t.id);
     const flash = t.status === "blocked";
     const pressed = t.active && !t.settled;
@@ -324,7 +325,7 @@ export default class Taskbar {
         h: 22,
         tooltip: `${t.name}${p?.program ? ` - ${p.program.name}` : ""}${t.status ? ` (${t.status})` : ""}`,
         onRight: () =>
-          openMenu([
+          openTabMenu([
             { label: "&Restore", act: { run: ["tab.select", { id: t.id }] }, disabled: pressed },
             { label: "Mi&nimize", act: { run: ["tab.settle", { id: t.id }] }, disabled: t.settled },
             { label: "Ma&ximize", act: { run: ["pane.zoom", {}] }, disabled: !t.active },
@@ -332,7 +333,7 @@ export default class Taskbar {
             { label: "Re&name...", act: { dialog: { kind: "prompt", title: "Rename", text: "Type a new name for this tab:", icon: "rename", value: t.name, command: { name: "tab.rename", args: { id: t.id } } } } },
             { sep: true },
             { label: "&Close", bold: true, shortcut: "Alt+F4", act: { run: ["tab.close", { id: t.id }] } },
-          ]),
+          ], space, t.id),
       },
     )
       .flex_1()
@@ -459,7 +460,7 @@ export default class Taskbar {
     const s = this.space();
     const all = panes();
     const startOpen = Boolean(shared("win98.start"));
-    const tabs = (s?.tabs ?? []).map((t) => this.tabButton(u, t, all));
+    const tabs = (s?.tabs ?? []).map((t) => this.tabButton(u, t, all, s.id));
     const games = Object.entries(apps())
       .filter(([k]) => GAMES[k])
       .map(([k, v]) => this.gameButton(u, k, v));

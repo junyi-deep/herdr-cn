@@ -98,7 +98,7 @@ export function contextMenu(el,options) {
     if (["team","role"].includes(options.menu) && !teamsEnabled()) return;
     const space = options.menu==="space";
     const category = options.menu==="category";
-    openOverlay({mod:"sheet-side",kind:"popup",width:category?284:space?228:216,height:category?120:space?310:84,props:options});
+    openOverlay({mod:"sheet-side",kind:"popup",width:category?284:space?228:216,height:category?120:space?310:options.menu==="tab"?148:84,props:options});
   };
   return el.on_mouse_down("right",(_e,cx)=>show(cx))
     .on_key_down((e,cx)=>{

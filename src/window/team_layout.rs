@@ -454,13 +454,21 @@ impl AppWindow {
         slot: &str,
         cx: &mut Context<Self>,
     ) -> E {
-        let Some(term) = self.terms.get(slot).filter(|_| owner_pane(slot) != slot) else {
-            return head;
+        let target = if owner_pane(slot) == slot {
+            let Some(target) = self.ordinary_menu_target(slot) else {
+                return head;
+            };
+            target
+        } else {
+            let Some(term) = self.terms.get(slot) else {
+                return head;
+            };
+            let target = self.terminal_menu_target(slot, &term.address);
+            if !target["teamSeat"].is_string() {
+                return head;
+            }
+            target
         };
-        let target = self.terminal_menu_target(slot, &term.address);
-        if !target["teamSeat"].is_string() {
-            return head;
-        }
         head.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {

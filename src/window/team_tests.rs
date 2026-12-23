@@ -695,3 +695,4 @@ export default class Probe extends View {
 include!("workspace_folder_tests.rs");
 include!("workspace_category_tests.rs");
 include!("team_mode_window_tests.rs");
+include!("workspace_move_tests.rs");

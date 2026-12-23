@@ -640,6 +640,7 @@ function sheetRows(letters = false, sharedData = new Map<string,any>(), saved = 
       if (req.op === "revision") return req.roles ? tabs.revision+tabs.seenRevision : tabs.revision;
       if (req.op === "workspace_folders") return tabs.folders;
       if (req.op === "workspace_folder_pick") return calls.push(req);
+      if (req.op === "workspace_move_open") return calls.push(req);
       if (req.op === "category_review") return calls.push(req);
       if (req.op === "category_commit") return calls.push(req);
       if (req.op === "team_delete") {
@@ -814,14 +815,38 @@ test("arrow navigation from a tab-focused close button executes only the newly h
   spaces[0].tabs=[{id:"t8",name:"Demo"}];
   draw()[1].on_mouse_down_right({},cx);
   const menu=popup();
-  const close=menu.render(theme).childrenList[1].childrenList[1];
+  const close=menu.render(theme).childrenList.at(-1).childrenList[1];
   let focused=false;
   menu.focus.focus=()=>{focused=true};
-  close.on_key_down({key:"up"},cx);
+  close.on_key_down({key:"down"},cx);
   expect(focused).toBeTrue();
   expect(menu.at).toBe(0);
   menu.render(theme).on_key_down({key:"enter"},cx);
   expect(calls).toEqual([{op:"tab.rename",id:"t8"}]);
+});
+
+test("sidebar move actions leave the clicked tab popup open for the host, including keyboard activation",()=>{
+  const {draw,popup,theme,cx,spaces,calls,state,overlays,tabs}=sheetRows();
+  spaces[0].tabs=[{id:"t8",name:"同名"}];
+  spaces[1].tabs=[{id:"t9",name:"同名",active:true}];
+  const tab=draw()[1];
+  const open=()=>{
+    tab.on_mouse_down_right({},cx);
+    expect(overlays.at(-1)).toMatchObject({kind:"popup",props:{menu:"tab",space:"s1",tab:"t8"}});
+    return popup();
+  };
+  const rows=open().render(theme).childrenList;
+  expectSheetButton(rows[1],"Move to workspace…");
+  expectSheetButton(rows[2],"Move to new workspace…");
+  rows[1].on_click({},cx);
+  rows[2].on_click({},cx);
+  open().render(theme).childrenList[2].on_key_down({key:"enter"},cx);
+  expect(calls).toEqual([{op:"workspace_move_open",kind:"tab"},{op:"workspace_move_open",kind:"new-space"}]);
+  expect(state.closed).toEqual([]);
+  spaces[0].machine="ssh";
+  expect(open().branch.map((it:any)=>it.label)).toEqual(["Rename tab","Move to workspace…","Close tab"]);
+  tabs.panes=[{tab:"t8",mod:"herdr-cn"}];
+  expect(open().branch.map((it:any)=>it.label)).toEqual(["Rename tab","Close tab"]);
 });
 
 test("sidebar context menus use the clicked workspace, ordinary tab and owner-scoped role",()=>{
@@ -842,7 +867,7 @@ test("sidebar context menus use the clicked workspace, ordinary tab and owner-sc
   renameTab.on_key_down({key:"enter"},cx);
   tab.on_mouse_down_right({},cx);
   const closeTab=popup().render(theme);
-  closeTab.on_key_down({key:"down"},cx);closeTab.on_key_down({key:"enter"},cx);
+  closeTab.on_key_down({key:"up"},cx);closeTab.on_key_down({key:"enter"},cx);
   expect(calls.slice(1)).toEqual([{op:"tab.rename",id:"t8"},{op:"tab.close",id:"t8"}]);
   tab.on_mouse_down_right({},cx);spaces[0].tabs=[];
   popup().render(theme).childrenList[1].childrenList[1].on_key_down({key:"enter"},cx);

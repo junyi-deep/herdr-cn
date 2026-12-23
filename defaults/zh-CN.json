@@ -1,5 +1,10 @@
 {
+  "Move": "移动",
   "Move pane": "移动窗格",
+  "Move to workspace…": "移动到工作区…",
+  "Move to new workspace…": "移动到新工作区…",
+  "Move to tab…": "移动到标签页…",
+  "Move to new tab": "移动到新标签页",
   "Move workspace to category": "将工作区移至分类",
   "Drag onto another category to reorder.": "拖到另一个分类标题上可调整顺序。",
   "Drop a workspace here": "将工作区拖至此处",

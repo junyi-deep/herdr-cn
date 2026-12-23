@@ -4,8 +4,9 @@
 // a command "worktree" opens the worktree dialog instead.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { cn, run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { menuKey, moveItems } from "./move.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -21,7 +22,7 @@ async function checkout(folder, on) {
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
 }
 
-function items(p, git) {
+function items(p, git, moves = []) {
   p = p ?? {};
   const tg = p.target ?? {};
   switch (p.tab) {
@@ -44,6 +45,7 @@ function items(p, git) {
               ["Split right", "pane.split", { direction: "right", pane }],
               ["Split down", "pane.split", { direction: "down", pane }],
               ["Zoom", "pane.zoom", { pane }],
+              ...moves,
             ]
           : []),
         ...(term
@@ -61,6 +63,7 @@ function items(p, git) {
       return [
         ["Rename", "tab.rename", { id: tg.id }],
         ["New tab", "tab.new", { space: tg.space }],
+        ...moves,
         ["Close", "tab.close", { id: tg.id }],
       ];
     case "space":
@@ -83,6 +86,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
+  if (command === "workspace_move_open") return `mods/workspace-chrome/${args.icon}.svg`;
   const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
@@ -149,6 +153,8 @@ export default class Menu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     const p = props();
+    this.moves = moveItems(p);
+    this.scroll = ScrollHandle.new();
     const space = p?.tab === "space" && spaces().find((s) => s.id === p.target?.id);
     const folder = space && place(space);
     if (folder)
@@ -158,9 +164,10 @@ export default class Menu extends View {
       });
   }
 
-  choose(i, cx) {
-    const it = items(props(), this.git)[i];
-    if (!it) return;
+  choose(it) {
+    if (!it || this.pending) return;
+    this.pending = true;
+    if (it[1] === "workspace_move_open") return cn({op:it[1], kind:it[2].kind});
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else run(it[1], it[2]);
@@ -168,7 +175,7 @@ export default class Menu extends View {
 
   render(cx) {
     const t = theme();
-    const list = items(props(), this.git);
+    const list = items(props(), this.git, this.moves);
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
@@ -177,20 +184,14 @@ export default class Menu extends View {
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .on_key_down((e, cx) => {
-        if (e.key === "down") this.at = (this.at + 1) % list.length;
-        else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
-        else if (e.key === "enter") this.choose(this.at, cx);
-        else if (e.key === "escape") closeOverlay(props().overlay);
-        else return;
-        cx.notify();
-      })
+      .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+      .on_key_down((e, cx) => menuKey(this, list, e, cx))
       .children(
         list.map((it, i) =>
-          v_flex()
+          v_flex().flex_none()
             .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
-            .id(`mi-${i}`).role("button").accessibility_label(it[0]).tooltip(it[0])
+            .id(`mi-${i}`).role("button").tab_index(0).accessibility_label(it[0]).tooltip(it[0])
             .h(31)
             .px(8)
             .gap(9)
@@ -200,7 +201,9 @@ export default class Menu extends View {
             .text_color(t.foreground)
             .when(i === this.at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => this.choose(i, cx))
+            .focus((s) => s.bg(t.selected))
+            .on_key_down((e, cx) => menuKey(this, list, e, cx, i))
+            .on_click(() => this.choose(it))
             .child(svg(menuIcon(it[1], it[2])).size(14).flex_none().text_color(t.muted))
             .child(div().flex_1().child(it[0]))
             .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),

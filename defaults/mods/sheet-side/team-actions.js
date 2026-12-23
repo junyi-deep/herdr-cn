@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { closeOverlay, openOverlay, run, spaces } from "herdr";
+import { cn, closeOverlay, openOverlay, panes, run, spaces } from "herdr";
 import { DeleteTeam } from "./delete-team.js";
 import { CategoryDialog, categoryMenuItems } from "./categories.js";
 import { CategoryDelete } from "./category-delete.js";
@@ -40,10 +40,14 @@ export function editTeam({id, name, space, project}, action) {
 export function branchItems({menu, overlay, space, tab, target, member, owner,category}) {
   if (menu==="category") return categoryMenuItems({category,overlay});
   if (!["tab", "team", "role"].includes(menu)) return null;
+  const workspace = menu === "tab" && spaces().find(w => w.id === space && w.tabs.some(t => t.id === tab));
+  const movable = workspace && !panes().some(p => p.tab === tab && p.mod === "herdr-cn");
   let closed = false;
   const perform = action => () => {
     if (closed) return;
     closed = true;
+    if (movable && (action === "tab" || action === "new-space"))
+      return cn({op:"workspace_move_open", kind:action});
     closeOverlay(overlay);
     if (menu === "tab") {
       if (spaces().some(w => w.id === space && w.tabs.some(t => t.id === tab)))
@@ -58,6 +62,8 @@ export function branchItems({menu, overlay, space, tab, target, member, owner,ca
   return [
     {label:menu === "tab" ? "Rename tab" : menu === "role" ? "Rename role" : "Rename team",
       icon:"square-pen", action:perform("rename")},
+    ...(movable ? [{label:"Move to workspace…", icon:"folder", action:perform("tab")}] : []),
+    ...(movable && !workspace.machine ? [{label:"Move to new workspace…", icon:"folder-plus", action:perform("new-space")}] : []),
     {label:menu === "tab" ? "Close tab" : menu === "role" ? "Remove role" : "Delete team",
       icon:menu === "tab" ? "x" : "trash", tip:menu === "tab" ? "Close this tab and end its terminals." : null,
       danger:true, separated:true, action:perform("remove")},

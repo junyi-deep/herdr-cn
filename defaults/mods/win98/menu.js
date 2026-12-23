@@ -5,7 +5,7 @@ import { plain } from "./kit.js";
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { props, closeOverlay, setShared, shared } from "herdr";
+import { cn, props, closeOverlay, setShared, shared } from "herdr";
 import { C, ASSETS, MENU, unit, root, bevel, label, icon, perform, openMenu, etch, scale, gradient } from "./kit.js";
 
 function openMenus() {
@@ -67,8 +67,12 @@ export default class Menu {
   }
 
   choose(it) {
-    if (!it || it.disabled || it.sep) return;
+    if (!it || it.disabled || it.sep || this.moving) return;
     if (it.sub) return;
+    if (it.moveKind) {
+      this.moving = true;
+      return cn({op:"workspace_move_open", kind:it.moveKind});
+    }
     this.closeAll();
     perform(it.act);
   }
@@ -158,6 +162,13 @@ export default class Menu {
       .items_center()
       .text_color(fg)
       .when(on, (el) => el.bg(C.select))
+      .when(Boolean(it.moveKind), el => el.tab_index(0).focus(s => s.bg(C.select).text_color(C.selectText))
+        .on_key_down((e,cx) => {
+          if (!["enter","space","down","up"].includes(e.key)) return;
+          this.at = i;
+          this.focus.focus();
+          this.key(e,cx);
+        }))
       .on_mouse_move((e, cx) => {
         if (this.at === i && (this.sub?.index === i || !it.sub)) return;
         this.at = i;

@@ -556,6 +556,7 @@ pub enum Request {
     TeamLayoutApplied { space: String, project: String, team: String },
     TeamMode(Value),
     WorkspaceFolderPick { space: String, project: String },
+    WorkspaceMove { overlay: String, action: String, destination: Value },
     ReviewCategory { category: Value },
     CommitCategory { overlay: String, confirm_idle: bool },
     OpenOverlay { id: String, spec: Value },

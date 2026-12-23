@@ -372,7 +372,7 @@ export function openMenu(items, at, o = {}) {
     width: (width * k) / zoom(),
     height: (h * k) / zoom(),
     ...(where ? { at: where } : {}),
-    props: { role: "menu", items, parents: o.parents ?? [], start: Boolean(o.start), owner: o.owner ?? null },
+    props: { ...o.source, role: "menu", items, parents: o.parents ?? [], start: Boolean(o.start), owner: o.owner ?? null },
   });
 }
 
