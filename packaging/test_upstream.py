@@ -68,7 +68,7 @@ preview refs/tags/v1.0.0-rc1"""
                  "commit", "-qm", "fixture")
         return sync.git("rev-parse", "HEAD").decode().strip()
 
-    def inspect(self, changes, local=None, check_current=False):
+    def inspect(self, changes, local=None, check_current=False, auto=False):
         self.checkout()
         self.tip = self.commit(changes) if changes else self.base
         sync.git("checkout", "-q", "--detach", self.base)
@@ -78,7 +78,43 @@ preview refs/tags/v1.0.0-rc1"""
         with patch.object(sync, "compare", side_effect=[
             (self.base, self.tip, self.base), (self.base, self.base, self.base)
         ]), patch.object(sync, "core_manifest", return_value=self.manifest):
-            sync.main(check_current)
+            sync.main(check_current, auto)
+
+    def test_auto_checks_both_binaries_and_contract_before_updating(self):
+        with patch.object(sync.sync_core, "check", side_effect=ValueError("archive")) as check:
+            with self.assertRaisesRegex(ValueError, "archive"):
+                self.inspect({"README.md": "new docs\n"}, auto=True)
+            check.assert_called_once_with(self.base, self.base, self.base, self.base, self.manifest,
+                                          json.loads(Path("packaging/targets.json").read_text()))
+        self.assertFalse((sync.REPORT / "candidate.patch").exists())
+        self.assertEqual(json.loads(Path("upstream.json").read_text())["app"]["commit"], self.base)
+
+    def test_auto_no_new_code_no_binary_download(self):
+        with patch.object(sync.sync_core, "check") as check:
+            self.inspect({}, auto=True)
+            check.assert_not_called()
+
+    def test_auto_preserves_all_sensitive_and_ordinary_changes_for_review(self):
+        protected = ["Cargo.lock", "crates/lib/build.rs", "Scripts/check", ".github/actions/a",
+                     "other/.cargo/config", "api/test", "vendor/herdr-core/lib", "bin/Install.PS1",
+                     "src/core_bin/cli_link.rs", "src/mods/cn_bridge.rs", "docs/read.key"]
+        with self.assertRaisesRegex(SystemExit, "review.txt"):
+            self.inspect({name: "new\n" for name in [*protected, "README.md"]}, auto=True)
+        self.assertEqual(set((sync.REPORT / "review.txt").read_text().splitlines()), set(protected))
+        self.assertIn("README.md", (sync.REPORT / "host.patch").read_text())
+        self.assertFalse(sync.git("diff", "--cached"))
+
+    def test_auto_checks_old_name_modes_and_gitlinks(self):
+        self.checkout()
+        before = self.commit({"scripts/old": "old\n"})
+        sync.git("mv", "scripts/old", "innocent")
+        sync.git("update-index", "--chmod=+x", "src/main.rs")
+        blob = sync.git("rev-parse", "HEAD:README.md").decode().strip()
+        sync.git("update-index", "--add", "--cacheinfo", f"120000,{blob},link")
+        sync.git("update-index", "--add", "--cacheinfo", f"160000,{before},module")
+        after = sync.git("write-tree").decode().strip()
+        self.assertEqual(set(sync.sensitive_changes(before, after)),
+                         {b"scripts/old", b"link", b"module", b"src/main.rs"})
 
     def test_full_patch_preserves_cn_changes_and_updates_baseline(self):
         self.inspect({"src/main.rs": "updated\n", "README.md": "new docs\n"},

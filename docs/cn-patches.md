@@ -12,6 +12,7 @@
 
 | 场景 | 定制位置与保留原因 | 验证及撤销条件 |
 | --- | --- | --- |
+| CN 自动同步与发布 | 官方工作流没有本仓库的双平台构建回执、独立版本与更新签名流程。保留 `ci.yml` 的提交校验入口和 `release.yml` 的标签、签名与公开回验入口，调度及实现放在 CN 的 `sync.yml`、`native.yml` 和 `packaging/` | 按[同步手册](cn-release.md#同步上游)验证手动标签、派发来源、两个平台、回执与公开签名。官方支持配置相同发布目标和校验后，逐项撤掉对应入口 |
 | 工作区和智能体列表 | `sheet-side` 内的 [workspace-tree](../defaults/mods/sheet-side/workspace-tree.js)、[team-agents](../defaults/mods/sheet-side/team-agents.js)、[team-actions](../defaults/mods/sheet-side/team-actions.js) 分别提供树、角色投影、操作与弹窗。官方 `agents.js` 在建立子会话树前和按状态分段前缺少扩展点，在这两处调用去重和同队合并。官方列表仍掌管排序、布局和键盘事件 | 跑 `spaces.test.ts` 和 `team_attention` 测试，检查两种排序、折叠、窄栏、同号终端、独立子树、状态和菜单。官方支持注入列表行、分组及操作后移除挂接 |
 | 标签页和右栏 | [team-panel](../defaults/mods/sheet-tabs/team-panel.js) 控制临时角色面板，沿用原生面板选择和存储 | 跑 `tabs.test.ts`、`default-layout-storage.test.ts`，确认手动切换仍生效、离开小队恢复旧选择。官方可注册按标签作用的面板时撤掉挂接 |
 | Mod 与宿主 | [cn_bridge](../src/mods/cn_bridge.rs) 按实例限制请求、投影只读状态、裁掉其他面板不应读取的问答。用户确认和当前活动项目不能由 JS 自报 | 运行桥接测试和 [状态测试](../src/mods/team_attention.rs)。待官方能注册具有调用方身份和受限订阅的服务后，移除直接注册 |

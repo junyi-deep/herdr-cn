@@ -1,31 +1,58 @@
-name: Upstream compatibility
+name: Upstream sync and release
 on:
   schedule:
     - cron: "18 3 * * *"
   workflow_dispatch:
+    inputs:
+      apply:
+        description: Write to main and publish eligible updates after tests
+        type: boolean
+        default: false
 permissions:
   contents: read
-# A trial merge may execute code from a new upstream commit on the default branch.
+# A trial merge can execute new upstream code. Do not share its caches or secrets.
 cache-mode: none
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
 jobs:
   inspect:
+    if: github.repository == 'junyi-deep/herdr-cn' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     outputs:
-      candidate: ${{ steps.merge.outputs.candidate }}
+      enabled: ${{ steps.merge.outputs.enabled }}
+      timestamp: ${{ steps.merge.outputs.timestamp }}
+      kind: ${{ steps.merge.outputs.kind }}
+      tree: ${{ steps.merge.outputs.tree }}
+      version: ${{ steps.merge.outputs.version }}
+      base_version: ${{ steps.merge.outputs.base_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check upstream changes and trial-merge once
-        id: merge
+      - name: Exercise the offline sync and release gates on the original main
         run: |
-          python3 packaging/upstream.py
-          if test -s target/upstream/candidate.patch; then
-            echo "candidate=true" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          for test in packaging/test_*.py; do
+            python3 -B "$test"
+          done
+      - name: Compare the full upstream trees and prepare one candidate
+        id: merge
+        env:
+          APPLY: ${{ (github.event_name == 'schedule' || inputs.apply) && vars.HERDR_CN_SYNC_PAUSED != 'true' }}
+        run: |
+          set -euo pipefail
+          echo "enabled=$APPLY" >> "$GITHUB_OUTPUT"
+          echo "timestamp=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+          echo "允许自动写入和发布 $APPLY" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B packaging/upstream.py --auto
+          python3 -B packaging/sync_candidate.py --day "$(TZ=Asia/Shanghai date +%F)"
+      - name: Report a blocked upstream sync
+        if: failure()
+        run: echo '同步已暂停。请检查失败步骤和 upstream 报告中的 review.txt、conflicts.txt 及完整差异。' >> "$GITHUB_STEP_SUMMARY"
       - name: Save upstream diff and conflicts
-        if: always()
+        if: always() && steps.merge.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: upstream
@@ -34,7 +61,115 @@ jobs:
           retention-days: 14
   trial:
     needs: inspect
-    if: needs.inspect.outputs.candidate == 'true'
+    if: needs.inspect.outputs.kind == 'release'
     uses: ./.github/workflows/native.yml
     with:
       sync: true
+      sync_tree: ${{ needs.inspect.outputs.tree }}
+
+  # Separate clean runners grant either repository writes or dispatches, never both.
+  # Each checkout uses the original sync event SHA, even after main advances.
+  integrate:
+    needs: [inspect, trial]
+    if: >-
+      !cancelled() && needs.inspect.result == 'success' && needs.inspect.outputs.enabled == 'true' &&
+      ((needs.inspect.outputs.kind == 'track' && needs.trial.result == 'skipped') ||
+       (needs.inspect.outputs.kind == 'release' && needs.trial.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.promote.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: upstream
+          path: ${{ runner.temp }}/upstream
+      - id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_ENABLED: ${{ needs.inspect.outputs.enabled }}
+          SYNC_VERSION: ${{ needs.inspect.outputs.version }}
+          BASE_VERSION: ${{ needs.inspect.outputs.base_version }}
+          SYNC_KIND: ${{ needs.inspect.outputs.kind }}
+          SYNC_TREE: ${{ needs.inspect.outputs.tree }}
+          GIT_COMMITTER_NAME: "github-actions[bot]"
+          GIT_COMMITTER_DATE: ${{ needs.inspect.outputs.timestamp }}
+          GIT_AUTHOR_DATE: ${{ needs.inspect.outputs.timestamp }}
+          GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: |
+          export GIT_AUTHOR_NAME="$GIT_COMMITTER_NAME" GIT_AUTHOR_EMAIL="$GIT_COMMITTER_EMAIL"
+          python3 -B packaging/sync_publish.py integrate
+  ci:
+    needs: [inspect, integrate]
+    if: needs.inspect.outputs.kind == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 190
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      run_id: ${{ steps.promote.outputs.run_id }}
+      attempt: ${{ steps.promote.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_ENABLED: ${{ needs.inspect.outputs.enabled }}
+          SYNC_VERSION: ${{ needs.inspect.outputs.version }}
+          BASE_VERSION: ${{ needs.inspect.outputs.base_version }}
+          SYNC_SHA: ${{ needs.integrate.outputs.sha }}
+        run: python3 -B packaging/sync_publish.py ci
+  tag:
+    needs: [inspect, integrate, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_ENABLED: ${{ needs.inspect.outputs.enabled }}
+          SYNC_VERSION: ${{ needs.inspect.outputs.version }}
+          BASE_VERSION: ${{ needs.inspect.outputs.base_version }}
+          SYNC_SHA: ${{ needs.integrate.outputs.sha }}
+          SYNC_TREE: ${{ needs.inspect.outputs.tree }}
+          CI_RUN_ID: ${{ needs.ci.outputs.run_id }}
+          CI_ATTEMPT: ${{ needs.ci.outputs.attempt }}
+          GIT_COMMITTER_NAME: "github-actions[bot]"
+          GIT_COMMITTER_DATE: ${{ needs.inspect.outputs.timestamp }}
+          GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: python3 -B packaging/sync_publish.py tag
+  release:
+    needs: [inspect, integrate, ci, tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 190
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_ENABLED: ${{ needs.inspect.outputs.enabled }}
+          SYNC_VERSION: ${{ needs.inspect.outputs.version }}
+          BASE_VERSION: ${{ needs.inspect.outputs.base_version }}
+          SYNC_SHA: ${{ needs.integrate.outputs.sha }}
+          CI_RUN_ID: ${{ needs.ci.outputs.run_id }}
+          CI_ATTEMPT: ${{ needs.ci.outputs.attempt }}
+        run: python3 -B packaging/sync_publish.py release

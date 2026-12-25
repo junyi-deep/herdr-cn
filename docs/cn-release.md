@@ -146,7 +146,7 @@ cargo run --locked --manifest-path crates/herdr-cn-update/Cargo.toml --example p
 
 ### 同一提交的原生产物复用
 
-如需推送后直接离开，先在 main 的版本提交上执行 `just -f cn.just release-check`，核对提交并创建对应的注释标签。用 `git push --atomic --no-follow-tags origin HEAD:refs/heads/main refs/tags/vX.Y.Z` 同时推送两者，替换示例标签为实际版本。远端发布流程会先等待同一提交的 main 推送 CI 成功，再分配原生打包运行器。查询超时、结果失败或来源不匹配都会停止发布。该方式不执行本地发布后回验，可另行执行 `verify-release`。
+如需推送后直接离开，先在 main 的版本提交上执行 `just -f cn.just release-check`，核对提交并创建对应的注释标签。用 `git push --atomic --no-follow-tags origin HEAD:refs/heads/main refs/tags/vX.Y.Z` 同时推送两者，替换示例标签为实际版本。远端发布流程会先等待同一提交的 main 推送 CI 成功，再分配原生打包运行器。查询超时、结果失败或来源不匹配都会停止发布。发布后独立作业回验公开文件，本地可另行执行 `verify-release`。
 
 - 主分支推送经过完整构建、测试、打包和安装验证。两个平台各自保留签名前的必要二进制和清单，并向 GitHub Actions 上传包含清单摘要的回执。回执保留 7 天。发布私钥仅进入正式发布的对应步骤。
 - 标签流程先检查上游。只有同仓库、同一提交、主分支最新成功的推送 CI、同一次运行和尝试、两端回执齐全时才选择缓存。通过 [GitHub Actions 产物元数据](https://docs.github.com/en/rest/actions/artifacts) 取得预期摘要，单独校验缓存键、清单、目标架构、配置、文件集合、大小和 SHA-256。缺少回执或未命中时完整重建，命中但内容不符则停止。须保护 main、发布标签和能写入其缓存的工作流。上游试合并通过 [cache-mode](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode) 禁用缓存访问。
@@ -185,7 +185,7 @@ Windows 安装程序采用 Inno Setup。[简体中文语言文件](../packaging/
 - 必需的仓库 Actions Secret `UPDATE_SIGNING_KEY` 保存与公钥相匹配的 Ed25519 PKCS#8 PEM 私钥全文。私钥只用于发布任务，不放进源代码、构建产物、命令参数或日志。备份在受限制的密钥保管系统。丢失时必须经可信的完整安装包重新建立客户端信任。更换公钥前需设计由旧密钥认证的过渡版本。
 - Apple 发行签名可配置 `APPLE_CERTIFICATE_P12`（Base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_API_KEY`（原始 p8）、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`。配置后执行 Developer ID、notarytool、stapler、codesign 验证，任一步失败会阻止发布。未提供时明确标为 ad hoc。
 - Windows 可配置 `WINDOWS_CERTIFICATE_PFX`（Base64）和 `WINDOWS_CERTIFICATE_PASSWORD`。对应用、回报工具和安装程序进行 Authenticode 签名并校验。未提供时标记 unsigned。Core 保留上游二进制，两个平台均由哈希和签名清单覆盖。
-- 仅发布作业有 `contents: write`，使用自动提供的 `GITHUB_TOKEN`。建议限制推送 `v*` 的权限并保护工作流文件。仓库迁移时需同时调整 `packaging/release.py` 和 `crates/herdr-cn-update/src/lib.rs` 的仓库地址以及修复链接。
+- 发布工作流仅在上传作业授予 `contents: write`。定时同步另在写入 main 和注释标签的两个作业授予此权限。均使用短期 `GITHUB_TOKEN`。建议保护 main、`v*` 和工作流文件。仓库迁移时需同时调整工作流、发布脚本和 `crates/herdr-cn-update/src/lib.rs` 的仓库地址以及修复链接。
 
 在主分支更新根 Cargo.toml 的独立产品版本、Cargo.lock 和 CHANGELOG.md 的 `## [x.y.z]` 条目，核对 `upstream.json`、Core 版本及哈希、schema 迁移、API 快照和 notices 后提交。推送与产品版本精确匹配的新标签即可触发双平台测试和打包。签名任务检查两个平台提交、内置 mods 树、schema 及版本一致，创建 Release 草稿，先传主文件和校验签名，最后上传清单，再转为正式最新版。重新运行可继续同标签的草稿，已公开的版本拒绝覆盖。
 
@@ -214,11 +214,30 @@ version=$(git show HEAD:Cargo.toml | python3 -c 'import sys,tomllib; print(tomll
 
 试合并成功后，[上游差异检查](cn-patches.md)会对完整候选工作区和新的 App 基线运行。检查使用独立临时索引，不改变试合并的暂存内容。查看 `target/upstream/cn-patches.txt`，逐项处理新增改动、超出上限及已可撤销的补丁。检查失败时不生成候选补丁或推进基线。发布前的 `--check-current` 执行相同检查。
 
-### 定时检查与候选补丁
+### 每日自动同步与发布
 
-[Upstream compatibility](../.github/workflows/sync.yml) 每天北京时间 11:18（UTC 03:18）或手动运行。只读任务生成一份候选补丁，有变更即在两个原生平台使用同一 CN 提交和补丁试构建。试构建不继承签名凭据、不上传安装包、不写远端。无变化时跳过构建。
+[Upstream sync and release](https://github.com/junyi-deep/herdr-cn/actions/workflows/sync.yml) 每天北京时间 11:18（UTC 03:18）在本仓库 main 上运行。手动运行默认只检查和试构建，勾选 `apply` 才允许写入。将 Actions 仓库变量 `HERDR_CN_SYNC_PAUSED` 设为 `true` 可以让后续运行只检查，恢复时删除变量。已在运行的同步、CI 和发布需分别检查。
 
-下载保留 14 天的 `upstream` 产物。也可在全新的一次性克隆执行 `python3 packaging/upstream.py`。脚本修改该克隆的工作树和暂存区，报告在 `target/upstream/`。不要在日常工作区运行。
+| 发现的变化 | 处理 |
+| --- | --- |
+| 没有变化 | 记录两端 HEAD、固定版本和定制审计结果。跳过写入、试构建与发版。 |
+| 只有 Core 开发分支前进 | 检查新旧 OpenRPC、已发布契约及两份官方归档。通过后仅提交 `upstream.json` 的跟踪记录，不改版本、不打标签。 |
+| App 默认分支前进或 Core 有新版正式归档 | 全量三方合并并检查两平台 Core。递增 CN 补丁版本，更新 Cargo 清单、锁文件、许可清单和更新说明。macOS arm64、Windows x64 从同一起点应用同一补丁，核对 Git 树并独立测试。两端成功才提交 main。 |
+| 冲突、敏感路径、协议不兼容或校验失败 | 停在当前步骤，查看运行摘要和报告。App 的构建脚本、依赖及锁文件、工作流、API、更新器、可执行文件、符号链接和子模块等变更需要人工集成整段差异。完整规则见 [upstream.py](../packaging/upstream.py)。 |
+
+试构建只读，无签名凭据、共享缓存和安装包上传。写入作业在原始 main 的新检出中只把补丁应用到 Git 索引，再核对树、上游 HEAD、正式清单、远端 main 和版本。仅允许快进，现有标签和未完成的发版会阻止新版本。
+
+自动化使用 [GitHub 支持的显式工作流派发](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)，无需个人令牌。合入后按实际提交派发 CI。打标签前检查同一次 CI 的全部作业、双平台回执和缓存键，再派发到该注释标签。自动签名必须命中并验证对应的两份二进制，缺失或损坏即停止。签署更新清单前再查上游、main、标签和 CI。发布后重新下载八个公开文件，验证安装包、更新归档、校验表和两份签名。
+
+### 暂停与恢复
+
+- 先看[同步运行记录](https://github.com/junyi-deep/herdr-cn/actions/workflows/sync.yml)中的提交和子工作流链接。处理冲突或敏感文件时按下方手工流程维护。上游或 main 有新提交时重新核对整个范围。
+- 推送回执丢失时重跑原同步中失败的作业。使用同一份检查输出复原的提交或注释标签必须与远端完全相同。若子 CI 失败，修复可恢复的问题后对该 CI 选 **Re-run all jobs**，只重跑一个平台会缺少同一次尝试的另一份回执。再重跑同步中的失败作业，等待原派发结果。
+- 若已写入 main 或标签，先核对远端及 GitHub Release，再决定从哪一步恢复。新的无变化巡检不会代替失败的发布。若已有草稿、发布或公开回验失败，核实已有文件和签名，不移动标签、不覆盖公开版本。必要时手动派发 `release.yml`，选择已有版本标签，传入对应的 `sync_sha`、`ci_run_id` 和 `ci_attempt`。所有校验仍生效。
+
+### 候选补丁
+
+下载保留 14 天的 `upstream` 产物。也可在全新的一次性克隆执行 `python3 packaging/upstream.py`。复现自动路径时使用 `python3 -B packaging/upstream.py --auto`，成功后执行 `python3 -B packaging/sync_candidate.py --day YYYY-MM-DD`，替换为北京时间的实际日期。脚本修改该克隆的工作树和暂存区，报告在 `target/upstream/`。不要在日常工作区运行。
 
 | 报告 | 维护操作 |
 | --- | --- |

@@ -139,6 +139,120 @@ class NativeReceiptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.context("release")
 
+    def test_only_an_explicit_main_dispatch_can_produce_receipts(self):
+        os.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", SYNC_SHA=SHA)
+        self.origin("ci", "refs/heads/main")
+        with patch.object(ci.native_bundle, "transfer", return_value=DIGEST):
+            ci.publish_receipt(WIN, "ci")
+        self.assertEqual((self.root / "output").read_text().strip(), "key=" + self.key)
+        for bad in ({"SYNC_SHA": ""}, {"SYNC_SHA": "b" * 40}, {"GITHUB_SHA": SHA.upper()},
+                    {"GITHUB_REPOSITORY": "other/repo"}, {"GITHUB_EVENT_NAME": "workflow_run"}):
+            with self.subTest(bad=bad), patch.dict(os.environ, bad), self.assertRaises(ValueError):
+                ci.context("ci")
+        for workflow, ref, mode in (("ci", "refs/tags/main", "ci"),
+                                    ("ci", "refs/heads/other", "ci"),
+                                    ("release", "refs/heads/main", "release"),
+                                    ("release", "refs/tags/v9.99.9", "release"),
+                                    ("cn-benchmark", "refs/heads/" + ci.BENCH, "trial")):
+            self.origin(workflow, ref)
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                ci.context(mode)
+
+    def test_dispatch_checks_remote_main_tag_collisions_and_stable_version(self):
+        previous, tag, old = "v0.9.9", "v0.9.10", "c" * 40
+        refs = {"refs/heads/main": SHA, "refs/tags/" + previous: old,
+                "refs/tags/" + tag: "d" * 40, "refs/tags/" + tag + "^{}": SHA}
+
+        def check(changes=None, latest=previous, release=True):
+            listing = "".join(f"{v}\t{k}\n" for k, v in {**refs, **(changes or {})}.items() if v)
+            with patch.object(package, "VERSION", tag[1:]), \
+                    patch.object(ci.subprocess, "check_output", side_effect=[listing, latest]) as cmd:
+                ci.check_refs(SHA, release=release)
+                self.assertEqual(cmd.call_count, 2 if release else 1)
+
+        check()
+        check(release=False)
+        for changes in ({"refs/heads/main": old}, {"refs/tags/main": SHA},
+                        {"refs/heads/" + tag: SHA}, {"refs/tags/" + tag: None},
+                        {"refs/tags/" + tag: SHA, "refs/tags/" + tag + "^{}": None},
+                        {"refs/tags/" + tag + "^{}": old}, {"refs/tags/v0.9.11": old},
+                        {"refs/tags/v1.0.0": SHA}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check(changes)
+        for latest in (tag, "v0.10.0", "unknown"):
+            with self.subTest(latest=latest), self.assertRaises(ValueError):
+                check(latest=latest)
+
+    def test_dispatch_requires_current_attempt_jobs_and_both_receipts(self):
+        run = dict(self.run_info, event="workflow_dispatch")
+        names = ["upstream-rules", "verify / pipeline-tests",
+                 "verify / native (macos-arm64, macos-15, aarch64-apple-darwin)",
+                 "verify / native (windows-amd64, windows-2022, x86_64-pc-windows-msvc)"]
+        jobs = [dict(name=name, run_id=53, run_attempt=2, head_sha=SHA, status="completed",
+                     conclusion="success") for name in names]
+
+        def verify(*, runs=(run,), checks=jobs, artifacts=None, count=None):
+            def fetch(path):
+                url = urlsplit(path)
+                if url.path == "workflows/ci.yml/runs":
+                    self.assertEqual(parse_qs(url.query), dict(branch=["main"], event=["workflow_dispatch"],
+                                                               head_sha=[SHA], per_page=["10"]))
+                    return {"workflow_runs": runs}
+                if url.path == "runs/53/attempts/2/jobs":
+                    return {"total_count": count or len(checks), "jobs": checks}
+                self.assertEqual(url.path, "runs/53/artifacts")
+                items = [self.mac, self.win] if artifacts is None else artifacts
+                return {"total_count": len(items), "artifacts": items}
+            return ci.verify_dispatch(SHA, 53, 2, fetch=fetch)
+
+        self.assertEqual(verify(), {MAC: (self.mac["name"], "c" * 64), WIN: (self.key, DIGEST)})
+        with self.assertRaises(ValueError):
+            verify(runs=[])
+        with patch.dict(os.environ, GITHUB_REPOSITORY_ID="126"), self.assertRaises(ValueError):
+            verify()
+        for change in ({"id": 54}, {"run_attempt": 3}, {"event": "push"}, {"head_branch": "other"},
+                       {"path": ".github/workflows/release.yml"}, {"head_sha": "b" * 40},
+                       {"status": "in_progress"}, {"conclusion": "failure"},
+                       {"repository": {"id": 126, "full_name": ci.REPO}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(runs=[dict(run, **change), dict(run, id=52)])
+        for index in range(len(jobs)):
+            with self.subTest(missing=names[index]), self.assertRaises(ValueError):
+                verify(checks=jobs[:index] + jobs[index + 1:])
+        for change in ({"run_attempt": 1}, {"run_id": 52}, {"head_sha": "b" * 40},
+                       {"status": "queued"}, {"conclusion": "skipped"}, {"name": "upstream-rules"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(checks=jobs[:-1] + [dict(jobs[-1], **change)])
+        with self.assertRaises(ValueError):
+            verify(count=5)
+        for items in ([self.mac], [self.win], [self.mac, dict(self.win, expired=True)],
+                      [self.mac, artifact(dict(run, run_attempt=1), WIN)], [self.mac, self.win, self.win]):
+            with self.subTest(receipts=len(items)), self.assertRaises(ValueError):
+                verify(artifacts=items)
+
+    def test_release_dispatch_rechecks_identity_and_never_falls_back_on_invalid_proof(self):
+        os.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", SYNC_SHA=SHA, CI_RUN_ID="53", CI_ATTEMPT="2")
+        with patch.object(ci, "verify_dispatch", return_value={WIN: (self.key, DIGEST)}) as verify, \
+                patch.object(ci, "check_refs") as refs, patch.object(ci, "output") as output:
+            ci.check_dispatch("release")
+            verify.assert_called_once_with(SHA, 53, 2)
+            refs.assert_called_once_with(SHA, release=True)
+            ci.select(WIN, "release")
+            self.assertEqual(verify.call_count, 2)
+            output.assert_called_once_with(key=self.key, digest=DIGEST)
+            for bad in ({"CI_RUN_ID": ""}, {"CI_ATTEMPT": "0"}, {"CI_ATTEMPT": "1\n"},
+                        {"CI_RUN_ID": "53.0"}, {"SYNC_SHA": ""}, {"GITHUB_EVENT_NAME": "push"}):
+                with self.subTest(bad=bad), patch.dict(os.environ, bad), self.assertRaises(ValueError):
+                    ci.check_dispatch("release")
+            self.assertEqual(verify.call_count, 2)
+            for error in (ConnectionError, TimeoutError, ValueError):
+                verify.side_effect = error
+                with self.subTest(error=error), self.assertRaises(error):
+                    ci.select(WIN, "release")
+            self.assertEqual(output.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "Automatic signers"):
+            ci.restore(WIN, "release")
+
     def test_only_miss_or_api_outage_may_fall_back(self):
         with patch.object(ci, "lookup", side_effect=[None, TimeoutError(), ConnectionError(), ValueError()]), \
                 patch.object(ci, "output") as output:

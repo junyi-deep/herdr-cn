@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      sync_sha:
+        description: Exact main commit for automatic upstream releases (leave empty for a normal CI run)
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -13,6 +18,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Bind the automatic build to the current main commit
+        if: inputs.sync_sha != ''
+        env:
+          SYNC_SHA: ${{ inputs.sync_sha }}
+        run: python3 packaging/ci_native.py check-ci
       - run: python3 packaging/test_upstream.py
   verify:
+    needs: upstream-rules
     uses: ./.github/workflows/native.yml
