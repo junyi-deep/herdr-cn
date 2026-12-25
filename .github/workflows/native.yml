@@ -91,7 +91,7 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Download the shared trial merge
@@ -119,7 +119,7 @@ jobs:
         env:
           GH_TOKEN: ${{ inputs.release && github.token || '' }}
         run: python packaging/ci_native.py select "$MODE"
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: transport
         if: steps.receipt.outputs.key != ''
         with:
@@ -139,7 +139,7 @@ jobs:
         run: |
           echo "::error::Missing verified main binaries. Automatic signers cannot rebuild from source."
           exit 1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         if: steps.reuse.outputs.ready != 'true'
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -222,7 +222,7 @@ jobs:
           ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || inputs.benchmark)) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && env.SYNC_SHA != ''))
         run: python packaging/ci_native.py save "$MODE"
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.seal.outputs.key != ''
         with:
           path: target/cn-native/${{ matrix.name }}
