@@ -83,13 +83,16 @@ export function build({spaces=[],panes=[],teams=[],views=[],terminals=[],history
       const group = clean(team.name)||(en?"Untitled team":"未命名小队");
       const view = teamViews.get(id(w.id,team.id,team.project));
       const scope = [team.id,team.project];
-      const open = target => ({name:team.name,space:w.id,mod:"herdr-cn",
+      const open = target => ({name:team.name,space:w.id,mod:"herdr-team",
         props:{page:"team",space:w.id,project:team.project,team:team.id,team_target:target}});
       const count = team.roles?.length||0;
+      const replacements = view?.shells ? new Map() : null;
       add("team",scope,group,parts(name,team.project),[],"tab.new",open("feed"),
         count+(en?(count===1?" role":" roles"):" 人"));
       for (const r of team.roles || []) {
         if (!r.member) continue;
+        if (replacements && r.owner && !r.closed && (r.status === "exited" || r.status === "offline"))
+          replacements.set(r.member,r.owner);
         const online = !!(r.verified_terminal && r.terminal && live.has(r.terminal) && r.owner && !r.closed &&
           !["closed","offline","failed","exited"].includes(r.status));
         const rec = online ? live.get(r.terminal) : undefined;
@@ -106,8 +109,7 @@ export function build({spaces=[],panes=[],teams=[],views=[],terminals=[],history
       for (const [member,shell] of Object.entries(view?.shells||{})) {
         if (!shell?.owner || !shell.terminal || !live.has(shell.terminal)) continue;
         const extra = /^@shell-[a-f0-9]{32}$/i.test(member);
-        if (extra ? shell.owner!==member : !(team.roles||[]).some(r=>r.member===member &&
-            r.owner===shell.owner && !r.closed && ["exited","offline"].includes(r.status))) continue;
+        if (extra ? shell.owner!==member : replacements.get(member)!==shell.owner) continue;
         const term = live.get(shell.terminal);
         const caption = clean(term.name)||clean(term.title)||clean(term.program?.name)||shellName;
         const target = {member,owner:shell.owner,terminal:shell.terminal};
@@ -135,21 +137,24 @@ export function build({spaces=[],panes=[],teams=[],views=[],terminals=[],history
       }
     }
   }
-  const duplicates = new Map();
-  for (const r of result) {
-    const k = id(r.kind,r.title,r.detail);
-    if (!duplicates.has(k)) duplicates.set(k,[]);
-    duplicates.get(k).push(r);
-  }
-  for (const group of duplicates.values()) {
-    if (group.length===1) continue;
-    group.forEach((row,index)=>{
-      const a=row.args;
-      const key=a.id || a.props?.team || a.pane || a.terminal;
-      const marker=parts("#"+(index+1),suffix(key),a.props?.team_target?.member);
-      row.detail += " · "+marker;
-      row.match += " "+lower(marker);
-    });
+  // Store only the first row until an actual collision, not an array for
+  // every distinct caption. The marker never participates in route identity.
+  const seen = new Map();
+  const mark = (row,n) => {
+    const a=row.args;
+    const key=a.id || a.props?.team || a.pane || a.terminal;
+    const marker=parts("#"+n,suffix(key),a.props?.team_target?.member);
+    row.detail += " · "+marker;
+    row.match += " "+lower(marker);
+  };
+  for (const row of result) {
+    const k = id(row.kind,row.title,row.detail);
+    const prior = seen.get(k);
+    if (!prior) { seen.set(k,row); continue; }
+    const n = typeof prior === "number" ? prior+1 : 2;
+    if (n === 2) mark(prior,1);
+    mark(row,n);
+    seen.set(k,n);
   }
   return result;
 }

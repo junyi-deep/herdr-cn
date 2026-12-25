@@ -65,7 +65,7 @@ test("identical team and role names point at the reviewed workspace, project and
     for (const kind of ["team","role"]) {
       const r=byTeam(rows,kind,t.id);
       assert.equal(r.command,"tab.new");
-      assert.equal(r.args.mod,"herdr-cn");
+      assert.equal(r.args.mod,"herdr-team");
       assert.equal(r.args.space,t.space);
       const p=r.args.props;
       assert.equal(p.page,"team");
@@ -130,7 +130,7 @@ test("an offline role leads to its existing team feed and never launches a repla
   const rows=build(data);
   const r=byTeam(rows,"role","tm-a2");
   assert.equal(r.command,"tab.new");
-  assert.equal(r.args.mod,"herdr-cn");
+  assert.equal(r.args.mod,"herdr-team");
   assert.equal(r.args.space,"sp-a");
   assert.equal(r.args.props.team_target,"feed");
   assert.ok(!("argv" in r.args));

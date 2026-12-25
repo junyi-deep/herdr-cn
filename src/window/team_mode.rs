@@ -236,7 +236,7 @@ pub(super) fn hide_pages(model: &mut model::Model) {
         }
         for tab in &space.tabs {
             for n in tab.root.panes() {
-                if matches!(n.content(),Some(Content::Mod{name,..}) if name=="herdr-cn") {
+                if matches!(n.content(),Some(Content::Mod{name,..}) if name==crate::cn::team_mod::NAME) {
                     if team_props(n)
                         .and_then(|p| p["team"].as_str())
                         .and_then(|id| space.rest.get(BOOKMARKS)?.get(id))
@@ -346,7 +346,7 @@ fn restore(model: &mut model::Model, team: &Value, seats: Seats, core: &Value) -
     let node = Node::block(
         &pane,
         Content::Mod {
-            name: "herdr-cn".into(),
+            name: crate::cn::team_mod::NAME.into(),
             props: p,
         },
     );
@@ -577,7 +577,7 @@ impl AppWindow {
 
     pub(in crate::window) fn check_team_panel(&self, id: &str) -> Result<(), String> {
         if let Some(Content::Mod { name, props }) = self.chrome.find(id).and_then(Node::content)
-            && name == "herdr-cn"
+            && name == crate::cn::team_mod::NAME
         {
             return super::check_open(name, props);
         }
@@ -655,7 +655,7 @@ impl AppWindow {
                     .filter(|o| {
                         self.copies
                             .get(&o.slot)
-                            .is_some_and(|copy| copy.inst.name == "herdr-cn")
+                            .is_some_and(|copy| copy.inst.name == crate::cn::team_mod::NAME)
                     })
                     .map(|o| o.id.clone())
                     .collect();

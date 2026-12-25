@@ -19,14 +19,6 @@ fn allowed(v: &Value, names: &[&str]) -> bool {
         .is_some_and(|obj| obj.keys().all(|k| names.contains(&k.as_str())))
 }
 
-fn session(db: &Connection, t: &Target) -> Result<(String, bool)> {
-    Ok(db.query_row(
-        "SELECT status,checked>0 FROM sessions WHERE owner=?",
-        [&t.ownership],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
-}
-
 fn live(status: &str) -> bool {
     matches!(
         status,
@@ -55,8 +47,11 @@ fn caller(s: &Store, req: &Value) -> Result<Mission> {
     let team = required(req, "team")?;
     team_mode::active(&s.db, team)?;
     let m = load(&s.db, team)?;
-    let t = teams::current(&s.db, &m, required(req, "member")?)?;
-    let (status, checked) = session(&s.db, &t)?;
+    let teams::Role {
+        target: t,
+        status,
+        checked,
+    } = teams::role(&s.db, &m, required(req, "member")?)?;
     ensure!(
         req["team"] == m.id
             && req["member"] == t.member.id
@@ -95,8 +90,11 @@ fn revision(t: &Target) -> String {
 }
 
 fn profile(db: &Connection, m: &Mission, member: &str) -> Result<Value> {
-    let t = teams::current(db, m, member)?;
-    let (status, checked) = session(db, &t)?;
+    let teams::Role {
+        target: t,
+        status,
+        checked,
+    } = teams::role(db, m, member)?;
     let status = if live(&status) && !checked {
         "initializing"
     } else {
@@ -127,7 +125,9 @@ pub(super) fn list(s: &Store, req: &Value) -> Result<Value> {
             .map(|p| profile(&s.db, &m, &p.id))
             .collect::<Result<Vec<_>>>()?
     };
-    Ok(json!({"roles":roles}))
+    let mut out = json!({});
+    out["roles"] = Value::Array(roles);
+    Ok(out)
 }
 
 const EDITABLE: &[&str] = &["display_name", "role", "prompt"];

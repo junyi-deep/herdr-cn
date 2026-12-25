@@ -3,7 +3,7 @@
 The herdr-cn edition uses the bundled hc, a private HC_SESSION and a
 local-only desktop. Use the CLI from this installation. Do not run a
 separate Core updater or use remote setup commands from upstream references.
-Open the collaboration panel with "herdr-app do mod.open:herdr-cn".
+Open the collaboration panel with "herdr-app do mod.open:herdr-team".
 A Mission assignment includes a herdr-cn-report command with its own ID.
 Keep that ID when reporting, and send result evidence or a question through
 the helper. Terminal output and a successful paste cannot certify completion.

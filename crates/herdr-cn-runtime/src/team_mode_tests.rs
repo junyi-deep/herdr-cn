@@ -81,6 +81,7 @@ fn pause_survives_reopen_and_partial_restore_never_relaunches_or_replays() {
     assert_eq!(rt.workspace_teams("other").unwrap(), json!([]));
     assert!(rt.suspended_team(&id).unwrap());
     assert!(rt.request(scope.clone()).is_err());
+    assert!(rt.team_overview(&scope).is_err());
     assert!(
         rt.request(json!({"op":"team_create","space":"s1"}))
             .is_err()
@@ -102,6 +103,7 @@ fn pause_survives_reopen_and_partial_restore_never_relaunches_or_replays() {
     assert_eq!(enabled["suspended"], true);
     assert_eq!(rt.request(teams.clone()).unwrap()["teams"], json!([]));
     assert!(rt.request(scope.clone()).is_err());
+    assert!(rt.team_overview(&scope).is_err());
     let (review, mut live) = checked(&rt);
     let selected = std::slice::from_ref(&id);
     assert!(
@@ -131,6 +133,7 @@ fn pause_survives_reopen_and_partial_restore_never_relaunches_or_replays() {
         .switch_team_mode("restore", &review, selected, &live, never)
         .unwrap();
     assert_eq!(restored["suspended"], false);
+    assert_eq!(rt.team_overview(&scope).unwrap()["team"]["id"], id);
     let snapshot = rt.request(scope).unwrap();
     assert!(
         snapshot["feed"]

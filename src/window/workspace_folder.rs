@@ -50,7 +50,7 @@ fn update_creation(node: &mut Node, space: &str, folder: &str) {
     if let Kind::Block {
         content: Content::Mod { name, props },
     } = &mut node.kind
-        && name == "herdr-cn"
+        && name == crate::cn::team_mod::NAME
         && props["page"] == "create"
         && props["space"] == space
     {

@@ -1,10 +1,11 @@
-import { h_flex, Input, ScrollHandle } from "gpui-base";
-import { button, column, fields, label } from "./controls.js";
+import { increments, pageSize, pageWindow, searchItems } from "./list-model.js";
+import { pager } from "./pagination.js";
+import { Input, ScrollHandle } from "gpui-base";
+import { column, fields, label } from "./controls.js";
 
 // Keep one native editor per workbench, outside render. A popup owns a
 // short-lived search, never the next role's query or its async callbacks.
-const pageSize = 24;
-const keys = ["up","down","escape"];
+const keys=[...Object.keys(increments),"escape"];
 export function initSearch(view,cx) {
   const {search} = fields({search:""},[],{search:view.t.en?"Search name or ID":"搜索名称或 ID"});
   view.filter = search;
@@ -56,7 +57,7 @@ export function closeSearch(panel) {
 }
 
 function matches(panel) {
-  return panel.query ? panel.items.filter(item=>item.search.includes(panel.query)) : panel.items;
+  return searchItems(panel.items,panel.query);
 }
 
 // Enter must act on the session whose details the user just opened.
@@ -84,14 +85,19 @@ export function resetCursor(panel) {
 // traverse page boundaries, and filtering always covers every result.
 export function searchMenu(t,panel,prompt,row,{before,after,height=48}={}) {
   const {id,view,cursor} = panel, results = matches(panel);
-  const start = Math.floor(cursor/pageSize)*pageSize;
-  const visible = results.slice(start,start+pageSize);
-  const jump = to => { if (current(panel)) move(panel,to); };
+  const page=pageWindow(results.length,cursor);
+  const {start,end}=page;
+  const visible=results.slice(start,end);
+  const jump = to => {
+    if (!current(panel)) return;
+    move(panel,to);
+    view.filter.ref.focus();
+  };
   const key = (key,cx)=>{
     if (!current(panel) || !keys.includes(key)) return;
     if (key==="escape" && panel.detail) panel.detail=null;
     else if (key==="escape") closeSearch(panel);
-    else jump(cursor+(key==="down" ? 1:-1));
+    else jump(panel.cursor+increments[key]);
     cx.stop_propagation();
     cx.notify();
   };
@@ -109,10 +115,7 @@ export function searchMenu(t,panel,prompt,row,{before,after,height=48}={}) {
       .overflow_y_scrollbar().mode("hover").track_scroll(view.filterScroll)
       .children(visible.map((item,i)=>row(item,start+i===cursor).h(height).flex_none()))))
     .when(!visible.length && !!panel.items.length,el=>el.child(label(t,t.l("No matches")).px(8).py(5)))
-    .when(!panel.detail && results.length>pageSize,el=>el.child(h_flex().w_full().items_center().justify_center().gap(6)
-      .when(start>0,r=>r.child(button(t,id+"-prev",t.en?"Previous page":"上一页",()=>jump(start-pageSize),"icon","chevron-left")))
-      .child(label(t,(start+1)+"–"+(start+visible.length)+" / "+results.length))
-      .when(start+pageSize<results.length,r=>r.child(button(t,id+"-next",t.en?"Next page":"下一页",()=>jump(start+pageSize),"icon","chevron-right")))))
+    .when(!panel.detail && results.length>pageSize,el=>el.child(pager(t,id,page,jump)))
     .when(!!after,el=>el.child(after));
   return menu;
 }

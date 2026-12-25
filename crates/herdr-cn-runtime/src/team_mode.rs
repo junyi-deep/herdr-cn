@@ -17,19 +17,15 @@ const CHANGED: &str = "小队或会话已变化，请重新核对 / Teams or ses
 const BUSY: &str = "正在启动、退出或投递，请稍后重试 / Session operation in progress. Retry soon.";
 
 pub(crate) fn enabled(db: &Connection) -> Result<bool> {
-    Ok(
-        db.query_row("SELECT enabled FROM team_mode WHERE singleton=1", [], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(db
+        .prepare_cached("SELECT enabled FROM team_mode WHERE singleton=1")?
+        .query_row([], |r| r.get(0))?)
 }
 
 fn suspended(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM suspended_teams WHERE mission=?)",
-        [id],
-        |r| r.get(0),
-    )?)
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM suspended_teams WHERE mission=?)")?
+        .query_row([id], |r| r.get(0))?)
 }
 
 pub(crate) fn workspace(db: &Connection, space: &str) -> Result<bool> {
@@ -74,12 +70,9 @@ fn review(db: &Connection) -> Result<(Value, Vec<Target>)> {
         crate::team_layout::restore(&mut m);
         let mut roles = vec![];
         for member in &m.crew.members {
-            let t = teams::current(db, &m, &member.id)?;
-            let status: String = db.query_row(
-                "SELECT status FROM sessions WHERE owner=?",
-                [&t.ownership],
-                |r| r.get(0),
-            )?;
+            let teams::Role {
+                target: t, status, ..
+            } = teams::role(db, &m, &member.id)?;
             let stopped = team_lifecycle::stopped(&status);
             roles.push(
                 json!({"member":member.id,"agent":member.agent,"owner":t.ownership,"permission":t.permission,

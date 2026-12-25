@@ -65,7 +65,7 @@ fn review(core: &Core, req: &Value, inherited: &[Target]) -> Result<Vec<Value>, 
         }
     }
     if !live.is_empty() {
-        let snapshot = runtime()?.request(json!({"op":"team_snapshot","id":req["id"],
+        let snapshot = runtime()?.team_overview(&json!({"op":"team_snapshot","id":req["id"],
             "space":req["space"],"project":req["project"]}))?;
         let team = json!({"id":req["id"],"roles":snapshot["conversations"]});
         for slot in workspace_shells(core, &live, &[team])? {

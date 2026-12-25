@@ -404,10 +404,10 @@
                           }
                         },
                         {
-                          "id": "herdr-cn",
+                          "id": "herdr-team",
                           "type": "block",
                           "content": {
-                            "mod": "herdr-cn",
+                            "mod": "herdr-team",
                             "props": {
                               "docked": true
                             }

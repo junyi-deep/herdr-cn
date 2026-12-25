@@ -130,7 +130,7 @@ pub fn record(db: &Connection, msg: &Value, d: &Value) -> Result<()> {
 
 pub fn snapshot(db: &Connection, m: &Mission, out: &mut Value) -> Result<()> {
     // Outstanding questions follow the current route across feed pagination.
-    out["interactions"]=json!(list(db,
+    out["interactions"]=Value::Array(list(db,
         "SELECT q.id,q.sender,q.owner,q.body,q.created FROM messages q JOIN sessions s ON q.owner=s.owner
          WHERE q.mission=? AND q.task=? AND q.kind='team_question' AND q.state='open'
            AND s.member=q.sender AND s.mission=q.mission AND s.status!='retired' ORDER BY q.seq LIMIT 64",

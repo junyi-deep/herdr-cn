@@ -10,6 +10,7 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod cn_actions;
 mod team_dividers;
 mod titlebar;
 mod teams;
@@ -3217,7 +3218,7 @@ impl AppWindow {
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
         teams::check_open(&m, &props)?;
-        if m == "herdr-cn" && focus && let Some(result) = self.reuse_team_tab(&space, name, &props) {
+        if m == crate::cn::team_mod::NAME && focus && let Some(result) = self.reuse_team_tab(&space, name, &props) {
             return Ok(result);
         }
         let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
@@ -3571,6 +3572,7 @@ impl AppWindow {
         if let Err(error) = crate::commands::validate_args(command, &args) {
             return json!({ "error": error });
         }
+        crate::cn::team_mod::command(name, &mut args);
         // pane.go from a mod block starts at the block, not at the terminal block focused before it.
         if terminal_block(self.shown_chrome(), self.focused_pane.as_deref()).is_some()
             && needs_model_pane(name, &args)
@@ -4236,6 +4238,7 @@ impl AppWindow {
             }
             "layout.select" => {
                 let (s, ch) = (Self::arg(a, "stack").unwrap_or_default(), Self::arg(a, "child").unwrap_or_default());
+                let ch = crate::cn::team_mod::panel(&self.chrome, s, ch);
                 if let Err(error) = self.check_team_panel(ch) { return self.fail(error); }
                 if !self.chrome_mut().select(s, ch) {
                     return self.fail(format!("no stack {s:?} with a child {ch:?}"));
@@ -4580,8 +4583,8 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
-    fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if spec["mod"] == "herdr-cn" && let Err(error) = teams::check_open("herdr-cn", &spec["props"]) { return self.fail(error); }
+    fn open_overlay(&mut self, id: String, mut spec: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = teams::check_overlay(&mut spec) { return self.fail(error); }
         let kind = match spec.get("kind").and_then(Value::as_str) {
             Some("popup") => OverlayKind::Popup,
             Some("toast") => OverlayKind::Toast,
@@ -4813,15 +4816,7 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
-            Request::WorkspaceFolderPick { space, project } => self.pick_workspace_folder(space, project, window, cx),
-            Request::WorkspaceMove { overlay, action, destination } => self.move_workspace_item(&overlay, &action, destination, window, cx),
-            Request::ReviewCategory { category } => self.review_category(category, window, cx),
-            Request::CommitCategory { overlay, confirm_idle } => self.commit_category(&overlay, confirm_idle, window, cx),
-            Request::TeamMode(req) => self.apply_team_mode(req, window, cx),
-            Request::TeamLayoutApplied { space, project, team } => {
-                self.restore_team_proportions(&space, &project, &team);
-                cx.notify();
-            }
+            Request::Cn(action) => self.handle_cn(action, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),

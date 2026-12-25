@@ -35,7 +35,7 @@ pub(super) struct WindowState {
 // The team mod draws its own navigation. Only verified terminal leaves
 // inside the projection use the native pane frame.
 pub(super) fn owns_frame(content: &Content) -> bool {
-    matches!(content, Content::Mod { name, .. } if name == "herdr-cn" || name == "#cn-wait")
+    matches!(content, Content::Mod { name, .. } if name == crate::cn::team_mod::NAME || name == "#cn-wait")
 }
 
 fn local_team(space: &model::Space, props: &Value) -> bool {
@@ -61,21 +61,28 @@ fn team_props(node: &Node) -> Option<&Value> {
     let Content::Mod { name, props } = node.content()? else {
         return None;
     };
-    (name == "herdr-cn" && props["page"] == "team").then_some(props)
+    (name == crate::cn::team_mod::NAME && props["page"] == "team").then_some(props)
 }
 
 fn scope<'a>(space: &model::Space, node: &'a Node) -> Option<&'a Value> {
     team_props(node).filter(|props| in_workspace(space, props))
 }
 
+pub(super) fn check_overlay(spec: &mut Value) -> Result<(), String> {
+    if crate::cn::team_mod::overlay(spec) == crate::cn::team_mod::NAME {
+        check_open(crate::cn::team_mod::NAME, &spec["props"])?;
+    }
+    Ok(())
+}
+
 pub(super) fn check_open(name: &str, props: &Value) -> Result<(), String> {
-    if name == "herdr-cn"
+    if name == crate::cn::team_mod::NAME
         && (!crate::cn::team_enabled()
             || props["team"].as_str().is_some_and(crate::cn::suspended_team))
     {
         return Err("小队功能已关闭或尚未恢复 / Teams disabled or suspended".into());
     }
-    if name == "herdr-cn"
+    if name == crate::cn::team_mod::NAME
         && props["page"] == "team"
         && let Some(id) = props["team"].as_str()
         && crate::cn::deleted_team(id).is_some()
@@ -122,7 +129,7 @@ pub(super) fn prune_deleted(
             {
                 node.kind = Kind::Block {
                     content: Content::Mod {
-                        name: "herdr-cn".into(),
+                        name: crate::cn::team_mod::NAME.into(),
                         props,
                     },
                 };
@@ -258,7 +265,7 @@ impl AppWindow {
                     let Content::Mod { name, props: old } = node.content()? else {
                         return None;
                     };
-                    (name == "herdr-cn"
+                    (name == crate::cn::team_mod::NAME
                         && old["space"] == s.id
                         && old["page"] == page
                         && old["team"] == *team
@@ -282,7 +289,7 @@ impl AppWindow {
             saved.as_object_mut()?.remove("origin");
             node.kind = Kind::Block {
                 content: Content::Mod {
-                    name: "herdr-cn".into(),
+                    name: crate::cn::team_mod::NAME.into(),
                     props: saved,
                 },
             };
@@ -351,24 +358,35 @@ impl AppWindow {
 
     pub(super) fn team_views(&self) -> Value {
         let mut views = vec![];
+        let mut slots = None;
         for s in &self.model.spaces {
+            if s.machine.is_some() {
+                continue;
+            }
             for tab in &s.tabs {
                 for n in tab.root.panes() {
                     let Some(Content::Mod { name, props }) = n.content() else {
                         continue;
                     };
-                    if name != "herdr-cn" || props["space"] != s.id || s.machine.is_some() {
+                    if name != crate::cn::team_mod::NAME || props["space"] != s.id {
                         continue;
                     }
-                    if props["page"] == "team" && scope(s, n).is_none() {
-                        continue;
-                    }
-                    views.push(json!({"space":s.id,"tab":tab.id,"pane":n.id,"page":props["page"],
+                    let shells = if props["page"] == "team" {
+                        if !in_workspace(s, props) {
+                            continue;
+                        }
+                        slots.get_or_insert_with(|| team_panes::ShellIndex::new(&self.live))
+                            .for_team(props, &self.core.hello["core"]["id"])
+                    } else {
+                        json!({})
+                    };
+                    let mut view = json!({"space":s.id,"tab":tab.id,"pane":n.id,"page":props["page"],
                         "create_entry":self.teams.create_entries.get(&n.id),
                         "id":props["team"],"project":props["project"],"terminal":self.swapped.get(&n.id),
-                        "shells":self.team_shells(props),
                         "active":self.model.active.as_ref()==Some(&s.id) && s.active.as_ref()==Some(&tab.id)
-                            && tab.focused_pane().as_ref()==Some(&n.id)}));
+                            && tab.focused_pane().as_ref()==Some(&n.id)});
+                    view["shells"] = shells;
+                    views.push(view);
                 }
             }
         }
@@ -385,11 +403,7 @@ impl AppWindow {
             .and_then(|n| scope(space, n))
             .ok_or_else(invalid)?;
         self.live.get(addr).ok_or_else(invalid)?;
-        let mut snapshot = crate::cn::call(
-            json!({"op":"team_snapshot","space":space.id,
-            "project":p["project"],"id":p["team"],"size":1}),
-            false,
-        )?;
+        let mut snapshot = crate::cn::team_overview(p)?;
         team_panes::project_shells(&mut snapshot, self.team_shells(p));
         TeamRoute::resolve(&snapshot, addr, p, &self.core.hello["core"]["id"], &self.live)
             .ok_or_else(invalid)
@@ -456,7 +470,7 @@ mod deletion_tests {
         Node::block(
             pane,
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props: json!({"page":"team","space":"s","project":"local","team":id,"origin":"old"}),
             },
         )

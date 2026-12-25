@@ -5,7 +5,12 @@ import { DeleteTeam } from "./delete-team.js";
 import { CategoryDialog, categoryMenuItems } from "./categories.js";
 import { CategoryDelete } from "./category-delete.js";
 import { RenameTeam } from "./rename-team.js";
-import { teamsEnabled } from "./teams.js";
+import { TEAM_MOD, isTeamMod, teamsEnabled } from "./teams.js";
+
+export function sidebarIconPath(name) {
+  const dir = name === "filter" || name === "expand-all" ? "sheet-side" : name === "trash" ? TEAM_MOD : "workspace-chrome";
+  return "mods/"+dir+"/"+name+".svg";
+}
 
 export function sidebarDialog(options, cx) {
   if (!options?.overlay) return null;
@@ -16,9 +21,16 @@ export function sidebarDialog(options, cx) {
   return null;
 }
 
+export function drawSidebarMenu(side,t,o) {
+  if ((o?.renameTeam || o?.deleteTeam || ["team","role"].includes(o?.menu)) && !teamsEnabled())
+    return side.button(t,"disabled-close","x","Close",()=>closeOverlay(o.overlay));
+  return side.menu.render(t);
+}
+
 export function templateButton(t, narrow, button) {
+  if (!teamsEnabled()) return null;
   const label = "Team templates";
-  const openTemplates = () => { if (teamsEnabled()) run("mod.open", { name: "herdr-cn" }); };
+  const openTemplates = () => { if (teamsEnabled()) run("mod.open", { name: TEAM_MOD }); };
   if (narrow) return button(t, "sheet-templates", "layers", label, openTemplates).w(22);
   return h_flex().id("sheet-templates").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
     .role("button").tab_index(0).accessibility_label(label).tooltip(label)
@@ -41,7 +53,7 @@ export function branchItems({menu, overlay, space, tab, target, member, owner,ca
   if (menu==="category") return categoryMenuItems({category,overlay});
   if (!["tab", "team", "role"].includes(menu)) return null;
   const workspace = menu === "tab" && spaces().find(w => w.id === space && w.tabs.some(t => t.id === tab));
-  const movable = workspace && !panes().some(p => p.tab === tab && p.mod === "herdr-cn");
+  const movable = workspace && !panes().some(p => p.tab === tab && isTeamMod(p.mod));
   let closed = false;
   const perform = action => () => {
     if (closed) return;
@@ -56,7 +68,7 @@ export function branchItems({menu, overlay, space, tab, target, member, owner,ca
     }
     if (menu === "team") return editTeam(target, action);
     if (!teamsEnabled()) return;
-    openOverlay({mod:"herdr-cn", kind:"dialog", frame:"none", modal:true, width:420,
+    openOverlay({mod:TEAM_MOD, kind:"dialog", frame:"none", modal:true, width:420,
       props:{page:"role-action", action, space:target.space, project:target.project, team:target.id, member, owner}});
   };
   return [

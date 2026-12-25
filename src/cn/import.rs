@@ -84,7 +84,8 @@ fn install(source: &Path, name: &str, home: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&parent)?;
     let dest = parent.join(name);
     ensure!(
-        !mods::shipped(name) && fs::symlink_metadata(&dest).is_err(),
+        !mods::shipped(name) && !name.eq_ignore_ascii_case(super::team_mod::LEGACY)
+            && fs::symlink_metadata(&dest).is_err(),
         "名称已占用，请另取名称 / Choose another name · {name}"
     );
     let source = source.canonicalize()?;
@@ -130,6 +131,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("main.js"), "export default class Demo {}").unwrap();
         assert!(install(&source, "herdr-cn", &home).is_err());
+        assert!(install(&source, "herdr-team", &home).is_err());
         let root = install(&source, "personal", &home).unwrap();
         fs::write(root.join("main.js"), "mine").unwrap();
         assert!(install(&source, "personal", &home).is_err());

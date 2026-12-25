@@ -210,7 +210,7 @@ version=$(git show HEAD:Cargo.toml | python3 -c 'import sys,tomllib; print(tomll
 
 ### 定制优先使用 Mods
 
-新增功能和已有功能调整先用自定义 Mods、布局、配置与公开 API。自有界面放在独立目录，例如 `defaults/mods/herdr-cn/`。持久派发、权限和恢复由独立 Rust runtime 管理。官方缺少必要扩展点时，才可增加最小宿主接入代码。在 PR 说明缺口、不能用 Mods 实现的原因、变更文件、测试和撤销条件。每次同步复查，官方能力足够后移除补丁。
+新增功能和已有功能调整先用自定义 Mods、布局、配置与公开 API。自有界面放在独立目录，例如 `defaults/mods/herdr-team/`。持久派发、权限和恢复由独立 Rust runtime 管理。官方缺少必要扩展点时，才可增加最小宿主接入代码。在 PR 说明缺口、不能用 Mods 实现的原因、变更文件、测试和撤销条件。每次同步复查，官方能力足够后移除补丁。
 
 试合并成功后，[上游差异检查](cn-patches.md)会对完整候选工作区和新的 App 基线运行。检查使用独立临时索引，不改变试合并的暂存内容。查看 `target/upstream/cn-patches.txt`，逐项处理新增改动、超出上限及已可撤销的补丁。检查失败时不生成候选补丁或推进基线。发布前的 `--check-current` 执行相同检查。
 

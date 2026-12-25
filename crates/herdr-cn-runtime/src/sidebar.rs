@@ -82,11 +82,13 @@ pub fn teams(store: &Store, req: &Value) -> Result<Value> {
     // Use the same live hook identity and expiry checks as the activity view.
     if !store.waiting.is_empty() {
         for team in &mut teams {
-            let mut snapshot =
-                json!({"team":{"id":team["id"]},"conversations":team["roles"].take()});
+            let mut snapshot = json!({"team":{"id":team["id"]}});
+            snapshot["conversations"] = team["roles"].take();
             bridge::snapshot(store, &mut snapshot);
             team["roles"] = snapshot["conversations"].take();
         }
     }
-    Ok(json!({"teams":teams}))
+    let mut out = json!({});
+    out["teams"] = Value::Array(teams);
+    Ok(out)
 }

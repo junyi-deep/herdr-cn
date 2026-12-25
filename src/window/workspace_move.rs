@@ -43,7 +43,7 @@ fn movable(tab: &Tab) -> bool {
     !tab.root
         .panes()
         .iter()
-        .any(|node| matches!(node.content(), Some(Content::Mod { name, .. }) if name == "herdr-cn"))
+        .any(|node| matches!(node.content(), Some(Content::Mod { name, .. }) if name == crate::cn::team_mod::NAME))
 }
 
 fn first_folder(this: &AppWindow, tab: &Tab, fallback: &str) -> String {
@@ -79,7 +79,7 @@ impl AppWindow {
         }
         let node = self.model.tab_of(slot)?.root.find(slot)?;
         if let Some(Content::Mod { name, .. }) = node.content() {
-            return (name != "herdr-cn").then(|| json!({"pane":slot,"mod":name,"terminal":null}));
+            return (name != crate::cn::team_mod::NAME).then(|| json!({"pane":slot,"mod":name,"terminal":null}));
         }
         let term = self.terms.get(slot)?;
         (node.terminal() == Some(term.address.as_str()))

@@ -169,6 +169,7 @@ fn tab(section: &str) -> Result<KeyBindingContextPredicate, String> {
         "global" => Ok(Identifier("Herdr".into())),
         "terminal" => Ok(Identifier("Terminal".into())),
         s => match (s.strip_prefix("mod:"), s.strip_prefix("layout:")) {
+            (Some(crate::cn::team_mod::LEGACY), _) => Ok(Equal("mod".into(), crate::cn::team_mod::NAME.into())),
             (Some(p), _) if !p.is_empty() => Ok(Equal("mod".into(), p.to_owned().into())),
             // While layouts/<name>.json is shown (the window's tab says which).
             (_, Some(l)) if !l.is_empty() => Ok(Equal("layout".into(), l.to_owned().into())),

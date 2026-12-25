@@ -1,6 +1,6 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { row, column, text, title, label, block, button, fields, values, release, field, pathField, agentButtons, agentIcon } from "./controls.js";
+import { row, column, text, title, label, button, fields, values, release, field, pathField, agentButtons, agentIcon } from "./controls.js";
 import { member, initRole, commitRole, rolePicker, roleLabel, directoryPicker, submitFolder, overrides, switchAgent } from "./members.js";
 import { avatar, avatarPicker, initAvatar } from "./avatars.js";
 import { sourceArgs, addSourcePicker } from "./session-sources.js";
@@ -103,34 +103,6 @@ export const forms = {
         () => this.finishForm());
     }
     this.mutate({op:"save_crew",crew:{...(f.id ? {id:f.id} : {}),name,members,...this.templateLayoutArgs(f,members)}},() => this.finishForm());
-  },
-
-  templates(t) {
-    const {l} = t;
-    const profile = m => {
-      const name=m.display_name || m.id;
-      return h_flex().items_center().gap(6).max_w_full().min_w(0)
-        .child(avatar(t,m,24))
-        .child(text(name,t.foreground,12.5).truncate().tooltip(name+" · @"+m.id))
-        .when(m.role!==name,el=>el.child(roleLabel(t,m.role).tooltip(m.role)))
-        .child(agentIcon(m.agent));
-    };
-    return column().gap(2)
-      .child(h_flex().w_full().min_w(0).items_center().gap(8).pb(6)
-        .child(title(t,l("Team templates")).text_size(17).line_height("24px").flex_1().truncate().tooltip(l("Team templates")))
-        .child(button(t,"new-crew",l("New template"),() => this.editCrew(),this.smallRoles?"icon":"primary","plus")
-          .flex_none().when(this.smallRoles,el=>el.bg(t.hover)))
-        .when(!!this.options.overlay,el=>el.child(button(t,"close",l("Close"),()=>this.back(),"icon","x").flex_none())))
-      .children(this.data.crews.map(crew => block(t).gap(7)
-        .child(h_flex().w_full().min_w(0).items_center().gap(8)
-          .child(title(t,crew.name).flex_1().truncate().tooltip(crew.name))
-          .child(h_flex().gap(2).flex_none()
-            .child(button(t,"edit-"+crew.id,l("Edit"),() => this.editCrew(crew),"icon","square-pen",l("Edit")+" · "+crew.name))
-            .child(button(t,"copy-"+crew.id,l("Duplicate"),() => this.mutate({op:"copy_crew",crew:crew.id}),"icon","files",l("Duplicate")+" · "+crew.name))
-            .child(button(t,"delete-"+crew.id,l("Delete template"),() => this.mutate({op:"delete_crew",crew:crew.id}),
-              "icon","trash",l("Delete template")+" · "+crew.name))))
-        .child(row().w_full().min_w(0).gap(12).children(crew.members.map(profile)))))
-      .when(!this.data.crews.length, el => el.child(text(l("No template yet."),t.muted).text_center().py(22)));
   },
 
   editor(t) {

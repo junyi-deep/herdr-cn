@@ -1,6 +1,7 @@
 // A batch belongs to the pane that opened it. Only a confirmation click
 // consumes its review. Neither rendering nor refreshing issues a mutation.
-import { cn, openOverlay } from "herdr";
+import { openTeamOverlay } from "./identity.js";
+import { cn } from "herdr";
 import { h_flex } from "gpui-base";
 import { actions, agentName, button, column, label, text, title } from "./controls.js";
 
@@ -14,8 +15,7 @@ function open(v,team,action) {
       v.scope.project!==team.project || cn({op:"team_enabled"})?.enabled===false)
     return v.fail("The workspace is unavailable.");
   v.review=v.menu=null;
-  openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:530,
-    props:{...v.scope,team:team.id,pane:v.view.pane,page:"team-batch",action}});
+  openTeamOverlay(530,{...v.scope,team:team.id,pane:v.view.pane,page:"team-batch",action});
 }
 
 export function batchControls(v,t,team) {

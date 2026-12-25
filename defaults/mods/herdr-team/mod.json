@@ -4,6 +4,6 @@
   "focusable": true,
   "overlay": { "kind": "dialog", "frame": "none", "width": 760, "modal": true },
   "palette": [
-    { "title": "Team templates", "command": "mod.open", "args": { "name": "herdr-cn" }, "words": "会话 小队 协作 角色 模板 agents teams crew" }
+    { "title": "Team templates", "command": "mod.open", "args": { "name": "herdr-team" }, "words": "会话 小队 协作 角色 模板 agents teams crew" }
   ]
 }

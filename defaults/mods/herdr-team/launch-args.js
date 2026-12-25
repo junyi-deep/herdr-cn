@@ -1,6 +1,7 @@
 // One transient editor for team creation and the live team's dialog. Do
 // not pass CLI arguments in overlay props, shared storage or a template.
-import { cn, openOverlay, pickFiles, run } from "herdr";
+import { openTeamOverlay } from "./identity.js";
+import { cn, pickFiles, run } from "herdr";
 import { h_flex } from "gpui-base";
 import { actions, button, column, field, fields, label, release, text, title, agentIcon, agentName } from "./controls.js";
 import { currentPermission } from "./permissions.js";
@@ -275,8 +276,7 @@ export function openLaunch(view,team) {
       view.scope.project!==team.project || cn({op:"team_enabled"})?.enabled===false)
     return view.fail("The workspace is unavailable.");
   view.menu=view.review=null;
-  openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:598,
-    props:{...view.scope,page:"launch-args",team:view.current,pane:view.view.pane}});
+  openTeamOverlay(598,{...view.scope,page:"launch-args",team:view.current,pane:view.view.pane});
 }
 
 export function launchDialog(view,t) {

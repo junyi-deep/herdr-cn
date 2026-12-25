@@ -7,9 +7,11 @@ Herdr CN 的产品版本独立于内置的 App 源码基线和 Core 版本。来
 | [main.rs](../src/main.rs)、[setup.rs](../src/setup.rs)、[core_bin.rs](../src/core_bin.rs) | 定位并核对同目录 Core，按数据目录的摘要选择本机会话和独立端点。错误进入修复窗口，禁止降级到系统安装 |
 | [hc.rs](../src/hc.rs)、[window.rs](../src/window.rs) | Core RPC、终端显示与原生布局，重连后替换共享连接。原始 TUI 和用户键入直接走 Herdr 终端 |
 | [cn.rs](../src/cn.rs) | 进程共享的 Rust 实例、语言及 Agent 偏好、快照读取、事件版本、操作路由和退出屏障 |
+| [小队标识](../src/cn/team_mod.rs)、[桥接](../src/mods/cn_bridge.rs)、[窗口操作](../src/window/cn_actions.rs) | 兼容旧布局与指令，按当前实例校验请求，集中转交需要原生窗口的操作。变更依据见[重构记录](team-refactor.md) |
+| [小队视图](../crates/herdr-cn-runtime/src/team_view.rs) | 分离模板、动态和原生角色概要，公用一套工作区归属、路由与 Hook 状态检查 |
 | [herdr-cn-runtime](../crates/herdr-cn-runtime/README.md) | SQLite 事务、文件锁、角色初始化、路由核对、持久消息和独立回报程序 |
 | [adapter.rs](../src/cn/adapter.rs) | 验证 Git 目录、CLI 和会话归属，按结构化 Core 状态核对启动、投递和重新接入 |
-| [内置面板](../defaults/mods/herdr-cn)、[设置](../defaults/frame/settings/pages/cn.js) | 原生 GPUI 创建页、动态、角色列表与模板编辑器。控件只保留当前视图状态 |
+| [内置面板](../defaults/mods/herdr-team)、[设置](../defaults/frame/settings/pages/cn.js) | 原生 GPUI 创建页、动态、角色列表与模板编辑器。控件只保留当前视图状态 |
 | [update.rs](../src/update.rs)、[herdr-cn-update](../crates/herdr-cn-update) | 更新流程、请求策略、系统凭据、签名验证、文件替换与健康确认 |
 
 Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解压到临时目录，按可执行文件的完整路径识别被占用的安装。用户确认后先向匹配的桌面窗口发送关闭请求，再核对数据目录、服务 PID、所在安装和 Core 版本。无法证明归属时只等待，超时交由用户处理。安装器不会替换应用内更新的签名校验和恢复流程。
@@ -42,10 +44,10 @@ Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解�
 
 [工作区侧栏](../defaults/mods/sheet-side/spaces.js) 按本机工作区标识和项目目录列出小队。终端执行 `cd` 只会改变其当前目录。没有默认目录的工作区可先选择项目目录，此时侧栏按工作区列出小队，进入时再核对保存的项目目录。
 
-- 通过 `tab.new` 打开创建页。[工作区选择器](../defaults/mods/herdr-cn/workspaces.js) 分开保存入口窗格和目标工作区。宿主验证入口仍是当前创建页，并按目标 ID 校验本机目录。切换目标清除会话、查询和待确认授权。运行时核对原模板后只重绑本次副本中的目录，清除旧工作树。同工作区创建复用原标签，跨工作区创建在目标打开新标签并复位原表单。[窗口层](../src/window/teams.rs) 用窗格上的临时计数区分再次点击入口与普通标签切换。队名只用于显示。
+- 通过 `tab.new` 打开创建页。[工作区选择器](../defaults/mods/herdr-team/workspaces.js) 分开保存入口窗格和目标工作区。宿主验证入口仍是当前创建页，并按目标 ID 校验本机目录。切换目标清除会话、查询和待确认授权。运行时核对原模板后只重绑本次副本中的目录，清除旧工作树。同工作区创建复用原标签，跨工作区创建在目标打开新标签并复位原表单。[窗口层](../src/window/teams.rs) 用窗格上的临时计数区分再次点击入口与普通标签切换。队名只用于显示。
 - 工作区图标固定在行首，小队折叠按钮位于右侧新增操作旁。[删除确认框](../defaults/mods/sheet-side/delete-team.js) 绑定点击时的小队、工作区和项目。仅未加载协作工具的角色可在删除后保留运行。明确选择退出角色时，[运行时](../crates/herdr-cn-runtime/src/team_release.rs) 先预检全体，再按原路由请求 Core 逐个关闭空闲角色。确认全部退出并复核成员归属后才提交删除，普通命令行保持运行。宿主刷新或恢复布局时只移除有已提交删除记录的匹配窗格。最后一个窗格原位切回创建页。
 - 本机会话列表和启动前都检查原生占用。Claude 的进程索引只有在系统确认对应进程已退出时才会被忽略，应用不删除索引文件。对保留的运行中角色，[查看入口](../src/cn/sources/retained.rs) 核对本机 Core、项目、工作区、删除记录和唯一会话，点击时复查原路由后调用原生终端预览。
-- 每个小队使用一个普通 mod 窗格。二级标签在动态和角色分组间切换。[预览](../defaults/mods/herdr-cn/team-layout.js) 只编辑草稿，创建、调整和加人时显式提交。`team_layout` 单独保存在运行时，将每页表示为成员标识或左右、上下分屏的二叉树。分支可用 `ratio` 指定左侧或上侧的百分比，旧分支缺省按 50% 显示。Mod 和原生投影都在扣除分隔线后按该层比例分配剩余空间。变更仅涉及 CN 小队数据，保持 Herdr 工作区布局格式和现有终端。
+- 每个小队使用一个普通 mod 窗格。二级标签在动态和角色分组间切换。[预览](../defaults/mods/herdr-team/team-layout.js) 只编辑草稿，创建、调整和加人时显式提交。`team_layout` 单独保存在运行时，将每页表示为成员标识或左右、上下分屏的二叉树。分支可用 `ratio` 指定左侧或上侧的百分比，旧分支缺省按 50% 显示。Mod 和原生投影都在扣除分隔线后按该层比例分配剩余空间。变更仅涉及 CN 小队数据，保持 Herdr 工作区布局格式和现有终端。
 - 模板、创建页和新增角色的布局弹窗通过 [CN 桥接](../src/mods/cn_bridge.rs) 将树和页名传回来源实例。每份表单只保留一次待取结果，重开弹窗或卸载来源实例会清理旧结果。预览与提交前按草稿行标识校验全部叶子。模板只有在用户选择“保存模板”后才调用 `save_crew`，新队复制保存时的布局，已建队伍继续使用各自快照。
 - [原生分屏](../src/window/team_layout.rs) 依据 `terminal.show` 所选成员将同页布局投影为窗口内的 `Node` 树，逐席核对作用域、成员、路由、Core 和本机地址。沿用 `render_node`、`frame_pane`、当前布局的标题栏 Mod 和分隔线。只有投影标题栏读取对应的窗格数据。对其他 Mod 和持久布局，小队仍是单个页面，避免被当作普通终端重复恢复。
 - 标题栏和右键菜单的目标绑定到窗格、地址及角色归属。切换和放大核对当前显示与实时标签，分屏和关闭还须核对运行时快照。放大期间同页其他终端保持附着，未就绪角色保留位置。实际终端的拖动和键盘调整复用原生尺寸计算，[临时比例](../src/window/team_dividers.rs) 按窗口、页面树和分支区分。切回动态或隐藏标签只切换视图。
@@ -56,7 +58,7 @@ Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解�
 
 `run("tab.new")` 不向 mod 返回所开窗格，无法从侧栏可靠地把后续操作绑定到首次打开的小队。宿主从内置小队的 `props` 取出一次性 `team_target`，在当前操作中核对目标窗格、团队归属、成员路由、终端和 Core 身份，再聚焦该角色或动态。目标不会进入布局。若上游提供可定位到新窗格且可验证路由的原子导航能力，可移除这段窗口接入。验收覆盖首次打开、复用、同名标签和失效路由。
 
-[来源选择](../defaults/mods/herdr-cn/session-sources.js) 按需调用[本机只读索引](../crates/herdr-cn-runtime/src/native.rs)。在已匹配目录的记录中读取 Claude 的自定义或自动标题、Codex 的名称、重命名索引或标题。显示名只用于搜索和展示。每次查询至多返回 256 项，结果截断后按新关键词重新查询有界索引。异步票据绑定原请求，已关闭或切换目标的下拉框不接收旧结果。
+[来源选择](../defaults/mods/herdr-team/session-sources.js) 按需调用[本机只读索引](../crates/herdr-cn-runtime/src/native.rs)。在已匹配目录的记录中读取 Claude 的自定义或自动标题、Codex 的名称、重命名索引或标题。显示名只用于搜索和展示。每次查询至多返回 256 项，结果截断后按新关键词重新查询有界索引。异步票据绑定原请求，已关闭或切换目标的下拉框不接收旧结果。
 
 创建和加人仅提交来源 ID 和模式，继续会话时在数据库中保留唯一归属，并在启动前复核项目、Core 和 CLI 活动记录。分支只将新 ID 作为可恢复目标。外部结果未知时保留待核对状态。
 
@@ -70,7 +72,7 @@ Windows 安装器把 [安装前检查程序](../src/bin/herdr-cn-setup.rs) 解�
 
 只删除分类由侧栏更新共享偏好。连同工作区删除时，[分类菜单](../defaults/mods/sheet-side/categories.js) 请求[原生窗口](../src/window/workspace_category.rs)核对当前分类、机器文档、工作区及其所有项目下的小队与终端。弹窗只接收展示字段，确认请求不能指定终端或小队，宿主按当前模态实例和完整快照复核。运行时先处理小队和额外命令行，普通终端沿用窗口关闭流程。只有相关文档和终端状态都确认后才移除分类。外部进程、多个机器文档与 SQLite 无法组成统一事务，故障时保留分类并提示核对，不自动重发。
 
-[分类拖动](../defaults/mods/sheet-side/categories.js) 在放下时复核机器、源工作区和实时分类。跨分类只写归属，同一分类内的行重排才派发 `space.move`。筛选用类型集合区分全选、部分选中和清空，兼容旧单选值。[布局弹窗尺寸](../defaults/mods/herdr-cn/layout-frame.js) 仅由本次编辑实例持有，按窗口缩放和可用空间限制手柄行程。
+[分类拖动](../defaults/mods/sheet-side/categories.js) 在放下时复核机器、源工作区和实时分类。跨分类只写归属，同一分类内的行重排才派发 `space.move`。筛选用类型集合区分全选、部分选中和清空，兼容旧单选值。[布局弹窗尺寸](../defaults/mods/herdr-team/layout-frame.js) 仅由本次编辑实例持有，按窗口缩放和可用空间限制手柄行程。
 
 [小队窗格拖动](../src/window/team_drag.rs) 复用普通窗格的手柄、落点和取消事件。按下时保留当前页与席位映射。松手时复核小队、路由、布局和页名，中央交换两个席位，边缘移动席位并拆分目标。基于完整布局提交 `team_layout`，保留隐藏成员、其他页面和原有终端实体。
 
@@ -102,7 +104,7 @@ CLI 原生交互由[钩子](../crates/herdr-cn-runtime/src/hooks.rs)处理。它
 
 ## 扩展
 
-通过 `import { cn } from "herdr"` 使用独立产品入口。读取 `revision`、`templates`、`teams` 和分页的 `team_snapshot`，由宿主在版本变化时通知视图。用户操作回调提交带 `operation_id` 的请求。契约见[声明](../api/herdr.d.ts)和[内置调用方](../defaults/mods/herdr-cn/main.js)。增加适配器时需覆盖无输入启动、程序识别、路由校验、消息投递与进程退出测试。
+通过 `import { cn } from "herdr"` 使用独立产品入口。读取 `revision`、`templates`、`teams` 和分页的 `team_snapshot`，由宿主在版本变化时通知视图。用户操作回调提交带 `operation_id` 的请求。契约见[声明](../api/herdr.d.ts)和[内置调用方](../defaults/mods/herdr-team/main.js)。增加适配器时需覆盖无输入启动、程序识别、路由校验、消息投递与进程退出测试。
 
 从可信本地目录导入 mod 前，先运行 `herdr-app check <目录>` 检查代码。随后运行 `herdr-app import-mod <目录> [名称]`。导入器检查入口、名称、可选元数据、依赖、深度和特殊文件，在用户 mods 目录外暂存，完成后整体移入。安装命令本身不保证脚本能正常执行。已有扩展无需新增字段，可在 `mod.json` 里声明下列可选条件。
 

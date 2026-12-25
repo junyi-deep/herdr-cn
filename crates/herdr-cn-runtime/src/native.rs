@@ -24,6 +24,28 @@ pub(crate) fn session_ids(
     agent: &str,
     space: Option<&str>,
 ) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    visit_ids(db, agent, space, |id| {
+        ids.insert(id.to_ascii_lowercase());
+        false
+    })?;
+    Ok(ids)
+}
+
+// A launch transaction only needs to know whether one ID has an owner.
+// Share the picker rules, without allocating every other ID for each role.
+pub(crate) fn is_reserved(db: &Connection, agent: &str, id: &str) -> Result<bool> {
+    visit_ids(db, agent, None, |candidate| {
+        candidate.eq_ignore_ascii_case(id)
+    })
+}
+
+fn visit_ids(
+    db: &Connection,
+    agent: &str,
+    space: Option<&str>,
+    mut matches: impl FnMut(&str) -> bool,
+) -> Result<bool> {
     let sql = if space.is_some() {
         "SELECT json_extract(s.target,'$.session'), json_extract(s.target,'$.source.mode'),
                 json_extract(s.target,'$.source.id')
@@ -32,26 +54,25 @@ pub(crate) fn session_ids(
     } else {
         "SELECT json_extract(target,'$.session'), json_extract(target,'$.source.mode'),
                 json_extract(target,'$.source.id')
-           FROM sessions WHERE json_extract(target,'$.member.agent')=?
-             AND status NOT IN ('retired','failed','exited','offline','closed')"
+           FROM sessions WHERE status NOT IN ('retired','failed','exited','offline','closed')
+             AND json_extract(target,'$.member.agent')=?"
     };
-    let mut q = db.prepare(sql)?;
-    let mut ids = HashSet::new();
+    let mut q = db.prepare_cached(sql)?;
     let mut rows = if let Some(space) = space {
         q.query([agent, space])?
     } else {
         q.query([agent])?
     };
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        if !id.is_empty() {
-            ids.insert(id.to_ascii_lowercase());
-        }
-        if row.get::<_, Option<String>>(1)?.as_deref() == Some("resume") {
-            ids.insert(row.get::<_, String>(2)?.to_ascii_lowercase());
+        let id = row.get_ref(0)?.as_str()?;
+        if (!id.is_empty() && matches(id))
+            || (row.get_ref(1)?.as_str_or_null()? == Some("resume")
+                && matches(row.get_ref(2)?.as_str()?))
+        {
+            return Ok(true);
         }
     }
-    Ok(ids)
+    Ok(false)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -703,6 +724,15 @@ mod tests {
         );
         assert!(reserved(&db, "claude").unwrap().is_empty());
         assert!(reserved(&db, "codex").unwrap().contains("parent-s1-c"));
+        for agent in ["claude", "codex"] {
+            let all = reserved(&db, agent).unwrap();
+            for id in ["s1-a", "s2-b", "S2-C", "parent-s1-c", "parent-s2-b"] {
+                assert_eq!(
+                    is_reserved(&db, agent, id).unwrap(),
+                    all.contains(&id.to_ascii_lowercase())
+                );
+            }
+        }
     }
 
     #[test]

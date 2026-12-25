@@ -305,7 +305,7 @@ test("popup retains the right-clicked tab, guards remote and team targets, and n
   expect(calls).toEqual([{op:"workspace_move_open",kind:"tab"},{op:"workspace_move_open",kind:"new-space"}]);
   workspaces[0].machine="remote";
   expect(open().findById("mi-3").calls.tooltip).toEqual(["Close"]);
-  panes.push({tab:"t1",mod:"herdr-cn"});
+  panes.push({tab:"t1",mod:"herdr-team"});
   expect(open().findById("mi-2").calls.tooltip).toEqual(["Close"]);
 });
 
@@ -330,7 +330,7 @@ test("pane moves distinguish zoomed splits from single panes, team seats and sta
     expect(open().moves).toEqual([]);
   }
   target={pane:"p",terminal:"t"};
-  panes.push({pane:"team-parent",tab:"b",mod:"herdr-cn"});
+  panes.push({pane:"team-parent",tab:"b",mod:"herdr-team"});
   expect(open().moves).toEqual([]);
   panes.pop();
   target={pane:"notes",terminal:null,mod:"notes"};
@@ -368,6 +368,7 @@ test("Win98 window and taskbar route move through their own active popup without
 });
 
 const sheetSource = await readFile(new URL("../defaults/mods/sheet-tabs/main.js", import.meta.url), "utf8");
+const navigationSource = await readFile(new URL("../defaults/mods/sheet-tabs/tab-navigation.js", import.meta.url), "utf8");
 const panelSource = await readFile(new URL("../defaults/mods/sheet-tabs/team-panel.js", import.meta.url), "utf8");
 
 function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
@@ -394,7 +395,7 @@ function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
     SIDEBAR: { id: "sidebar" }, findNode: () => null, rememberWidth() {}, sidebarMode: () => "rail",
     ...bindings,
   };
-  const script = [panelSource, sheetSource].join("\n").replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
+  const script = [panelSource, navigationSource, sheetSource].join("\n").replace(/^import .*;\r?\n/gm, "").replace(/^export (default )?/gm, "");
   const SheetTabs = new Function(...Object.keys(globals), script + "\nreturn Tabs;")(...Object.values(globals));
   const view = new SheetTabs();
   const pending = new Set<() => void>();
@@ -418,7 +419,7 @@ function sheetTabs(tabIds: string[], hidden?: string[], bindings = {}) {
 function panelHarness(initial = "files", storage: Record<string, string> = { panels: '{"s1":"files","s2":"changes"}' }) {
   let selected = "shell", space = "s1", teamsEnabled = true;
   const nodes: Record<string, { active?: string; hidden?: boolean }> = {
-    panel: { hidden: false }, "panel-body": { active: initial }, "herdr-cn": {},
+    panel: { hidden: false }, "panel-body": { active: initial }, "herdr-team": {},
   };
   const changes: string[] = [];
   const sheet = sheetTabs([], undefined, {
@@ -447,22 +448,22 @@ function panelHarness(initial = "files", storage: Record<string, string> = { pan
 test("team panels restore open, hidden and alternate panels independently for each workspace", () => {
   const h = panelHarness();
   h.render("team-a");
-  h.click(h.render(), "herdr-cn");
+  h.click(h.render(), "herdr-team");
   expect(h.nodes.panel.hidden).toBe(true);
   // Switch immediately, before a repaint acknowledges the hide.
   h.render("team-b", "s2");
   expect(h.nodes.panel.hidden).toBe(false);
   h.render("team-c", "s1");
   expect(h.nodes.panel.hidden).toBe(true);
-  const restored = panelHarness("herdr-cn", h.storage);
+  const restored = panelHarness("herdr-team", h.storage);
   restored.render("team-a");
   expect(restored.nodes.panel.hidden).toBe(true);
-  h.click(h.render(), "herdr-cn");
+  h.click(h.render(), "herdr-team");
   h.render("team-b", "s2");
   h.click(h.render(), "changes");
   h.render("team-a", "s1");
   expect(h.nodes.panel.hidden).toBe(false);
-  expect(h.nodes["panel-body"].active).toBe("herdr-cn");
+  expect(h.nodes["panel-body"].active).toBe("herdr-team");
   h.render("team-b", "s2");
   expect(h.nodes["panel-body"].active).toBe("changes");
   expect(JSON.parse(h.storage.panels)).toEqual({ s1: "files", s2: "changes" });
@@ -470,16 +471,16 @@ test("team panels restore open, hidden and alternate panels independently for ea
 
 test("team panels never replace the workspace's saved choice for ordinary tabs", () => {
   const h = panelHarness();
-  expect(h.render().findById("panel-herdr-cn")).toBeUndefined();
-  expect(h.render("create").findById("panel-herdr-cn")).toBeUndefined();
-  const button = h.render("team-a").findById("panel-herdr-cn")!;
+  expect(h.render().findById("panel-herdr-team")).toBeUndefined();
+  expect(h.render("create").findById("panel-herdr-team")).toBeUndefined();
+  const button = h.render("team-a").findById("panel-herdr-team")!;
   expect(button.calls.tooltip).toEqual(["Role sessions"]);
   expect(button.calls.accessibility_label).toEqual(button.calls.tooltip);
   expect(button.calls.tab_index).toEqual([0]);
   expect(button.calls.focus).toBeDefined();
-  h.click(h.render(), "herdr-cn");
+  h.click(h.render(), "herdr-team");
   h.render();
-  expect(h.changes).toEqual(["herdr-cn", "layout.show", "layout.hide"]);
+  expect(h.changes).toEqual(["herdr-team", "layout.show", "layout.hide"]);
   h.render("team-b");
   h.click(h.render(), "changes");
   h.render();
@@ -507,15 +508,15 @@ test("the role panel's own hide command is remembered across ordinary tabs and r
   expect(restored.nodes.panel.hidden).toBe(true);
   restored.render("team-a", "s2");
   expect(restored.nodes.panel.hidden).toBe(false);
-  expect(restored.nodes["panel-body"].active).toBe("herdr-cn");
+  expect(restored.nodes["panel-body"].active).toBe("herdr-team");
 });
 
 test("a restored role panel yields to the workspace and layouts without a role panel stay unchanged", () => {
-  const h = panelHarness("herdr-cn");
+  const h = panelHarness("herdr-team");
   h.render();
   expect(h.changes).toEqual(["files", "layout.show"]);
-  delete h.nodes["herdr-cn"];
-  expect(h.render("team-a").findById("panel-herdr-cn")).toBeUndefined();
+  delete h.nodes["herdr-team"];
+  expect(h.render("team-a").findById("panel-herdr-team")).toBeUndefined();
   expect(h.changes).toEqual(["files", "layout.show"]);
 });
 
@@ -594,10 +595,10 @@ test("a long overflow menu scrolls to the keyboard selection in both directions"
 
 test("disabled teams restore ordinary panels even if the prior team view is still in the host snapshot",()=>{
   const h=panelHarness();
-  expect(h.render("team-a").findById("panel-herdr-cn")).toBeDefined();
+  expect(h.render("team-a").findById("panel-herdr-team")).toBeDefined();
   h.enableTeams(false);
-  expect(h.render().findById("panel-herdr-cn")).toBeUndefined();
+  expect(h.render().findById("panel-herdr-team")).toBeUndefined();
   expect(h.nodes["panel-body"].active).toBe("files");
   h.enableTeams(true);
-  expect(h.render().findById("panel-herdr-cn")).toBeDefined();
+  expect(h.render().findById("panel-herdr-team")).toBeDefined();
 });

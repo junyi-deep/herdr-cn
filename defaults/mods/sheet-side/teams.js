@@ -3,22 +3,37 @@ import { h_flex, v_flex } from "gpui-base";
 import { avatar } from "./portraits.js";
 import { belongsToWorkspace, localWorkspace, previousFolders } from "./workspace-folders.js";
 
+export const TEAM_MOD = "herdr-team";
+// New commands always use the shipped name. Layouts saved by older builds
+// can still include the original pane ID until a workspace is edited.
+export const isTeamMod = name => name === TEAM_MOD || name === "herdr-cn";
 export const teamsEnabled = () => checking() || typeof cn !== "function" || cn({op:"team_enabled"})?.enabled!==false;
 
 // Both sidebar instances are independent VMs. Cache only display metadata
 // for visible local workspaces. Never read the feed or guess by pane title.
 const cache = new Map();
-export function readTeams(sp) {
+// A render can include hundreds of repeated labels. Do not carry localized
+// text into a later frame (the preferences may have changed).
+const translations = new Map();
+export function teamText(text) {
+  if (!translations.has(text)) translations.set(text,cn({op:"translate",text}));
+  return translations.get(text);
+}
+export function readTeams(sp, enabled=true) {
+  translations.clear();
   const result = new Map();
-  if (checking() || typeof cn !== "function") return result;
+  if (!enabled || !sp.length || checking() || typeof cn !== "function") {
+    cache.clear();
+    return result;
+  }
   const revision = cn({op:"revision",roles:true});
   const history = previousFolders();
   for (const w of sp) {
     if (w.machine) continue;
-    const folders = history[w.id] ?? [];
-    const scope = JSON.stringify([w.folder,folders]);
+    const folders = Array.isArray(history[w.id]) ? history[w.id] : [];
     const prior = cache.get(w.id);
-    if (prior?.revision === revision && prior?.scope === scope) {
+    if (prior && prior.revision === revision && prior.folder === w.folder &&
+        prior.history.length === folders.length && folders.every((f,i) => f === prior.history[i])) {
       result.set(w.id,prior.items);
       continue;
     }
@@ -28,7 +43,7 @@ export function readTeams(sp) {
       const items = (data.teams ?? []).filter(team => team.id && team.space === w.id &&
         belongsToWorkspace(w,team.project,history))
         .map(team => ({...team,roles:(team.roles ?? []).map(displayRole)}));
-      cache.set(w.id,{revision,scope,items});
+      cache.set(w.id,{revision,folder:w.folder,history:folders.slice(),items});
       result.set(w.id,items);
     } catch { /* A database error must not disable normal tab switching. */ }
   }
@@ -49,7 +64,7 @@ export function openTeam(row,team,role) {
   const w = !row.machine && localWorkspace(row.id);
   if (!w || (team && (team.space!==w.id || !belongsToWorkspace(w,team.project)))) return;
   const props = {page:team?"team":"create",space:w.id,project:team?.project ?? w.folder ?? ""};
-  const args = {space:w.id,mod:"herdr-cn",name:team?.name ?? cn({op:"translate",text:"New team"}),props};
+  const args = {space:w.id,mod:TEAM_MOD,name:team?.name ?? cn({op:"translate",text:"New team"}),props};
   if (team) {
     props.team = team.id;
     // The host resolves and verifies the route against the pane it just opened.
@@ -118,7 +133,7 @@ const states = {
   idle:["Idle",1],ready:["Ready",1],empty:["No roles yet",0],
 };
 const priority = status => states[status]?.[1] ?? 2;
-export const roleLabel = status => cn({op:"translate",text:states[status]?.[0] ?? "Activity unknown"});
+export const roleLabel = (status,translate=teamText) => translate(states[status]?.[0] ?? "Activity unknown");
 export const teamStatus = team => team.roles.reduce((top,r) =>
   priority(r.status)>priority(top) ? r.status : top,"empty");
 export function roleColor(t,status) {

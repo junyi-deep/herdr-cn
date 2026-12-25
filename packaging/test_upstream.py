@@ -118,14 +118,14 @@ preview refs/tags/v1.0.0-rc1"""
 
     def test_full_patch_preserves_cn_changes_and_updates_baseline(self):
         self.inspect({"src/main.rs": "updated\n", "README.md": "new docs\n"},
-                     {"defaults/mods/herdr-cn/main.js": "custom\n"})
+                     {"defaults/mods/herdr-team/main.js": "custom\n"})
         candidate = sync.REPORT / "candidate.patch"
         self.assertEqual((sync.REPORT / "cn-base.txt").read_text().strip(), self.cn)
         sync.git("restore", "--staged", "--worktree", ".")
         sync.git("apply", "--index", str(candidate))
         self.assertEqual(Path("src/main.rs").read_text(), "updated\n")
         self.assertEqual(Path("README.md").read_text(), "new docs\n")
-        self.assertEqual(Path("defaults/mods/herdr-cn/main.js").read_text(), "custom\n")
+        self.assertEqual(Path("defaults/mods/herdr-team/main.js").read_text(), "custom\n")
         self.assertEqual(json.loads(Path("upstream.json").read_text())["app"]["commit"], self.tip)
 
     def test_patch_audit_distinguishes_overlay_from_upstream_and_keeps_index(self):

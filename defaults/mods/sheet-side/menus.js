@@ -3,7 +3,7 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, hc, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { categoryItem } from "./categories.js";
 import { folderItems } from "./folder-menu.js";
-import { branchItems } from "./team-actions.js";
+import { branchItems, sidebarIconPath } from "./team-actions.js";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 
 export function formatShortcut(keys, mac) {
@@ -54,8 +54,7 @@ export function formatShortcut(keys, mac) {
 }
 
 export function icon(name, size) {
-  const dir = name === "filter" || name === "expand-all" ? "sheet-side" : name === "trash" ? "herdr-cn" : "workspace-chrome";
-  return svg(`mods/${dir}/${name}.svg`).size(size).flex_none();
+  return svg(sidebarIconPath(name)).size(size).flex_none();
 }
 
 const herdEnabled = () => Boolean(shared("herd.enabled"));

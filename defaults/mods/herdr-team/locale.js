@@ -1,5 +1,33 @@
 // Translate application labels only. Content from a terminal, user or reporter is never translated.
 const zh = {
+  "Session layout":"会话布局", "Edit layout":"编辑布局", "Reset":"重置", "Tab":"标签页",
+  "Drag a card to move it. Drag a divider to resize, or double-click it to split equally.":"拖动卡片移动会话，拖动分隔线调整大小，双击分隔线恢复等分。",
+  "Resize columns":"调整左右宽度", "Resize rows":"调整上下高度",
+  "Resize layout editor width":"调整布局弹窗宽度", "Resize layout editor height":"调整布局弹窗高度",
+  "Resize layout editor":"调整布局弹窗宽高",
+  "Drag or use arrow keys. Double-click or press Enter to restore the default size.":"拖动或用方向键调整，双击或按回车恢复默认尺寸。",
+  "Drag or use arrow keys. Double-click to split equally.":"拖动或用方向键微调，双击恢复等分。",
+  "Rename tab":"重命名标签页", "Double-click to rename":"双击重命名", "Tab name":"标签页名称",
+  "Move into tab":"移入标签页", "New tab":"新标签页", "Default layout":"默认布局",
+  "Use at most 64 characters without control characters.":"标签页名称限 64 个字符，不能含控制字符。",
+  "Sessions":"会话", "Terminal":"终端", "Apply layout":"应用布局", "Confirm tab name":"确认标签页名称",
+  "Apply to draft":"应用到草稿", "Layout draft":"布局草稿",
+  "Apply to the draft, then save the template to keep this layout.":"先应用到草稿，再点「保存模板」保留此布局。",
+  "Check the layout and try again.":"请检查布局后重试。",
+  "Move to a separate tab":"移到独立标签页", "Separate tab":"独立标签", "Move session":"移动会话",
+  "Move to a new tab before":"独立成页并插入到此页之前", "Select a session, then place it":"点选目标卡片边缘放置，也可聚焦目标后按方向键。",
+  "Left":"左侧", "Right":"右侧", "Above":"上方", "Below":"下方","Use at most 8 nested splits.":"分屏最多嵌套 8 层。",
+  "Create a team":"创建智能小队", "Team name":"队伍名称", "Enter a team name.":"请输入队伍名称。",
+  "Empty team":"空白小队", "Change template":"切换模板", "Search team templates":"搜索小队模板",
+  "Role sessions":"角色会话", "Open a team in the workspace.":"从工作区选择一个小队。",
+  "Reinitialize":"重新初始化", "Checked":"已核对", "Close role tab":"关闭角色标签",
+  "View roles":"查看角色", "No roles yet":"还没有角色", "Back to activity":"返回动态",
+  "Check the terminal before marking this message as checked.":"请先检查终端。核对后不会重发这条消息。",
+  "Start the conversation":"发送第一条消息", "Switch role":"切换角色",
+  "The workspace is unavailable.":"当前工作区不可用。", "Use template":"使用模板",
+  "This role is not ready.":"此角色尚未就绪。", "New team":"新建小队",
+  "Choose a member":"选择成员", "Back to latest":"回到最新消息",
+  "Enter to send · Shift+Enter for a new line":"Enter 发送 · Shift+Enter 换行",
   "Team templates": "小队模板", "New template": "新建模板", "Edit template": "编辑模板",
   "Delete template": "删除模板", "Template name": "模板名称", "Save template": "保存模板",
   "Enter a template name.": "请填写模板名称。", "No template yet.": "还没有小队模板。",
@@ -114,6 +142,7 @@ const states = {
 };
 
 export const language = locale => ({
+  en:locale==="en",
   l: key => locale === "en" || !Object.hasOwn(zh, key) ? key : zh[key],
   state: key => Object.hasOwn(states, key) ? states[key][locale === "en" ? 0 : 1] : String(key ?? ""),
 });

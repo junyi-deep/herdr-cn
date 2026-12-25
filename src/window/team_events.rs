@@ -27,7 +27,7 @@ impl AppWindow {
             tab.root
                 .panes()
                 .into_iter()
-                .any(|n| matches!(n.content(),Some(Content::Mod{name,..}) if name=="herdr-cn"))
+                .any(|n| matches!(n.content(),Some(Content::Mod{name,..}) if name==crate::cn::team_mod::NAME))
         }) && crate::cn::call(json!({"op":"team_enabled"}), false)
             .is_ok_and(|mode| mode["enabled"] == false)
         {
@@ -137,7 +137,7 @@ impl AppWindow {
         focus: bool,
     ) -> Result<Value, String> {
         let mut props = args["props"].clone();
-        let target = if module == "herdr-cn" && props["page"] == "team" {
+        let target = if module == crate::cn::team_mod::NAME && props["page"] == "team" {
             let space = Self::arg(args, "space")
                 .map_or_else(|| self.model.active_space(), |id| self.model.space(id))
                 .filter(|s| super::in_workspace(s, &props))
@@ -145,11 +145,7 @@ impl AppWindow {
             // Verify sidebar targets and historical projects before opening
             // or changing focus. A directory alone never identifies a team.
             if props["project"] != space.folder || props.get("team_target").is_some() {
-                crate::cn::call(
-                    json!({"op":"team_snapshot","space":space.id,
-                        "project":props["project"],"id":props["team"],"size":1}),
-                    false,
-                )?;
+                crate::cn::team_overview(&props)?;
             }
             props.as_object_mut().and_then(|p| p.remove("team_target"))
         } else {
@@ -166,7 +162,7 @@ impl AppWindow {
         &mut self,
         args: &Value,
     ) -> Option<Result<Value, String>> {
-        if Self::arg(args, "name") != Some("herdr-cn") {
+        if Self::arg(args, "name") != Some(crate::cn::team_mod::NAME) {
             return None;
         }
         let space = self.model.active_space().filter(|s| s.machine.is_none())?;
@@ -176,7 +172,7 @@ impl AppWindow {
         } else {
             "Team templates"
         };
-        Some(self.new_mod_tab(None, name, "herdr-cn".into(), props, true))
+        Some(self.new_mod_tab(None, name, crate::cn::team_mod::NAME.into(), props, true))
     }
 
     // Ordinary terminals with their own pane focus it. Team terminals stay
@@ -193,7 +189,7 @@ impl AppWindow {
         };
         if matches!(
             self.model.tab_of(pane).and_then(|tab| tab.root.find(pane)).and_then(|n| n.content()),
-            Some(Content::Mod { name, .. }) if name == "herdr-cn"
+            Some(Content::Mod { name, .. }) if name == crate::cn::team_mod::NAME
         ) {
             self.prime_team_shell(pane, addr);
             let route = self.team_terminal(pane, addr)?;

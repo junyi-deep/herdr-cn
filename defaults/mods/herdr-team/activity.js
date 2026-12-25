@@ -1,10 +1,12 @@
+import { rolePanel } from "./identity.js";
 import { cn, run, layout } from "herdr";
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Textarea } from "gpui-base";
 import { row, column, text, label, title, badge, stateColor, button, time, agentIcon, agentName } from "./controls.js";
 import { avatar } from "./avatars.js";
 import { addresses, hasMessage, composerWidth } from "./mentions.js";
-import { layoutOf, leaves } from "./team-layout.js";
+import { projection, tabPlan, turns } from "./team-projection.js";
+export { groupMessages } from "./team-projection.js";
 import { openLaunch } from "./launch-args.js";
 import { batchControls } from "./team-batch.js";
 import { extras, review, special, tools } from "./composer.js";
@@ -36,22 +38,6 @@ export function recipients(body,members,requireRecipient=false) {
   return ["*"];
 }
 
-// A broadcast is one user action. Keep its per-recipient receipts together
-// without merging repeats, older records or identical message text.
-export function groupMessages(feed) {
-  const rows = [], groups = new Map();
-  for (const msg of [...feed].reverse()) {
-    if (msg.group && msg.sender==="user") {
-      if (!groups.has(msg.group)) {
-        groups.set(msg.group,[]);
-        rows.push(groups.get(msg.group));
-      }
-      groups.get(msg.group).push(msg);
-    } else rows.push([msg]);
-  }
-  return rows;
-}
-
 function diagnostic(t,body) {
   const separator = body.indexOf(" / ");
   if (separator<0 || !/[\u4e00-\u9fff]/u.test(body.slice(0,separator))) return body;
@@ -59,12 +45,6 @@ function diagnostic(t,body) {
   const actor = left.match(/^@[^ ]+ · /)?.[0] || "";
   if (t.en) return actor+right;
   return left;
-}
-
-function rolePanel(node) {
-  if (!node || node.hidden) return false;
-  if (node.id==="panel-body") return node.active==="herdr-cn";
-  return (node.children ?? []).some(rolePanel);
 }
 
 // Textarea.set_value resets the selection to the start on Windows.
@@ -102,11 +82,11 @@ const who = (t,name) => ["user","system"].includes(name) ? t.state(name) : name=
 
 export const activity = {
   role(id) {
-    return this.data.conversations.find(r => r.member===id) || {member:id,status:"initializing"};
+    return projection(this.data).roles.get(id) || {member:id,status:"initializing"};
   },
 
   layoutGroups() {
-    return layoutOf(this.data.team).map(tab=>leaves(tab).map(id=>{
+    return tabPlan(this.data).groups.map(group=>group.map(id=>{
       const r=this.role(id);
       const shell=this.view?.shells?.[id];
       if (id.startsWith("@shell-") || (!r.closed && ["offline","exited"].includes(r.status) && shell?.owner===r.owner))
@@ -117,7 +97,7 @@ export const activity = {
 
   memberName(id) {
     if (id.startsWith("@shell-")) return this.t.l("Terminal");
-    const member = this.data.team.crew.members.find(p=>p.id===id);
+    const member = projection(this.data).members.get(id);
     return member?.display_name || "@"+id;
   },
 
@@ -184,7 +164,7 @@ export const activity = {
       if (role) this.hidden.delete(role.member);
     }
     this.lastTerminal = active;
-    const layoutKey=JSON.stringify(layoutOf(this.data.team),["axis","a","b"]);
+    const layoutKey=tabPlan(this.data).key;
     if (this.tabsLayout && layoutKey!==this.tabsLayout) this.hidden.clear();
     this.tabsLayout=layoutKey;
     const isActive = r => active && r.terminal===active;
@@ -259,6 +239,11 @@ export const activity = {
 
   memberCards(t) {
     const {l} = t, team = this.data.team, members = team.crew.members;
+    if (this.nameSizes && this.namesTeam===team.id) {
+      const prefix=team.id+"-", profiles=projection(this.data).members;
+      for (const key of this.nameSizes.keys())
+        if (!profiles.has(key.slice(prefix.length))) this.nameSizes.delete(key);
+    }
     const small = this.smallRoles, narrow = this.narrowRoles;
     const wrapDefault = t.en ? !this.wide : small;
     const teamControl = this.permissionMenu(t,null,null,true);
@@ -369,15 +354,17 @@ export const activity = {
   },
 
   feed(t) {
-    const {l} = t, {team,feed,more} = this.data;
+    const {l} = t, {team,more} = this.data;
+    const todayDate=time(Date.now()/1000).slice(0,10);
+    const {members}=projection(this.data);
     const page = n => { this.offset=n; this.scroll.scroll_to_item(1); };
     return column().gap(this.compactChat?14:20)
       .when(more || this.offset,el=>el.child(row().justify_center()
         .when(more,r=>r.child(button(t,"older",l("Earlier"),() => page(this.offset+1),"plain","chevron-left")))
         .when(this.offset,r=>r.child(button(t,"newer",l("Later"),() => page(this.offset-1),"plain","chevron-right")))))
-      .children(groupMessages(feed.filter(m=>m.kind!=="question" || !this.data.interactions?.some(c=>c.id===m.id))).map(items => {
+      .children(turns(this.data).map(items => {
         const msg = items[0], stamp = time(msg.created);
-        const today = stamp.slice(0,10) === time(Date.now()/1000).slice(0,10);
+        const today = stamp.slice(0,10) === todayDate;
         const clock = () => label(t,today ? stamp.slice(-8,-3) : stamp.slice(0,-3)).flex_none().tooltip(stamp);
         if (msg.sender==="system" && msg.kind==="event") {
           const parts = msg.body.split(" / ");
@@ -386,7 +373,7 @@ export const activity = {
         const mine = msg.sender==="user", incoming = !mine && msg.sender!=="system";
         const question = msg.kind==="question";
         const to = msg.broadcast ? l("Everyone") : items.map(m=>who(t,m.recipient)).join(" ");
-        const sender = incoming && team.crew.members.find(p=>p.id===msg.sender);
+        const sender = incoming && members.get(msg.sender);
         const name = incoming ? this.memberName(msg.sender) : who(t,msg.sender);
         const face = sender ? avatar(t,sender,30) : identicon(t,msg.sender);
         const fill = mine ? t.accent.slice(0,7)+"18" : question ? t.working.slice(0,7)+"14" : t.hover;

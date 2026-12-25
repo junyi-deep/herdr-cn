@@ -19,6 +19,7 @@ mod team_layout;
 mod team_lifecycle;
 mod team_mode;
 mod team_release;
+mod team_view;
 mod teams;
 mod transport;
 mod workspace_permission;

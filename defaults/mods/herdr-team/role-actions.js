@@ -1,9 +1,10 @@
-import { cn, openOverlay } from "herdr";
+import { openTeamOverlay } from "./identity.js";
+import { cn } from "herdr";
 import { h_flex, v_flex } from "gpui-base";
 import { actions, column, row, title, text, fields, field, button } from "./controls.js";
 import { avatar } from "./portraits.js";
 import { currentPermission } from "./permissions.js";
-import { layoutOf } from "./team-layout.js";
+import { layoutOf } from "./layout-tree.js";
 
 const captions={
   rename:["Rename role","重命名角色"],remove:["Remove role","删除角色"],
@@ -20,8 +21,8 @@ export const roleActions={
       const role=this.role(r.member);
       if(!r.owner || role.owner!==r.owner || role.status!==r.status || role.terminal!==r.terminal)
         return this.fail("Role changed. Reopen the editor.");
-      openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:420,props:{
-        page:"role-action",action:op,...this.scope,team:this.current,member:r.member,owner:r.owner}});
+      openTeamOverlay(420,{
+        page:"role-action",action:op,...this.scope,team:this.current,member:r.member,owner:r.owner});
     },caption(t,op)+" · @"+r.member);
     return row().gap(0).flex_none()
       .when(stopped(r),el=>el.child(tool("online","play").text_color(t.done)))

@@ -208,7 +208,7 @@ impl AppWindow {
                         return Err(CHANGED.into());
                     }
                     let team = match pane.content() {
-                        Some(Content::Mod { name, props }) if name == "herdr-cn" => {
+                        Some(Content::Mod { name, props }) if name == crate::cn::team_mod::NAME => {
                             json!([props["page"], props["team"], props["project"]])
                         }
                         _ => Value::Null,

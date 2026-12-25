@@ -7,7 +7,7 @@ export function moveItems(p) {
   if (!target || target.teamSeat != null) return [];
   if (p.tab === "tab") {
     const owner = spaces().find(s => s.id === target.space && s.tabs.some(t => t.id === target.id));
-    if (!owner || panes().some(a => a.tab === target.id && a.mod === "herdr-cn")) return [];
+    if (!owner || panes().some(a => a.tab === target.id && a.mod === "herdr-team")) return [];
     return [
       ["Move to workspace…", "workspace_move_open", {kind:"tab", icon:"folder"}],
       ...(!owner.machine ? [["Move to new workspace…", "workspace_move_open", {kind:"new-space", icon:"folder-plus"}]] : []),
@@ -16,7 +16,7 @@ export function moveItems(p) {
   if (p.tab !== "pane" || (!target.terminal && !target.mod)) return [];
   const all = panes();
   const pane = all.find(a => a.pane === target.pane && a.terminal === target.terminal && (a.mod ?? null) === (target.mod ?? null));
-  if (!pane || all.some(a => a.tab === pane.tab && a.mod === "herdr-cn")) return [];
+  if (!pane || all.some(a => a.tab === pane.tab && a.mod === "herdr-team")) return [];
   // movable is false while zoomed, even when other panes are present.
   const split = all.some(a => a.tab === pane.tab && a.pane !== pane.pane);
   return [

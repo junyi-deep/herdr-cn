@@ -215,7 +215,7 @@ export default class Taskbar {
       act: { run: ["layout.switch", { name }] },
     }));
     return [
-      ...(teamsEnabled() ? [{ label: "Missions and crews", icon: "programs", act: { run: ["mod.open", { name: "herdr-cn" }] } }] : []),
+      ...(teamsEnabled() ? [{ label: "Missions and crews", icon: "programs", act: { run: ["mod.open", { name: "herdr-team" }] } }] : []),
       { label: "Herdr Update", icon: "update", act: { run: ["app.settings", { section: "updates" }] } },
       { sep: true },
       {

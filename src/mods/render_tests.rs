@@ -756,7 +756,7 @@ fn herdr_tabs_keep_window_controls_and_the_active_tab_in_narrow_windows(cx: &mut
             for visible in ["tab-tab1", "tab-new", "win-min.svg", "win-restore.svg", "win-close.svg"] {
                 assert!(tree.contains(visible), "{platform}, {width}, {sidebar}: {tree}");
             }
-            assert_eq!(tree.contains("panel-herdr-cn"), panels, "{tree}");
+            assert_eq!(tree.contains("panel-herdr-team"), panels, "{tree}");
             assert_eq!(tree.contains("mods/files/file.svg"), panels, "{tree}");
             assert_eq!(tree.contains("mods/changes/changes.svg"), panels, "{tree}");
         }
@@ -1952,7 +1952,7 @@ fn team_templates_and_scoped_role_panel(cx: &mut TestAppContext) {
     let foot = describe(cx, &staged, "mods/sheet-side", true, json!({"part":"foot"}), updates("current", "current"), None).unwrap();
     assert!(foot.contains("sheet-templates") && !foot.contains("sheet-attention"), "{foot}");
     assert!(!foot.contains("This computer") && !foot.contains("Manage machines"), "{foot}");
-    let panel = describe(cx, &staged, "mods/herdr-cn", true, json!({"docked":true}), updates("current", "current"), None).unwrap();
+    let panel = describe(cx, &staged, "mods/herdr-team", true, json!({"docked":true}), updates("current", "current"), None).unwrap();
     for label in ["Role sessions", "@dev", "Reinitialize", "Add role", "Hide panel"] {
         assert!(panel.contains(label), "{label}: {panel}");
     }

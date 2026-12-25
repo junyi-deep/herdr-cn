@@ -42,7 +42,7 @@ fn workspace_folder_interaction(cx: &mut gpui::TestAppContext) {
         create.root = Node::block(
             "draft",
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props: json!({"page":"create","space":"a","project":from}),
             },
         );

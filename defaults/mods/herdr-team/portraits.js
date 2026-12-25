@@ -1,5 +1,5 @@
 // The two isolated mod roots cannot import each other. Keep this renderer
-// identical in herdr-cn and sheet-side (checked in cn-ui.test.ts).
+// identical in herdr-team and sheet-side (checked in cn-ui.test.ts).
 import { div, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 
@@ -53,7 +53,7 @@ export function validText(value) {
 
 export function avatar(t,member,size=32) {
   const value=member.avatar?.startsWith("text:") ? member.avatar.slice(5) : "";
-  if (!validText(value)) return image("mods/herdr-cn/avatars/"+avatarPreset(member)+".svg").size(size).flex_none();
+  if (!validText(value)) return image("mods/herdr-team/avatars/"+avatarPreset(member)+".svg").size(size).flex_none();
   // Preserve joined emoji and variation selectors as one shaped sequence.
   const count=Array.from(value.replace(/[\u200c\ufe0e\ufe0f]|\u200d./gu,"")).length;
   const font=size*(count<=1 ? 0.58 : count===2 ? 0.4 : count<=4 ? 0.22 : 0.18);

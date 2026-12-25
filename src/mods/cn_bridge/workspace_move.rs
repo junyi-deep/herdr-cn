@@ -1,6 +1,6 @@
 //! Only a popup can propose a move. Its source never comes from JS arguments.
 //! Only the dialog subsequently created by the window can choose a destination.
-use super::{HostError, HostResult, Instance, Request, Value, checking, request, to_host};
+use super::{HostError, HostResult, Instance, Value, WindowAction, checking, request, to_host};
 use std::path::Path;
 
 pub(super) struct Scope {
@@ -66,7 +66,7 @@ pub(super) fn dispatch(scope: Option<&Scope>, req: &Value) -> HostResult {
             ));
         }
     }
-    request(Request::WorkspaceMove {
+    request(WindowAction::WorkspaceMove {
         overlay: scope.overlay.clone(),
         action,
         destination: destination.clone(),

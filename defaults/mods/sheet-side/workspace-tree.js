@@ -4,7 +4,7 @@ import { checking, cn, run, shared, setShared } from "herdr";
 import { SpaceCategories } from "./categories.js";
 import { teamTip } from "./workspace-folders.js";
 import { editTeam } from "./team-actions.js";
-import { openTeam, readTeams, roleAvatar, roleColor, roleLabel, teamStatus, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
+import { TEAM_MOD, isTeamMod, openTeam, readTeams, roleAvatar, roleColor, roleLabel, teamStatus, teamText, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
 
 const sessionFilterKey = "cn.workspace.filter";
 const sessionTypes = ["teams","agents","commands"];
@@ -36,7 +36,7 @@ function spaceButton(t, id, label, glyph, action) {
     .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected).text_color(t.accent))
     .on_mouse_down("left", (_e,cx) => cx.stop_propagation())
     .on_click((_e,cx) => { cx.stop_propagation(); action(cx); })
-    .child(svg((glyph === "trash" ? "mods/herdr-cn/" : "mods/workspace-chrome/")+glyph+".svg").size(15));
+    .child(svg("mods/"+(glyph === "trash" ? TEAM_MOD : "workspace-chrome")+"/"+glyph+".svg").size(15));
 }
 
 // Follow the title and lead-program rules in sheet-tabs. User names win over
@@ -86,9 +86,11 @@ export class WorkspaceTree {
   foldAll(closed,sp) {
     this.foldedTeams = new Set(closed ? sp.map(w => w.id) : []);
     this.save("teams.folded",[...this.foldedTeams]);
-    if (!closed) this.foldedRoles.clear();
-    if (!closed && this.categories.visible) {
+    if (!closed) {
+      this.foldedRoles.clear();
       this.save("roles.folded",[]);
+    }
+    if (!closed && this.categories.visible) {
       this.categories.folded.clear();
       this.save("categories.folded",[]);
     }
@@ -96,10 +98,17 @@ export class WorkspaceTree {
 
   // Index the same pane snapshot used for git grouping once for all machines.
   snapshot(t, sp, ps) {
-    this.categories.refresh();
-    const {selected:types,all,enabled} = sessionFilter();
-    this.showTeams = enabled;
-    const teams = enabled ? readTeams(sp) : new Map();
+    this.categories.refresh(sp);
+    this.filter = sessionFilter();
+    const {selected:types,all,enabled} = this.filter;
+    const showTeams = enabled && types.has("teams");
+    let visible = showTeams ? this.categories.visibleSpaces(sp) : [];
+    // Under All, one real tab is enough to draw a closed workspace's
+    // disclosure. A workspace with no open tab may still have saved teams.
+    if (all && this.foldedTeams.size)
+      visible = visible.filter(w => !w.tabs?.length || !this.foldedTeams.has(w.id));
+    const teams = readTeams(visible,showTeams);
+    if (!types.size) return () => ({hasChildren:false, selectedAt:-1, children:[]});
     const teamViews = new Map(), leads = new Map();
     for (const p of ps) {
       const current = leads.get(p.tab);
@@ -114,24 +123,19 @@ export class WorkspaceTree {
     }
     return ({w, tree}) => {
       const local = w.machine ? [] : teams.get(w.id) ?? [];
-      // Filter whole tab branches, never individual roles. A split containing
-      // an agent is an agent tab. Standalone mod tabs stay under All.
       const folded = this.foldedTeams.has(w.id);
-      const visible = folded && all ? [] : this.branches(w, local, teamViews).filter(entry => {
-        if (!enabled && leads.get(entry.tab.id)?.mod==="herdr-cn") return false;
-        if (all) return true;
-        if (entry.team) return types.has("teams");
-        const lead = leads.get(entry.tab.id);
-        return lead?.program?.agent ? types.has("agents") : types.has("commands") && !!lead?.terminal;
-      });
-      const entries = folded ? [] : visible;
+      // Do not build discarded role rows for a closed workspace.
+      if (folded && (local.length || all && enabled))
+        return {hasChildren:!!(local.length || w.tabs?.length),selectedAt:-1,children:[]};
+      const entries = this.branches(w,local,teamViews,leads,folded);
+      if (folded) return {hasChildren:entries.length>0,selectedAt:-1,children:[]};
       const children = entries.map(({tab, team, role, selected}) => {
         if (tab) return this.tabRow(t, tree, tab, leads.get(tab.id), selected, w.id);
         if (role) return this.roleRow(t, w, tree, team, role, selected);
         return this.teamRow(t, w, tree, team, selected);
       });
       return {
-        hasChildren: all ? local.length > 0 || w.tabs?.length > 0 : visible.length > 0,
+        hasChildren: entries.length > 0,
         selectedAt: entries.findIndex(child => child.selected),
         children,
       };
@@ -148,15 +152,17 @@ export class WorkspaceTree {
           cx.notify();
         })))
       .when(!w.machine, bar => bar
-        .when(this.showTeams ?? teamsEnabled(),el=>el.child(spaceButton(t, "space-team-new-"+w.id, "New team", "team", () => openTeam(w))))
+        .when(this.filter?.enabled ?? teamsEnabled(),el=>el.child(spaceButton(t, "space-team-new-"+w.id, "New team", "team", () => openTeam(w))))
         .child(spaceButton(t, "space-tab-new-"+w.id, "New session", "plus", () => run("tab.new", {space:w.id}))));
   }
 
   // Keep real tab order. A team pane occupies its tab's slot, and teams whose
   // views were closed stay available after the open tabs. Names can repeat.
-  branches(w, teams, teamViews) {
+  branches(w, teams, teamViews, leads, folded) {
     const entries = [];
-    const remaining = new Map(teams.map(team => [team.id,team]));
+    const {selected:types,all,enabled} = this.filter;
+    const remaining = new Map();
+    for (const team of teams) remaining.set(team.id,team);
     const addTeam = (team, active, terminal) => {
       const roles = this.foldedRoles.has(team.id) ? [] : team.roles;
       const shown = active && terminal && roles.find(role => role.terminal === terminal);
@@ -164,11 +170,19 @@ export class WorkspaceTree {
       for (const role of roles) entries.push({team, role, selected:role === shown});
     };
     for (const tab of w.tabs ?? []) {
-      const matches = (teamViews.get(tab.id) ?? []).filter(view => view.space === w.id &&
+      const views = teamViews.get(tab.id);
+      // Match whole tabs before building any roles. A split with an agent
+      // is one agent tab. A hidden team is never a standalone terminal.
+      if (!types.has("teams") && views?.some(view => view.space === w.id)) continue;
+      const matches = views?.filter(view => view.space === w.id &&
         remaining.has(view.id) && remaining.get(view.id).project === view.project);
       const active = Boolean(w.active && tab.active);
-      if (!matches.length) {
+      if (!matches?.length) {
+        const lead = leads.get(tab.id);
+        if (!enabled && isTeamMod(lead?.mod)) continue;
+        if (!all && !(lead?.program?.agent ? types.has("agents") : types.has("commands") && lead?.terminal)) continue;
         entries.push({tab,selected:active});
+        if (folded) return entries;
         continue;
       }
       const focused = matches.find(view => view.active) ?? matches[0];
@@ -188,7 +202,7 @@ export class WorkspaceTree {
     const label = tab.status ? name+" · "+roleLabel(tab.status) : name;
     const program = lead?.program;
     const graphic = program?.icon ? (program.tint ? svg(program.icon) : image(program.icon))
-      : svg("mods/workspace-chrome/"+(lead?.mod === "herdr-cn" ? "team" : lead?.mod ? "layers" : "terminal")+".svg");
+      : svg("mods/workspace-chrome/"+(isTeamMod(lead?.mod) ? "team" : lead?.mod ? "layers" : "terminal")+".svg");
     return contextMenu(branchLink(t,"space-tab-"+tab.id,label,selected,() => run("tab.select",{id:tab.id})),
       {menu:"tab",space,tab:tab.id})
       .h(28).pl(indent(tree)).pr(9).flex_none()
@@ -202,11 +216,11 @@ export class WorkspaceTree {
     const status = teamStatus(team);
     const title = teamTip(w,team,team.name+" · "+roleLabel(status));
     const remove = () => editTeam(team, "remove");
-    const label = teamTip(w,team,cn({op:"translate",text:"Delete team"})+" · "+team.name);
+    const label = teamTip(w,team,teamText("Delete team")+" · "+team.name);
     return branchSurface(h_flex(), t, selected)
       .h(28).pl(indent(tree)-24).pr(3).items_center().flex_none().min_w(0).rounded(7)
       .when(team.roles.length > 0, el => el.child(spaceButton(t,id+"-toggle",
-        cn({op:"translate",text:folded ? "Expand roles" : "Collapse roles"})+" · "+team.name,
+        teamText(folded ? "Expand roles" : "Collapse roles")+" · "+team.name,
         folded ? "chevron-right" : "chevron-down", cx => {
           if (folded) this.foldedRoles.delete(team.id); else this.foldedRoles.add(team.id);
           this.save("roles.folded",[...this.foldedRoles]);

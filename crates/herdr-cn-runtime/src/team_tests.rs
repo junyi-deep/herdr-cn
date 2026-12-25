@@ -3059,3 +3059,6 @@ fn stale_idle_cannot_cancel_a_turn_before_a_fresh_probe() {
     s.request(&ack).unwrap();
     assert_eq!(f.sent.len(), 1);
 }
+
+#[path = "team_view_tests.rs"]
+mod team_view_tests;

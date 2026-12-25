@@ -1,4 +1,5 @@
-import { cn, openOverlay, closeOverlay } from "herdr";
+import { openTeamOverlay } from "./identity.js";
+import { cn, closeOverlay } from "herdr";
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { actions, row, column, title, label, button, field, fields, release, values, agentIcon } from "./controls.js";
@@ -16,8 +17,7 @@ export const dialogs = {
     if (member && !role.owner) return this.fail("This role is not ready.");
     const route = {...this.scope,team:this.current,pane:this.view.pane};
     const details = role ? {page:"role-edit",member:member.id,owner:role.owner} : {page:"template-copy"};
-    openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:role ? 510:720,
-      props:{...route,...details}});
+    openTeamOverlay(role ? 510:720,{...route,...details});
   },
 
   dialogTeam() {

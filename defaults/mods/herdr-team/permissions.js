@@ -1,8 +1,9 @@
+import { teamAssets } from "./identity.js";
 import { cn, run } from "herdr";
 import { svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { row, column, text, label, button, values, actions as footer } from "./controls.js";
-import { creationOrigin } from "./workspaces.js";
+import { creationOrigin } from "./workspace-scope.js";
 import { picker } from "./members.js";
 
 const levels = {
@@ -25,7 +26,7 @@ function permissionReview(t,level,heading) {
     .border_color(danger?ink.slice(0,7)+"55":t.border)
     .bg(danger?ink.slice(0,7)+"09":t.hover)
     .child(h_flex().w_full().items_start().gap(6)
-      .child(svg("mods/herdr-cn/"+icon+".svg").size(16).mt(2).flex_none().text_color(ink))
+      .child(svg(teamAssets+icon+".svg").size(16).mt(2).flex_none().text_color(ink))
       .child(text(heading,danger?ink:t.foreground,13).flex_1().font_semibold().whitespace_normal()))
     .child(text(t.l(info),t.foreground,12).whitespace_normal());
 }

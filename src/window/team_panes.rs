@@ -65,6 +65,50 @@ pub(super) fn local_shell(record: &Value, props: &Value, core: &Value) -> bool {
         && labels["herdr.space"].as_str().is_none_or(str::is_empty)
 }
 
+// Build at most once per publication. Retain only references to local slot
+// candidates. Identity, Core and duplicate checks apply on every projection.
+pub(super) struct ShellIndex<'a>(std::collections::HashMap<&'a str, Vec<(&'a str, &'a Value)>>);
+
+impl<'a> ShellIndex<'a> {
+    pub(super) fn new(live: &'a std::collections::HashMap<String, Value>) -> Self {
+        let mut index = Self(Default::default());
+        for (address, record) in live {
+            if let Some(id) = record["labels"]["herdr-cn.slot-team"].as_str() {
+                index.0.entry(id).or_default().push((address, record));
+            }
+        }
+        index
+    }
+
+    pub(super) fn for_team(&self, props: &Value, core: &Value) -> Value {
+        let Some(rows) = props["team"].as_str().and_then(|id| self.0.get(id)) else {
+            return json!({});
+        };
+        shell_map(rows.iter().copied(), props, core)
+    }
+}
+
+fn shell_map<'a>(rows: impl Iterator<Item=(&'a str, &'a Value)>, props: &Value, core: &Value) -> Value {
+    let mut shells = json!({});
+    if props["page"] != "team" {
+        return shells;
+    }
+    for (addr, rec) in rows {
+        if !is_local_terminal(addr) || !local_shell(rec, props, core) {
+            continue;
+        }
+        let labels = &rec["labels"];
+        let id = labels["herdr-cn.slot"].as_str().unwrap();
+        // Two records claiming a slot are ambiguous. Never pick by order.
+        if shells.get(id).is_some() {
+            shells[id] = Value::Null;
+            continue;
+        }
+        shells[id] = json!({"owner":labels["herdr-cn.slot-owner"],"terminal":addr});
+    }
+    shells
+}
+
 // Remove a hidden seat and collapse its split. Do not alter the saved tree:
 // an offline role can come back to that exact position.
 pub(super) fn filtered(node: &Value, exclude: &impl Fn(&str) -> bool) -> Option<Value> {
@@ -88,10 +132,10 @@ fn contains(node: &Value, id: &str) -> bool {
 }
 
 pub(super) fn project_shells(snapshot: &mut Value, shells: Value) {
-    let mut roles = snapshot["conversations"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut roles = match snapshot["conversations"].take() {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
     let layout: Vec<_> = snapshot["team"]["layout"]
         .as_array()
         .into_iter()
@@ -200,10 +244,7 @@ impl AppWindow {
     }
     pub(super) fn seat_snapshot(&self, pane: &str) -> Result<Value, String> {
         let p = self.seat_props(pane).ok_or(CHANGED)?;
-        crate::cn::call(
-            json!({"op":"team_snapshot","space":p["space"],"project":p["project"],"id":p["team"],"size":1}),
-            false,
-        )
+        crate::cn::team_overview(p)
     }
     // An explicit shell open can return before the subscription delivers the
     // new terminal. Read back only this team's local slots, never relaunch.
@@ -239,25 +280,7 @@ impl AppWindow {
         }
     }
     pub(super) fn team_shells(&self, props: &Value) -> Value {
-        let mut shells = json!({});
-        if props["page"] != "team" {
-            return shells;
-        }
-        for (addr, rec) in &self.live {
-            if !is_local_terminal(addr) || !local_shell(rec, props, &self.core.hello["core"]["id"])
-            {
-                continue;
-            }
-            let labels = &rec["labels"];
-            let id = labels["herdr-cn.slot"].as_str().unwrap();
-            // Two records claiming a slot are ambiguous. Never pick by order.
-            if shells.get(id).is_some() {
-                shells[id] = Value::Null;
-                continue;
-            }
-            shells[id] = json!({"owner":labels["herdr-cn.slot-owner"],"terminal":addr});
-        }
-        shells
+        shell_map(self.live.iter().map(|(a,r)| (a.as_str(), r)), props, &self.core.hello["core"]["id"])
     }
     pub(in crate::window) fn prepare_team_split(
         &self,
@@ -359,7 +382,7 @@ impl AppWindow {
             return Err(CHANGED.into());
         }
         if !route.member.starts_with("@shell-") {
-            self.open_overlay(mods::new_overlay_id(),json!({"mod":"herdr-cn","kind":"dialog","frame":"none","modal":true,"width":420,
+            self.open_overlay(mods::new_overlay_id(),json!({"mod":crate::cn::team_mod::NAME,"kind":"dialog","frame":"none","modal":true,"width":420,
                 "props":{"page":"role-action","action":"close","space":team["space"],"project":team["project"],
                   "team":team["id"],"member":route.member,"owner":route.owner}}),window,cx);
             return Ok(());
@@ -534,6 +557,29 @@ impl AppWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_index_matches_individual_reads_and_rejects_cross_core_or_duplicate_slots() {
+        let shell = |team:&str,core:&str| json!({"state":"live","labels":{
+            "herdr-cn.slot-team":team,"herdr-cn.slot-core":core,
+            "herdr-cn.slot":"dev","herdr-cn.slot-owner":"owner"}});
+        let live = std::collections::HashMap::from([
+            ("t1".to_string(),shell("a","c")),("t2".into(),shell("b","c")),
+            ("t3".into(),shell("a","c")),("t4".into(),shell("b","old")),
+            ("host/t5".into(),shell("b","c")),("t6".into(),json!({"state":"live"}))]);
+        let index = ShellIndex::new(&live);
+        let core = json!("c");
+        for id in ["a","b","empty"] {
+            let props = json!({"page":"team","team":id});
+            let projected = index.for_team(&props,&core);
+            assert_eq!(projected,shell_map(live.iter().map(|(a,v)|(a.as_str(),v)),&props,&core));
+            match id {
+                "a" => assert_eq!(projected,json!({"dev":null})),
+                "b" => assert_eq!(projected["dev"]["terminal"],"t2"),
+                _ => assert_eq!(projected,json!({})),
+            }
+        }
+    }
 
     #[test]
     fn hidden_roles_and_shell_changes_preserve_surviving_ratios() {

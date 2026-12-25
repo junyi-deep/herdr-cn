@@ -13,7 +13,7 @@ fn team_mode_window_interaction(cx: &mut gpui::TestAppContext) {
     }
     let (view, cx) = open_window(
         cx,
-        "herdr-cn",
+        crate::cn::team_mod::NAME,
         r#"import {View,div} from "gpui-kit"; export default class Team extends View {render(){return div();}}"#,
         json!({"id":"test","type":"row","children":[]}),
     );
@@ -58,8 +58,8 @@ fn team_mode_window_interaction(cx: &mut gpui::TestAppContext) {
         "herdr-cn.slot-core":"c","herdr-cn.slot":key,"herdr-cn.slot-owner":key}});
     *live.lock().unwrap() = json!([rec]);
     let review = |action: &str, confirmed: bool| {
-        mods::Request::TeamMode(json!({
-        "op":"team_mode_apply","expected":cn::team_mode().unwrap(),"action":action,"confirmed":confirmed}))
+        mods::Request::Cn(mods::WindowAction::TeamMode(json!({
+        "op":"team_mode_apply","expected":cn::team_mode().unwrap(),"action":action,"confirmed":confirmed})))
     };
     view.update_in(cx, |this, window, cx| {
         this.core = core;
@@ -79,7 +79,7 @@ fn team_mode_window_interaction(cx: &mut gpui::TestAppContext) {
             .open_mod_tab(
                 &json!({"space":"s","props":{"page":"team","space":"s","project":root,"team":id}}),
                 "Demo",
-                "herdr-cn".into(),
+                crate::cn::team_mod::NAME.into(),
                 true,
             )
             .unwrap();
@@ -106,7 +106,7 @@ fn team_mode_window_interaction(cx: &mut gpui::TestAppContext) {
             .is_some()
         );
         assert!(
-            this.run_as("mod.open", json!({"name":"herdr-cn"}), true, window, cx)
+            this.run_as("mod.open", json!({"name":crate::cn::team_mod::NAME}), true, window, cx)
                 .get("error")
                 .is_some()
         );

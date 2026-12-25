@@ -1,3 +1,4 @@
+import { teamAssets } from "./identity.js";
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { pickFiles, pickFolder } from "herdr";
@@ -41,7 +42,7 @@ export function button(t, id, name, click, kind = "", glyph, tip = name, iconCol
       cx.notify();
     })
     .when(agent, el => el.child(image("icons/"+glyph+".svg").size(16).flex_none()))
-    .when(glyph && !agent, el => el.child(svg((local ? "mods/herdr-cn/" : "mods/workspace-chrome/") + glyph + ".svg")
+    .when(glyph && !agent, el => el.child(svg((local ? teamAssets : "mods/workspace-chrome/") + glyph + ".svg")
       .size(15).flex_none().when(!!iconColor, icon => icon.text_color(iconColor))))
     .when(!iconOnly, el => el.child(div().min_w(0).when(kind==="option",s=>s.whitespace_normal().flex_1())
       .when(wrap,s=>s.whitespace_normal().line_height("18px"))
@@ -124,3 +125,11 @@ export const pathField = (view, t, id, group, key, name, hint) => {
       cx.notify();
     }), "icon", file ? "file-text" : "folder", prompt + " · " + name).mt(24));
 };
+
+// Share geometry and focus cues between template search and the team name editor.
+export function templateField(t,input,prompt,naming=false) {
+  return h_flex().w_full().min_w(0).h(46).flex_none().pl(12).pr(naming?7:12).items_center().gap(8).rounded(12).bg(t.surface)
+    .border_1().border_color(input.active ? t.accent : t.input)
+    .when(!naming,el=>el.child(svg("mods/workspace-chrome/search.svg").size(16).flex_none().text_color(t.muted)))
+    .child(Input.new(input.ref).flex_1().h(36).min_w(0).text_size(14).text_color(t.foreground).accessibility_label(prompt));
+}

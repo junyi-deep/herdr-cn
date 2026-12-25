@@ -2,7 +2,7 @@
 
 默认目录是 `~/.config/herdr-cn`，开发测试用 `HERDR_CN_HOME` 选择独立目录。随包 Core 固定版本，仅连接本地的产品专属会话。下面保留上游扩展 API 参考，其中全局 Core 选择、单独升级 Core、远程主机和 WSL 配置不用于此产品。
 
-- 在 `main` 布局打开 `herdr-cn` 面板，或运行 `herdr-app do mod.open:herdr-cn`。
+- 在 `main` 布局打开 `herdr-team` 面板，或运行 `herdr-app do mod.open:herdr-team`。
 - Mod 可通过 `import { cn } from "herdr"` 读取 `cn({op:"revision"})` 和 `cn({op:"snapshot"})`。渲染期间只读取快照。写操作在交互回调提交，并为同一操作复用 `operation_id`。
 - 任务回报使用消息附带的 `herdr-cn-report` 命令。不要直接编辑 mission 数据库、代替用户批准、复用他人的消息编号或自动重放不确定的投递。
 - 个人扩展可通过 `herdr-app import-mod <目录> [名称]` 导入。导入前审查其代码和依赖。

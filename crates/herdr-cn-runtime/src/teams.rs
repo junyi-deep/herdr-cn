@@ -144,85 +144,6 @@ fn delete(db: &Connection, m: &Mission, req: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn read(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {
-    let mut out = json!({"crews":templates(db)?,"diagnostic":diagnostic});
-    match required(req, "op")? {
-        "templates" => return Ok(out),
-        "teams" => {
-            out["teams"] = json!(list(
-                db,
-                "SELECT id,json_extract(doc,'$.goal'),json_extract(doc,'$.project'),created
-                   FROM missions WHERE json_extract(doc,'$.space')=?1 AND state='paused'
-                   AND id NOT IN (SELECT mission FROM suspended_teams)
-                   AND (?2='' OR json_extract(doc,'$.project')=?2) ORDER BY rowid DESC",
-                params![required(req, "space")?, field(req, "project")],
-                |r| Ok(
-                    json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,
-                    "space":req["space"],"project":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?})
-                )
-            )?);
-            return Ok(out);
-        }
-        _ => {}
-    }
-    let m = scoped(db, req)?;
-    out["team"] = json!({"id":m.id,"name":m.goal,"space":m.space,"project":m.project,
-        "permission":m.permission,"crew":m.crew,"layout":m.team_layout,"tab_names":m.tab_names,"created":m.created});
-    out["conversations"] = json!(list(db,
-        "SELECT s.member,s.status,s.owner,json_extract(s.target,'$.terminal'),json_extract(s.target,'$.session'),q.error,s.checked,
-                COALESCE(json_extract(s.target,'$.permission'),'inherit'),
-                COALESCE(json_extract(s.target,'$.source.mode'),'')
-           FROM sessions s JOIN messages q ON s.owner=q.owner AND q.kind='initialize'
-          WHERE s.mission=? AND s.task=? AND s.status!='retired' ORDER BY s.rowid",
-        params![m.id,TEAM_NOTE], |r| {
-            let status:String = r.get(1)?;
-            let ready = crate::team_lifecycle::ready(&status);
-            // Never mount a saved terminal number until the route has been checked
-            // against the current Core, including after an application restart.
-            let checked = r.get::<_,i64>(6)? > 0;
-            let needs_new=crate::team_lifecycle::stopped(&status)
-                && !r.get::<_,String>(3)?.is_empty()
-                && r.get::<_,String>(4)?.is_empty() && r.get::<_,String>(8)?!="resume";
-            Ok(json!({"member":r.get::<_,String>(0)?,"owner":r.get::<_,String>(2)?,
-                "permission":r.get::<_,String>(7)?,
-                "terminal":if ready && checked {r.get::<_,String>(3)?} else {String::new()},
-                "session":r.get::<_,String>(4)?,"error":r.get::<_,String>(5)?,
-                "status":if ready && !checked {"initializing"} else {crate::team_lifecycle::display(&status)},
-                "closed": status=="closed","needs_new":needs_new,
-                "retryable":crate::team_lifecycle::stopped(&status)}))
-        })?);
-    let limit = req["size"].as_i64().unwrap_or(50).clamp(1, 200);
-    let offset = req["page"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(0)
-        .saturating_mul(limit);
-    let mut feed = list(db,"SELECT * FROM messages WHERE mission=? AND kind NOT IN ('initialize','received','processed')
-        ORDER BY seq DESC LIMIT ? OFFSET ?",params![m.id,limit+1,offset],message_row)?;
-    out["more"] = json!(feed.len() as i64 > limit);
-    feed.truncate(limit as usize);
-    for entry in &mut feed {
-        if entry["state"] == "written" {
-            // Keep the diagnostic for a later manual check, not a live turn.
-            entry["error"] = json!("");
-        }
-        // An actual report reply is always a UUID. A group key only joins the
-        // outgoing copies for display, never their delivery or acknowledgement.
-        if entry["sender"] == "user"
-            && matches!(field(entry, "kind"), "message" | "native")
-            && let Some((kind, key)) = field(entry, "reply_to").split_once(':')
-            && matches!(kind, "broadcast" | "multi")
-        {
-            let (key, broadcast) = (json!(key), kind == "broadcast");
-            entry["group"] = key;
-            entry["broadcast"] = json!(broadcast);
-        }
-    }
-    out["feed"] = Value::Array(feed);
-    crate::questions::snapshot(db, &m, &mut out)?;
-    Ok(out)
-}
-
 fn sources(req: &Value, members: &[Member]) -> Result<HashMap<String, SessionSource>> {
     let Some(value) = req.get("sources") else {
         return Ok(HashMap::new());
@@ -294,7 +215,7 @@ fn initialize_with_source(
         // check and all role inserts occur in the same SQLite transaction.
         if s.mode == SourceMode::Resume {
             ensure!(
-                !crate::native::reserved(db, &member.agent)?.contains(&s.id),
+                !crate::native::is_reserved(db, &member.agent, &s.id)?,
                 "会话正在使用，请选择分支 / Session in use. Choose a fork"
             );
         }
@@ -733,33 +654,75 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
     Ok(json!({"id":m.id}))
 }
 
-pub fn validate_route(db: &Connection, m: &Mission, t: &Target) -> Result<()> {
+fn validate_profile(m: &Mission, t: &Target) -> Result<()> {
     let mut expected = m.crew.member(&t.member.id)?.clone();
     if expected.cwd.is_empty() {
         expected.cwd = m.project.clone();
     }
-    ensure!(!m.space.is_empty() && !m.cancelled && m.tasks.is_empty()
-        && t.mission==m.id && t.member==expected && t.task==TEAM_NOTE && !t.bound
-        && t.permission==m.role_permission(&t.member.id)
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE owner=? AND mission=? AND task=? AND member=? AND status NOT IN ('retired','closing','stopping'))",
-            params![t.ownership,m.id,TEAM_NOTE,t.member.id],|r|r.get::<_,bool>(0))?,
-            "角色会话归属不符 / Invalid or stale team route");
+    ensure!(
+        !m.space.is_empty()
+            && !m.cancelled
+            && m.tasks.is_empty()
+            && t.mission == m.id
+            && t.member == expected
+            && t.task == TEAM_NOTE
+            && !t.bound
+            && t.permission == m.role_permission(&t.member.id),
+        "角色会话归属不符 / Invalid or stale team route"
+    );
     Ok(())
 }
 
-pub(crate) fn current(db: &Connection, m: &Mission, member: &str) -> Result<Target> {
-    let owner: String = db.query_row(
-        "SELECT owner FROM sessions WHERE mission=? AND member=? AND task=? AND status!='retired'",
-        params![m.id, member, TEAM_NOTE],
-        |r| r.get(0),
+// A target obtained before an external call needs a fresh ownership check.
+pub fn validate_route(db: &Connection, m: &Mission, t: &Target) -> Result<()> {
+    validate_profile(m, t)?;
+    let mut query = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE owner=? AND mission=? AND task=?
+         AND member=? AND status NOT IN ('retired','closing','stopping'))",
     )?;
-    let t = target(db, &owner)?;
+    let active: bool = query.query_row(
+        params![t.ownership, m.id, TEAM_NOTE, t.member.id],
+        |row| row.get(0),
+    )?;
+    ensure!(active, "角色会话归属不符 / Invalid or stale team route");
+    Ok(())
+}
+
+pub(crate) struct Role {
+    pub target: Target,
+    pub status: String,
+    pub checked: bool,
+}
+
+// Resolve the route and its status from the very same SQLite row. A role
+// replacement retires its previous owner. Never pick one of two live owners.
+pub(crate) fn role(db: &Connection, m: &Mission, member: &str) -> Result<Role> {
+    let mut stmt = db.prepare_cached(
+        "SELECT owner,target,status,checked>0 FROM sessions
+         WHERE mission=? AND member=? AND task=? AND status!='retired' LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![m.id, member, TEAM_NOTE])?;
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let t: Target = document(row, 1)?;
+    let status: String = row.get(2)?;
+    let checked = row.get(3)?;
     ensure!(
-        t.member.id == member && t.ownership == owner,
+        t.member.id == member
+            && t.ownership == row.get::<_, String>(0)?
+            && !matches!(status.as_str(), "closing" | "stopping")
+            && rows.next()?.is_none(),
         "角色会话已变更 / Role session changed"
     );
-    validate_route(db, m, &t)?;
-    Ok(t)
+    validate_profile(m, &t)?;
+    Ok(Role {
+        target: t,
+        status,
+        checked,
+    })
+}
+
+pub(crate) fn current(db: &Connection, m: &Mission, member: &str) -> Result<Target> {
+    Ok(role(db, m, member)?.target)
 }
 
 pub fn recipient(db: &Connection, m: &Mission, member: &str) -> Result<String> {
@@ -928,12 +891,18 @@ pub fn claim(
 ) -> Result<Option<Action>> {
     // Hooks can be waiting before the next Core status probe. Do not consume
     // a delivery attempt or write ordinary chat to that interactive prompt.
-    let blocked = serde_json::to_string(&waiting.iter().map(|p| p.owner()).collect::<Vec<_>>())?;
+    let blocked = if waiting.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(
+            &waiting.iter().map(|p| p.owner()).collect::<Vec<_>>(),
+        )?)
+    };
     // Drain unavailable recipients in one batch so a group that includes a
     // failed role still reaches the rest without an idle timer per recipient.
     for _ in 0..64 {
         let row = db
-            .query_row(
+            .prepare_cached(
                 "SELECT q.id,q.owner,q.kind,s.status FROM messages q
         JOIN missions m ON m.id=q.mission JOIN sessions s ON s.owner=q.owner
         WHERE q.state='pending' AND q.due<=? AND json_extract(m.doc,'$.space') IS NOT NULL
@@ -943,16 +912,15 @@ pub fn claim(
         AND NOT EXISTS (SELECT 1 FROM messages prev WHERE prev.owner=q.owner AND prev.seq<q.seq
             AND prev.state IN ('pending','delivering','written','uncertain'))
         ORDER BY q.seq LIMIT 1",
-                params![now(), blocked],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(params![now(), blocked.as_deref().unwrap_or("[]")], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
             .optional()?;
         let Some((key, owner, kind, status)) = row else {
             break;
@@ -1072,14 +1040,14 @@ fn update_live(db: &Connection, t: Target, receipt: &Receipt) -> Result<()> {
 pub fn probed(db: &Connection, t: &Target, result: &Result<Probe, String>) -> Result<()> {
     // Refresh an unchanged status once after a write's grace period. Ordinary
     // idle polls and long authorization waits still cause no periodic writes.
-    let (previous, checked): (String, bool) = db.query_row(
-        "SELECT status,checked>0 AND NOT EXISTS (
+    let (previous, checked): (String, bool) = db
+        .prepare_cached(
+            "SELECT status,checked>0 AND NOT EXISTS (
             SELECT 1 FROM messages q WHERE q.owner=s.owner AND q.state='written'
                 AND q.due>s.checked AND q.due<=?)
          FROM sessions s WHERE s.owner=?",
-        params![now(), t.ownership],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+        )?
+        .query_row(params![now(), t.ownership], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if matches!(
         previous.as_str(),
         "failed" | "retired" | "exited" | "offline" | "closed" | "closing" | "stopping"

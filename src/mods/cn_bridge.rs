@@ -1,22 +1,66 @@
 //! CN-specific host bindings. JS controls presentation. Only this boundary
 //! grants access to settings, workspace dialogs and the active team project.
 use super::{
-    Instance, LiveReads, Request, SNAPSHOT, bump_revision, checking, from_host, publish, reader,
-    record, request, shipped, team_attention, to_host,
+    Instance, LiveReads, SNAPSHOT, bump_revision, checking, from_host, publish_changed, reader,
+    record, shipped, team_attention, to_host,
 };
-use herdr_shell::{HostArguments, HostError, HostResult};
+use herdr_shell::{HostArguments, HostError, HostResult, HostValue};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 mod composer;
 mod workspace_move;
 
-const RUNTIME: &str = "herdr-cn";
+use crate::cn::team_mod::NAME as TEAM_MOD;
+const RUNTIME_REVISION: &str = "cn.runtime";
 const VIEWS: &str = "team_views";
 const PANES: &str = "team_panes";
 const FOLDERS: &str = "workspace_folders";
 const PICK_FOLDER: &str = "workspace_folder_pick";
 const DRAFT: &str = "layout_draft";
+
+/// The legacy name is now a command alias. Keep user edits in an ordinary,
+/// unprivileged clone, following the host's default mod upgrade convention.
+pub(super) fn keep_team_edit(mods: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let dir = mods.join(name);
+    if name == crate::cn::team_mod::LEGACY && dir.is_dir() {
+        let clone = super::available_name(mods, &format!("{name}-edited"), "", |_| false);
+        std::fs::rename(dir, mods.join(&clone))?;
+        super::edited_note(&clone);
+    }
+    Ok(())
+}
+
+/// Only typed, authorized requests leave this bridge for the window.
+/// Keep CN-specific command variants out of the upstream mod protocol.
+pub enum WindowAction {
+    TeamLayoutApplied {
+        space: String,
+        project: String,
+        team: String,
+    },
+    TeamMode(Value),
+    WorkspaceFolderPick {
+        space: String,
+        project: String,
+    },
+    WorkspaceMove {
+        overlay: String,
+        action: String,
+        destination: Value,
+    },
+    ReviewCategory {
+        category: Value,
+    },
+    CommitCategory {
+        overlay: String,
+        confirm_idle: bool,
+    },
+}
+
+fn request(action: WindowAction) {
+    super::request(super::Request::Cn(action));
+}
 
 // An overlay has its own props (and localStorage). Keep one private, single-use
 // reply per originating VM. shared.json would expose tab names to every mod.
@@ -51,29 +95,54 @@ impl Default for Projection {
 }
 
 pub fn cn_changed() {
-    bump_revision(RUNTIME);
+    bump_revision(RUNTIME_REVISION);
+}
+
+/// Move a changed projection into the live snapshot. Keep the original
+/// allocation on equal publications instead of cloning a whole JSON tree.
+fn update_projection(
+    key: &'static str,
+    value: Value,
+    field: fn(&mut Projection) -> &mut Value,
+) -> bool {
+    publish_changed(key, |s| {
+        let old = field(&mut s.cn);
+        if *old == value {
+            return false;
+        }
+        *old = value;
+        true
+    })
 }
 
 pub fn publish_team_views(v: Value) -> bool {
-    publish(VIEWS, |s| {
-        (std::mem::replace(&mut s.cn.views, v.clone()), v)
-    })
+    update_projection(VIEWS, v, |s| &mut s.views)
 }
 
 pub fn publish_team_panes(v: Value) -> bool {
-    publish(PANES, |s| {
-        (std::mem::replace(&mut s.cn.panes, v.clone()), v)
-    })
+    update_projection(PANES, v, |s| &mut s.panes)
 }
 
 pub fn publish_workspace_folders(v: Value) -> bool {
-    publish(FOLDERS, |s| {
-        (std::mem::replace(&mut s.cn.folders, v.clone()), v)
+    update_projection(FOLDERS, v, |s| &mut s.folders)
+}
+
+// Readers that reuse a search index must keep subscribing even on cache
+// hits. An opaque tuple avoids precision loss in JavaScript and does not
+// disclose any pane contents or historic directory names.
+fn navigation_revision(reads: &RefCell<LiveReads>) -> String {
+    super::REVISIONS.with_borrow(|versions| {
+        let mut reads = reads.borrow_mut();
+        let tuple = ["spaces", "panes", "terminals", VIEWS, FOLDERS].map(|key| {
+            reads.record(key, versions);
+            versions.get(key).copied().unwrap_or(0)
+        });
+        format!("{tuple:?}")
     })
 }
 
 pub(super) fn translator(inst: &Instance) -> Option<fn(&str) -> String> {
-    (inst.name != RUNTIME && (inst.name.starts_with("frame-") || shipped(&inst.name)))
+    (inst.name != TEAM_MOD && (inst.name.starts_with("frame-") || shipped(&inst.name)))
         .then_some(crate::cn::tr)
 }
 
@@ -94,19 +163,30 @@ pub(super) fn panes(
         }
         record(&reads, PANES);
         record(&reads, "panes"); // Program background changes.
-        SNAPSHOT.with_borrow(|snapshot| {
-            let mut panes = snapshot.cn.panes.clone();
-            for pane in panes.as_array_mut().into_iter().flatten() {
-                let id = pane["slot"].take();
-                let background = id
-                    .as_str()
-                    .and_then(|id| snapshot.program_backgrounds.get(id))
-                    .map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
-                pane["program_background"] = json!(background);
-            }
-            Ok(to_host(&panes))
-        })
+        SNAPSHOT.with_borrow(|s| Ok(header_panes(&s.cn.panes, &s.program_backgrounds)))
     }
+}
+
+// Preserve the full panes() contract for custom headers. Redact the private
+// slot in the outgoing value instead of cloning the JSON tree for every seat.
+fn header_panes(panes: &Value, colors: &HashMap<String, crate::vt::Rgb>) -> HostValue {
+    let mut result = to_host(panes);
+    if let HostValue::Array(rows) = &mut result {
+        for row in rows {
+            let HostValue::Object(fields) = row else {
+                continue;
+            };
+            let mut color = HostValue::Null;
+            if let Some((_, slot)) = fields.iter_mut().find(|(key, _)| key == "slot") {
+                if let Some(crate::vt::Rgb(r, g, b)) = slot.as_str().and_then(|id| colors.get(id)) {
+                    color = HostValue::Str(format!("#{r:02x}{g:02x}{b:02x}"));
+                }
+                *slot = HostValue::Null;
+            }
+            fields.push(("program_background".into(), color));
+        }
+    }
+    result
 }
 
 // Scope comes from the loaded instance, never from the JS request body.
@@ -135,7 +215,7 @@ impl Scope {
                 .then(|| inst.props[key].clone())
                 .filter(Value::is_object)
         };
-        let layout_editor = inst.name == RUNTIME && inst.props["page"] == "layout-edit";
+        let layout_editor = inst.name == TEAM_MOD && inst.props["page"] == "layout-edit";
         Self {
             movement: workspace_move::Scope::for_instance(inst),
             composer: composer::Draft::new(inst),
@@ -164,8 +244,8 @@ impl Scope {
                 ))
             })
             .flatten(),
-            team: inst.name == RUNTIME,
-            launch_dialog: (inst.name == RUNTIME
+            team: inst.name == TEAM_MOD,
+            launch_dialog: (inst.name == TEAM_MOD
                 && matches!(
                     inst.props["page"].as_str(),
                     Some("launch-args" | "team-batch")
@@ -181,7 +261,7 @@ impl Scope {
             create_origin: inst.props["space"]
                 .as_str()
                 .filter(|_| {
-                    inst.name == RUNTIME
+                    inst.name == TEAM_MOD
                         && inst.props["page"] == "create"
                         && inst.props["overlay"].is_null()
                 })
@@ -285,8 +365,6 @@ impl Scope {
         if !self.settings && op.starts_with("proxy.") {
             return Err("network settings are settings-frame only");
         }
-        let rearranges = op == "team_add"
-            && (req.get("layout").is_some() || req.get("expected_layout").is_some());
         let sources = req.get("sources").is_some();
         let workspace_default =
             req.get("workspace_choice").is_some() || op == "workspace_permission_reset";
@@ -312,11 +390,17 @@ impl Scope {
             }
         }
         if !self.team
-            && (rearranges
-                || sources
+            && (sources
                 || matches!(
                     op,
-                    "team_respond"
+                    "save_crew"
+                        | "delete_crew"
+                        | "copy_crew"
+                        | "team_chat"
+                        | "team_ack"
+                        | "team_add"
+                        | "team_create"
+                        | "team_respond"
                         | "team_answer"
                         | "team_edit"
                         | "team_permission"
@@ -401,7 +485,7 @@ impl Scope {
                     ));
                 }
                 bump_revision(DRAFT);
-                request(Request::Changed);
+                super::request(super::Request::Changed);
                 Ok(to_host(&Value::Null))
             }
             Some("layout_draft.take") if !self.layout_editor => {
@@ -445,7 +529,7 @@ impl Scope {
                 {
                     return Err(HostError::new("请确认操作 / Review this change"));
                 }
-                request(Request::TeamMode(
+                request(WindowAction::TeamMode(
                     json!({"op":"team_mode_apply","action":req["action"],
                     "expected":req["expected"],"confirmed":true}),
                 ));
@@ -458,7 +542,7 @@ impl Scope {
                 .category_menu
                 .clone()
                 .ok_or_else(|| HostError::new("invalid category"))?;
-            request(Request::ReviewCategory { category });
+            request(WindowAction::ReviewCategory { category });
             return Ok(to_host(&Value::Null));
         }
         if req["op"] == "category_commit" {
@@ -466,7 +550,7 @@ impl Scope {
                 .category_dialog
                 .clone()
                 .ok_or_else(|| HostError::new("invalid category dialog"))?;
-            request(Request::CommitCategory {
+            request(WindowAction::CommitCategory {
                 overlay,
                 confirm_idle: req["confirm_idle"] == true,
             });
@@ -481,7 +565,7 @@ impl Scope {
                 .folder_menu
                 .clone()
                 .ok_or_else(|| HostError::new("invalid workspace menu"))?;
-            request(Request::WorkspaceFolderPick { space, project });
+            request(WindowAction::WorkspaceFolderPick { space, project });
             return Ok(to_host(&Value::Null));
         }
         if req["op"]
@@ -494,15 +578,21 @@ impl Scope {
             record(reads, VIEWS);
             return Ok(SNAPSHOT.with_borrow(|s| to_host(&s.cn.views)));
         }
-        record(reads, RUNTIME);
+        record(reads, RUNTIME_REVISION);
         if req["op"] == "revision" && req["roles"] == true {
-            return Ok(to_host(&json!(team_attention::revision(reads))));
+            let roles = team_attention::revision(reads);
+            if self.reads_workspace_folders && req["navigation"] == true {
+                return Ok(to_host(
+                    &json!({"roles":roles,"navigation":navigation_revision(reads)}),
+                ));
+            }
+            return Ok(to_host(&json!(roles)));
         }
         let snapshot = req["op"] == "team_snapshot";
         let roles = snapshot || (req["op"] == "teams" && req["roles"] == true);
         // Applying an unchanged layout still needs to reset native dividers.
         // A rejected edit must leave those window-local sizes alone.
-        let applied = (req["op"] == "team_layout").then(|| Request::TeamLayoutApplied {
+        let applied = (req["op"] == "team_layout").then(|| WindowAction::TeamLayoutApplied {
             space: req["space"].as_str().unwrap_or_default().to_owned(),
             project: req["project"].as_str().unwrap_or_default().to_owned(),
             team: req["id"].as_str().unwrap_or_default().to_owned(),
@@ -583,362 +673,4 @@ pub(super) fn handler(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scope(name: &str, props: Value) -> Scope {
-        Scope::new(&Instance {
-            name: name.into(),
-            props,
-        })
-    }
-
-    #[test]
-    fn team_mode_only_settings_can_review_or_confirm() {
-        let apply = json!({"op":"team_mode_apply","action":"keep","expected":{}});
-        for name in ["sheet-side", "herdr-cn", "cn-search", "frame-palette"] {
-            let s = scope(name, json!({}));
-            assert!(s.authorize(&apply).is_err());
-            assert!(s.authorize(&json!({"op":"team_mode"})).is_err());
-            assert!(s.authorize(&json!({"op":"team_enabled"})).is_ok());
-        }
-        let settings = scope("frame-settings", json!({}));
-        assert!(settings.authorize(&apply).is_ok());
-        assert!(settings.invoke(apply, &RefCell::default()).is_err());
-    }
-    #[test]
-    fn category_actions_belong_to_different_sidebar_instances() {
-        let show = json!({"op":"category_review"});
-        let apply = json!({"op":"category_commit","confirm_idle":false});
-        let props = json!({"overlay":"modal","categoryDelete":{"name":"one"}});
-        let dialog = scope("sheet-side", props.clone());
-        let menu = scope(
-            "sheet-side",
-            json!({"overlay":"popup","menu":"category","category":{"id":"a"}}),
-        );
-        assert!(menu.authorize(&show).is_ok());
-        assert!(menu.authorize(&apply).is_err());
-        assert!(dialog.authorize(&show).is_err());
-        assert!(dialog.authorize(&apply).is_ok());
-        assert!(dialog.authorize(&json!({"op":"category_commit"})).is_err());
-        for invalid in [
-            scope("clone", props),
-            scope("sheet-side", json!({"categoryDelete":{}})),
-            scope(
-                "sheet-side",
-                json!({"overlay":"popup","menu":"category","category":{"id":""}}),
-            ),
-        ] {
-            assert!(invalid.authorize(&show).is_err());
-            assert!(invalid.authorize(&apply).is_err());
-        }
-    }
-
-    #[test]
-    fn workspace_folder_picker_only_accepts_the_exact_local_menu() {
-        let props =
-            json!({"overlay":"menu","menu":"space","machine":null,"space":"a","project":"/a"});
-        let panel = scope("sheet-side", props.clone());
-        let req = json!({"op":PICK_FOLDER,"space":"a","project":"/a"});
-        let before=SNAPSHOT.with_borrow_mut(|s|std::mem::replace(&mut s.spaces,
-            json!([{"id":"a","folder":"/a","machine":null},{"id":"b","folder":"/a","machine":null}])));
-        assert!(panel.authorize(&req).is_ok());
-        for (key, value) in [("space", "b"), ("project", "/b"), ("folder", "/picked")] {
-            let mut changed = req.clone();
-            changed[key] = json!(value);
-            assert!(panel.authorize(&changed).is_err());
-        }
-        let other = scope("other", props);
-        assert!(other.authorize(&req).is_err());
-        assert!(other.authorize(&json!({"op":FOLDERS})).is_err());
-        let search = scope("cn-search", json!({"overlay":"popup"}));
-        assert!(search.authorize(&json!({"op":FOLDERS})).is_ok());
-        assert!(search.authorize(&req).is_err());
-        assert!(
-            scope("cn-search", Value::Null)
-                .authorize(&json!({"op":FOLDERS}))
-                .is_err()
-        );
-        assert!(
-            scope("clone", json!({"overlay":"popup","name":"cn-search"}))
-                .authorize(&json!({"op":FOLDERS}))
-                .is_err()
-        );
-        assert!(scope("sheet-side", Value::Null).authorize(&req).is_err());
-        for spaces in [
-            json!([]),
-            json!([{"id":"a","folder":"/changed"}]),
-            json!([{"id":"a","folder":"/a","machine":"remote"}]),
-        ] {
-            SNAPSHOT.with_borrow_mut(|s| s.spaces = spaces);
-            assert!(panel.authorize(&req).is_err());
-        }
-        SNAPSHOT.with_borrow_mut(|s| s.spaces = before);
-    }
-
-    #[test]
-    fn drafts_return_once_to_the_opening_instance_and_expire_with_it() {
-        let reads = RefCell::new(LiveReads::default());
-        let call = |s: &Scope, req| s.invoke(req, &reads).map(|value| from_host(&value));
-        let begin = |s: &Scope| call(s, json!({"op":"layout_draft.begin"})).unwrap();
-        let take = |s: &Scope, token: &Value| {
-            call(s, json!({"op":"layout_draft.take","token":token})).unwrap()
-        };
-        let editor = |token: &Value| {
-            scope(
-                RUNTIME,
-                json!({"page":"layout-edit","draft":{"token":token},"overlay":"o1"}),
-            )
-        };
-        let parent = scope(RUNTIME, json!({"page":"templates"}));
-        let other = scope(RUNTIME, json!({"page":"templates"}));
-        let old = begin(&parent);
-        let token = begin(&parent);
-        let second = begin(&other);
-        let reply =
-            json!({"op":"layout_draft.apply","tree":["a"],"names":["私有页名"],"token":second});
-        let popup = editor(&token);
-        let fake = scope(
-            "other",
-            json!({"page":"layout-edit","draft":{"token":token},"overlay":"o1"}),
-        );
-        assert!(call(&fake, reply.clone()).is_err());
-        assert!(call(&parent, reply.clone()).is_err());
-        assert!(call(&editor(&old), reply.clone()).is_err());
-        assert!(take(&parent, &token).is_null());
-        call(&popup, reply.clone()).unwrap();
-        assert!(super::super::REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r)));
-        assert!(call(&popup, reply.clone()).is_err());
-        assert!(take(&other, &token).is_null());
-        assert!(take(&other, &second).is_null());
-        assert!(take(&parent, &old).is_null());
-        assert_eq!(
-            take(&parent, &token),
-            json!({"tree":["a"],"names":["私有页名"]})
-        );
-        assert!(take(&parent, &token).is_null());
-        assert!(call(&popup, reply.clone()).is_err());
-        drop(other);
-        assert!(call(&editor(&second), reply).is_err());
-    }
-
-    #[test]
-    fn launch_options_require_the_original_dialog_and_active_team_pane() {
-        let views = SNAPSHOT.with_borrow(|s| s.cn.views.clone());
-        publish_team_views(
-            json!([{"page":"team","id":"a","active":true,"space":"s","project":"/p","pane":"p1"}]),
-        );
-        let req = json!({"op":"team_launch_args","id":"a","space":"s","project":"/p"});
-        let dialog = json!({"page":"launch-args","overlay":"popup","team":"a","space":"s","project":"/p","pane":"p1"});
-        let editor = scope("herdr-cn", dialog.clone());
-        let batch =
-            json!({"op":"team_batch","action":"offline","id":"a","space":"s","project":"/p"});
-        let batch_dialog = scope(
-            "herdr-cn",
-            json!({"page":"team-batch","action":"offline","overlay":"popup","team":"a","space":"s","project":"/p","pane":"p1"}),
-        );
-        assert!(batch_dialog.authorize(&batch).is_ok());
-        assert!(editor.authorize(&batch).is_err());
-        assert!(batch_dialog.authorize(&req).is_err());
-        let mut other = batch.clone();
-        other["action"] = json!("online");
-        assert!(batch_dialog.authorize(&other).is_err());
-        assert!(editor.authorize(&req).is_ok());
-        assert!(scope("clone", dialog.clone()).authorize(&req).is_err());
-        assert!(scope("herdr-cn", Value::Null).authorize(&req).is_err());
-        for key in ["id", "space", "project"] {
-            let mut stale = req.clone();
-            stale[key] = json!("different");
-            assert!(editor.authorize(&stale).is_err());
-        }
-        assert!(
-            editor
-                .authorize(&json!({"op":"team_create","launch_args":[]}))
-                .is_err()
-        );
-        publish_team_views(
-            json!([{"page":"team","id":"a","active":true,"space":"s","project":"/p","pane":"p2"}]),
-        );
-        assert!(editor.authorize(&req).is_err());
-        assert!(batch_dialog.authorize(&batch).is_err());
-        publish_team_views(views);
-    }
-
-    #[test]
-    fn authority_comes_from_the_instance_not_the_request() {
-        let panel = scope("herdr-cn", Value::Null);
-        let settings = scope("frame-settings", Value::Null);
-        let other = scope("clone", json!({"name":"herdr-cn","overlay":"x"}));
-        for op in ["proxy.get", "proxy.set", "proxy.test"] {
-            let req = json!({"op":op,"name":"frame-settings"});
-            assert!(settings.authorize(&req).is_ok());
-            assert!(panel.authorize(&req).is_err());
-            assert!(other.authorize(&req).is_err());
-        }
-        for req in [
-            json!({"op":"team_add","layout":[]}),
-            json!({"op":"team_add","expected_layout":[]}),
-            json!({"op":"team_create","permission":"full"}),
-            json!({"op":"team_create","confirm_full":true}),
-            json!({"op":"team_layout"}),
-            json!({"op":"team_respond"}),
-            json!({"op":"team_answer"}),
-            json!({"op":"team_permission"}),
-            json!({"op":"team_shell"}),
-        ] {
-            assert!(panel.authorize(&req).is_ok());
-            assert!(settings.authorize(&req).is_err());
-            assert!(other.authorize(&req).is_err());
-        }
-        assert!(other.authorize(&json!({"op":"teams","roles":true})).is_ok());
-    }
-
-    #[test]
-    fn workspace_confirmations_bind_action_identity_and_old_name() {
-        let team = json!({"space":"s","project":"/p","id":"a","name":"old"});
-        let rename = scope("sheet-side", json!({"overlay":"x","renameTeam":team}));
-        let delete = scope("sheet-side", json!({"overlay":"x","deleteTeam":team}));
-        let mut req = json!({"space":"s","project":"/p","id":"a","op":"team_delete"});
-        assert!(delete.authorize(&req).is_ok());
-        assert!(rename.authorize(&req).is_err());
-        req["release"] = json!({"name":"other"});
-        assert!(delete.authorize(&req).is_err());
-        req["release"]["name"] = json!("old");
-        assert!(delete.authorize(&req).is_ok());
-        assert!(rename.authorize(&req).is_err());
-        req.as_object_mut().unwrap().remove("release");
-        assert!(
-            scope("sheet-side", json!({"deleteTeam":team}))
-                .authorize(&req)
-                .is_err()
-        );
-        for key in ["space", "project", "id"] {
-            let mut wrong = req.clone();
-            wrong[key] = json!("other");
-            assert!(delete.authorize(&wrong).is_err());
-        }
-        req["op"] = json!("team_rename");
-        req["expected_name"] = json!("stale");
-        assert!(rename.authorize(&req).is_err());
-        req["expected_name"] = json!("old");
-        assert!(rename.authorize(&req).is_ok());
-        assert!(delete.authorize(&req).is_err());
-    }
-
-    #[test]
-    fn creation_binds_the_active_form_and_the_selected_local_workspace_by_id() {
-        let panel = scope(
-            "herdr-cn",
-            json!({"page":"create","space":"a","project":"/a"}),
-        );
-        let stale = scope(
-            "herdr-cn",
-            json!({"page":"create","space":"b","project":"/b"}),
-        );
-        let moved = scope(
-            "herdr-cn",
-            json!({"page":"create","space":"a","project":"/moved"}),
-        );
-        let team = scope(
-            "herdr-cn",
-            json!({"page":"team","space":"a","project":"/a"}),
-        );
-        let (views, spaces) = SNAPSHOT.with_borrow_mut(|s| {
-            (
-                std::mem::replace(
-                    &mut s.cn.views,
-                    json!([
-                        {"active":true,"space":"a","pane":"p1","project":"/a","page":"create"},
-                        {"active":false,"space":"b","pane":"p2","project":"/b","page":"create"}
-                    ]),
-                ),
-                std::mem::replace(
-                    &mut s.spaces,
-                    json!([
-                        {"id":"a","name":"same","active":true,"folder":"/a"},
-                        {"id":"b","name":"same","active":false,"folder":"/b"},
-                        {"id":"c","name":"same","active":false,"folder":""},
-                        {"id":"remote","machine":"other","folder":"/b"}
-                    ]),
-                ),
-            )
-        });
-        for op in ["team_sources", "team_create", "workspace_permission_reset"] {
-            let req = json!({"op":op,"space":"b","project":"/b","origin":"p1"});
-            assert!(panel.authorize(&req).is_ok());
-            assert!(stale.authorize(&req).is_err());
-            assert!(moved.authorize(&req).is_err());
-            assert!(team.authorize(&req).is_err());
-            for (key, value) in [
-                ("space", "remote"),
-                ("space", "gone"),
-                ("space", "a"),
-                ("project", "/a"),
-                ("project", ""),
-                ("origin", "p2"),
-            ] {
-                let mut wrong = req.clone();
-                wrong[key] = json!(value);
-                assert!(panel.authorize(&wrong).is_err(), "{key} = {value}");
-            }
-            let mut manual = req;
-            manual["space"] = json!("c");
-            assert!(panel.authorize(&manual).is_ok());
-            manual.as_object_mut().unwrap().remove("origin");
-            assert!(panel.authorize(&manual).is_err());
-        }
-        SNAPSHOT.with_borrow_mut(|s| {
-            s.cn.views = views;
-            s.spaces = spaces;
-        });
-    }
-
-    #[test]
-    fn workspace_consent_requires_the_active_team_and_is_never_a_retry_grant() {
-        let panel = scope("herdr-cn", json!({"docked":true}));
-        let other = scope("clone", Value::Null);
-        let old = SNAPSHOT.with_borrow(|s| s.cn.views.clone());
-        publish_team_views(
-            json!([{"active":true,"page":"team","id":"a","space":"s","project":"/p"}]),
-        );
-        for op in ["team_add", "workspace_permission_reset"] {
-            let mut req =
-                json!({"op":op,"id":"a","space":"s","project":"/p","workspace_choice":"rev"});
-            assert!(panel.authorize(&req).is_ok());
-            assert!(other.authorize(&req).is_err());
-            req["id"] = json!("b");
-            assert!(panel.authorize(&req).is_err());
-        }
-        for op in ["team_create", "team_retry", "team_permission"] {
-            assert!(panel.authorize(&json!({"op":op,"id":"a","space":"s","project":"/p","workspace_choice":"rev"})).is_err());
-        }
-        publish_team_views(old);
-    }
-
-    #[test]
-    fn native_sources_follow_the_active_project_even_after_tab_switch() {
-        let panel = scope("herdr-cn", Value::Null);
-        let other = scope("sheet-side", Value::Null);
-        let initial = SNAPSHOT.with_borrow(|s| s.cn.views.clone());
-        publish_team_views(json!([{"active":true,"space":"s","project":"/p","page":"team"}]));
-        let req = json!({"op":"team_sources","space":"s","project":"/p"});
-        let add = json!({"op":"team_add","space":"s","project":"/p","sources":[]});
-        assert!(panel.authorize(&req).is_ok());
-        assert!(panel.authorize(&add).is_ok());
-        assert!(other.authorize(&req).is_err());
-        assert!(other.authorize(&add).is_err());
-        for views in [
-            json!([{"active":false,"space":"s","project":"/p","page":"team"}]),
-            json!([{"active":true,"space":"s","project":"/other","page":"team"}]),
-            json!([{"active":true,"space":"z","project":"/p","page":"team"}]),
-            json!([{"active":true,"space":"s","project":"","page":"team"}]),
-        ] {
-            publish_team_views(views);
-            assert!(panel.authorize(&req).is_err());
-            assert!(panel.authorize(&add).is_err());
-        }
-        publish_team_views(json!([{"active":true,"space":"s","project":"","page":"create"}]));
-        assert!(panel.authorize(&req).is_ok());
-        publish_team_views(initial);
-    }
-}
+mod tests;

@@ -21,7 +21,7 @@ function reviewTeam(t,team,key,folder) {
       .child(reviewPair(team.name,shells,t))
       .when(team.project!==folder,el=>el.child(reviewLine(team.project,t.muted).flex_none().text_size(12))))
     .children(team.roles.map(({member,status},index)=>{
-      const label = status==="closed" ? reviewText("Closed") : status==="busy" ? reviewText("Working") : roleLabel(status);
+      const label = status==="closed" ? reviewText("Closed") : status==="busy" ? reviewText("Working") : roleLabel(status,reviewText);
       const warning = !deletableRole(status) || status==="unreported";
       return reviewEntry(t,"role-"+key+"-"+index,"@"+member+" · "+label).text_size(12)
         .child(reviewPair("@"+member,label,t,warning?t.blocked:t.muted));

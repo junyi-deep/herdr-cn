@@ -77,7 +77,11 @@ pub(super) fn submit(
             member != "*" && seen.insert(member),
             "请明确选择角色 / Choose specific roles"
         );
-        let t = teams::current(db, m, member)?;
+        let teams::Role {
+            target: t,
+            status,
+            checked,
+        } = teams::role(db, m, member)?;
         ensure!(
             reviewed["member"] == *member
                 && reviewed["owner"] == t.ownership
@@ -86,13 +90,8 @@ pub(super) fn submit(
                 && matches!(t.member.agent.as_str(), "claude" | "codex"),
             "角色会话已变更，请重新选择 / Role session changed"
         );
-        let status: String = db.query_row(
-            "SELECT status FROM sessions WHERE owner=? AND checked>0",
-            [&t.ownership],
-            |r| r.get(0),
-        )?;
         ensure!(
-            team_lifecycle::ready(&status),
+            checked && team_lifecycle::ready(&status),
             "请等待角色上线 / Wait for the role to connect"
         );
         if command {

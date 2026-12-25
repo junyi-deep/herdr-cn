@@ -94,11 +94,7 @@ export class AgentList {
     if (persist) cx.timer.every(30000, cx => { if (window()?.visible && (this.hasRoles || agents().length)) cx.notify(); });
   }
 
-  source() {
-    const list = withTeamAgents(agents(), spaces(), groupedBySpace());
-    this.hasRoles = list.some(a => a.role);
-    return list;
-  }
+  source() { return withTeamAgents(this, agents(), spaces(), groupedBySpace()); }
 
   restorePins(all) {
     const stored = localStorage.getItem("agents.pendingPins");
@@ -205,6 +201,7 @@ export class AgentList {
     const title = full ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
+      .role("button").tab_index(0).accessibility_label(title).focus(s => s.bg(t.selected))
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
       .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
@@ -229,6 +226,7 @@ export class AgentList {
         .when(folded, btn => btn.child(String(members.length)))))
       .when(this.hovered === a.address, el => el.child(
         div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
+          .role("button").tab_index(0).accessibility_label(a.pinned ? "Unpin" : "Pin to the top").focus(s => s.bg(t.selected))
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip(a.pinned ? "Unpin" : "Pin to the top")
           .on_click((_e, cx) => {
@@ -300,12 +298,13 @@ export class AgentList {
     setAgentOrder(native.map(agent => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => a.role ? roleRow(t, a, true) : h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+      .role("button").tab_index(0).accessibility_label(`${a.space_name} · ${a.tab_name}`).focus(s => s.bg(t.selected))
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 
-    const titles = labelsFor(native);
+    const titles = native.length ? labelsFor(native) : new Map();
     const shown = focused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     for (const item of groupRoleRows(rest, urgency)) {
@@ -316,6 +315,8 @@ export class AgentList {
       else groups.push({ id, label: byPriority ? sections[section] : agent.space_name, members: [item], state: byPriority ? section : null });
     }
     this.foldAll = agentFolder(this, groups, helpers, helperChoices, saveHelperChoices);
+    const choices = native.length && helperChoices(), defaultFolded = native.length && layoutOptions().helpers === "folded";
+    const ageFor = a => age(now - this.changed[a.address].at);
     return groups.flatMap(({ id, label, members, state }) => {
       const idle = state === "idle";
       const open = idle ? this.idleOpen || (this.autoIdle && members.some(m=>m.agent.role)) : !this.folded.has(id);
@@ -336,14 +337,12 @@ export class AgentList {
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      const choices = helperChoices();
-      const ageFor = a => age(now - this.changed[a.address].at);
       return [header, ...(open ? members.flatMap(({ agent: a }) => {
         if (a.role) return teamRows(t, a, this.folded, ageFor, byPriority);
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
-        const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
+        const folded = (choices[a.address] ?? defaultFolded) && !forced;
         return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];

@@ -1,7 +1,7 @@
 import {View,div,svg} from "gpui-kit";
 import {h_flex,v_flex,Input,InputState} from "gpui-base";
 import {cn,checking,spaces,panes,terminals,theme,settings,props,run,closeOverlay} from "herdr";
-import {build,search} from "./model.js";
+import { SearchProjection } from "./projection.js";
 
 const zh = {all:"全部",space:"工作区",team:"小队",role:"角色",session:"会话"};
 const en = {all:"All",space:"Workspaces",team:"Teams",role:"Roles",session:"Sessions"};
@@ -9,8 +9,6 @@ const icons = {space:"folder",team:"team",role:"monitor",session:"terminal"};
 const glyph = (name,size,color)=>svg("mods/workspace-chrome/"+name+".svg").size(size).flex_none().text_color(color);
 const rowHeight = 50;
 const nav = ["up","down","pageup","pagedown","escape"];
-const belongs = (row,filter)=>filter==="all" || row.kind===filter ||
-  (filter==="session" && row.kind==="role" && row.args.props.team_target!=="feed");
 function button(t,id,label,action) {
   return h_flex().id(id).role("button").tab_index(0).accessibility_label(label).tooltip(label)
     .rounded(7).items_center().min_w(0).cursor_pointer().hover(s=>s.bg(t.hover))
@@ -22,6 +20,7 @@ export default class Jump extends View {
   init(_props,cx) {
     this.en=cn({op:"preferences"}).locale==="en";
     this.tabs=this.en?en:zh;
+    this.index=new SearchProjection({cn,checking,spaces,panes,terminals,props},this.en);
     this.hint=this.en?"Search by name, folder or session":"搜索名称、目录或会话";
     this.stale=this.en?"Target changed. Select again.":"目标已变化，请重新选择";
     this.filter="all";
@@ -44,45 +43,18 @@ export default class Jump extends View {
     cx.notify();
   }
 
-  snapshot(force=false) {
-    const work=spaces();
-    const enabled=checking() || cn({op:"team_enabled"})?.enabled!==false;
-    const rev=cn({op:"revision",roles:true});
-    const ids=JSON.stringify(work.map(w=>[w.machine,w.id,w.folder]));
-    if (force || !this.cache || rev!==this.cache.rev || ids!==this.cache.ids || enabled!==this.cache.enabled) {
-      const teams=[];
-      let failed=false, needsHistory=false;
-      for (const w of enabled ? work : []) {
-        if (w.machine) continue;
-        try {
-          const data=cn({op:"teams",space:w.id,roles:true});
-          for (const team of data.teams) {
-            if (team.space!==w.id) continue;
-            if (w.folder && w.folder!==team.project) needsHistory=true;
-            teams.push(team);
-          }
-        } catch { failed=true; }
-      }
-      this.cache={teams,failed,rev,ids,needsHistory,enabled};
-    }
-    // Only this popup may ask the host about previous workspace roots.
-    // Standalone mod checks and docked copies use current roots only.
-    const history=this.cache.needsHistory && typeof props().overlay==="string"
-      ? cn({op:"workspace_folders"}) : {};
-    return build({spaces:work,teams:this.cache.teams,views:enabled?cn({op:"team_views"}):[],
-      history,panes:panes(),terminals:terminals(),en:this.en});
-  }
-
   close() {
     if (this.closed) return;
     this.closed=true;
+    this.index=null;
+    this.list=[];
     closeOverlay(props().overlay);
   }
 
   go(key,cx) {
     if (!key || this.closed || this.query!==this.input.value()) return;
     // Re-resolve the exact identity, never the old result index or a title.
-    const target=search(this.snapshot(true),this.query).find(r=>r.key===key && belongs(r,this.filter));
+    const target=this.index.resolve(key,this.query,this.filter);
     if (!target) {
       this.note=this.stale;
       this.selected=null;
@@ -100,6 +72,7 @@ export default class Jump extends View {
     if (!this.list?.length) return;
     const delta=(k.endsWith("up")?-1:1)*(k.startsWith("page")?this.limit:1);
     const i=this.note ? this.at : Math.max(0,Math.min(this.list.length-1,this.at+delta));
+    this.at=i;
     this.selected=this.list[i].key;
     this.note="";
     cx.notify();
@@ -125,12 +98,12 @@ export default class Jump extends View {
 
   render() {
     const t=theme(), tabs=this.tabs;
-    const rows=search(this.snapshot(),this.query);
-    const groups=this.cache.enabled ? Object.keys(tabs) : ["all","space","session"];
-    if (!groups.includes(this.filter)) this.filter="all";
-    const list=rows.filter(r=>belongs(r,this.filter));
+    if (this.closed) return div();
+    const {list,counts,enabled,failed,filter}=this.index.results(this.query,this.filter);
+    const groups=enabled ? Object.keys(tabs) : ["all","space","session"];
+    this.filter=filter;
     this.list=list;
-    const at=list.findIndex(r=>r.key===this.selected);
+    const at=!this.selected ? 0 : list[this.at]?.key===this.selected ? this.at : list.findIndex(r=>r.key===this.selected);
     if (at<0 && this.selected) this.note=this.stale;
     this.at=Math.max(0,at);
     this.selected=list[this.at]?.key;
@@ -143,7 +116,7 @@ export default class Jump extends View {
       .on_key_down((e,cx)=>this.key(e.key,cx));
     for (const key of nav) root=root.on_action("search_cn_"+key,(_e,cx)=>this.key(key,cx));
     const group=(k)=>{
-      const n=rows.filter(r=>belongs(r,k)).length;
+      const n=counts[k];
       const active=this.filter===k;
       return button(t,"jump-kind-"+k,(this.en?"Show ":"筛选")+tabs[k]+" · "+n,cx=>{
         this.filter=k;this.changed(cx);this.input.focus();
@@ -154,9 +127,9 @@ export default class Jump extends View {
         .when(vh>430,e=>e.child(div().text_size(11).child(String(n))));
     };
     const display=list.slice(this.offset,this.offset+this.limit);
-    const note=this.note || (this.cache.failed?(this.en?"Some teams are unavailable":"部分小队暂时不可用"):"");
-    const empty=rows.length ? (this.en?"No results in this filter. Try All.":"此类型下没有匹配项，可切换到全部")
-      : !this.cache.enabled ? (this.en?"No results. Try a workspace or terminal title.":"没有匹配项，试试工作区名称或终端标题")
+    const note=this.note || (failed?(this.en?"Some teams are unavailable":"部分小队暂时不可用"):"");
+    const empty=counts.all ? (this.en?"No results in this filter. Try All.":"此类型下没有匹配项，可切换到全部")
+      : !enabled ? (this.en?"No results. Try a workspace or terminal title.":"没有匹配项，试试工作区名称或终端标题")
       : (this.en?"No results. Try a workspace, role or terminal title.":"没有匹配项，试试工作区名称、角色或终端标题");
     return root
       .child(h_flex().h(39).flex_none().px(11).items_center().gap(9).rounded(9)
@@ -171,6 +144,8 @@ export default class Jump extends View {
           const amount=Math.sign(e.delta.y)*Math.max(1,Math.round(Math.abs(e.delta.y)/rowHeight));
           this.offset=Math.max(0,Math.min(list.length-this.limit,this.offset-amount));
           const i=Math.max(this.offset,Math.min(this.offset+this.limit-1,this.at));
+          if (i!==this.at) this.note="";
+          this.at=i;
           this.selected=list[i].key;
           cx.stop_propagation();cx.notify();
         })

@@ -178,7 +178,7 @@ function entries(mods = []) {
   const enabled = typeof cn !== "function" || cn({op:"team_enabled"})?.enabled !== false;
   for (let p of mods) {
     if (!enabled && p.command === "mod.open") {
-      if (p.args?.name === "herdr-cn") continue;
+      if (p.args?.name === "herdr-team") continue;
       if (p.args?.name === "cn-search") p = {...p, title:"Search workspaces and sessions…", words:"增强搜索 快速跳转 定位 查找 工作区 会话 workspace session search"};
     }
     const e = modEntry(p, known);

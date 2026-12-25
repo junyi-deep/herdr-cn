@@ -2,7 +2,7 @@ import {div, svg} from "gpui-kit";
 import {h_flex} from "gpui-base";
 import {cn, run} from "herdr";
 import {button, column, label, text, agentIcon, time} from "./controls.js";
-import {creationOrigin} from "./workspaces.js";
+import {creationOrigin} from "./workspace-scope.js";
 import {closeSearch, current, resetCursor, searchMenu, startSearch, toggleDetail} from "./search-picker.js";
 import {picker, overrides} from "./members.js";
 
@@ -66,9 +66,11 @@ function lookup(panel,scope,cx) {
   read(cx);
 }
 
-function busy(draft,index,agent,item) {
-  return item.busy || [...(draft.sourceChoices ?? [])].some(([i,choice])=>
-    i!==index && choice.agent===agent && choice.mode==="resume" && choice.id===item.id);
+function reservedByOthers(draft,index,agent) {
+  const selected=new Set();
+  if (draft.sourceChoices) for (const [i,choice] of draft.sourceChoices)
+    if (i!==index && choice.agent===agent && choice.mode==="resume") selected.add(choice.id);
+  return selected;
 }
 
 function busyHint(t,item) {
@@ -84,7 +86,8 @@ function busyHint(t,item) {
 
 // A long, unbroken native title can exceed the window even as a tooltip.
 // A dedicated details action opens the original text in a scrollable field.
-const preview = value => value.length>192 ? [...value].slice(0,186).join("")+"…" : value;
+// At most 372 UTF-16 units can contribute to the first 186 code points.
+const preview = value => value.length>192 ? [...value.slice(0,372)].slice(0,186).join("")+"…" : value;
 
 function sessionDetails(t,panel,actions) {
   const item=panel.detail;
@@ -111,7 +114,7 @@ function openSession(view,t,draft,id,i,m,key,cx) {
   const panel=startSearch(view,draft,id,[],(item,fork)=>{
     if (!current(panel) || key!==context(view.scope,m)) return;
     if (item && (panel.items[item.index]!==item || !item.search.includes(panel.query) ||
-        (!fork && busy(draft,i,agent,item)))) return;
+        (!fork && (item.busy || reservedByOthers(draft,i,agent).has(item.id))))) return;
     view.review=null;
     closeSearch(panel);
     draft.sourceChoices ??= new Map();
@@ -119,7 +122,10 @@ function openSession(view,t,draft,id,i,m,key,cx) {
     else draft.sourceChoices.delete(i);
   });
   panel.key=key;
-  panel.unavailable=item=>busy(draft,i,agent,item);
+  // Other choices in this form cannot change without closing the picker.
+  // Use a display index and still revalidate the live draft on selection.
+  const selected=reservedByOthers(draft,i,agent);
+  panel.unavailable=item=>item.busy || selected.has(item.id);
   panel.refresh=cx=>{
     if (!current(panel) || panel.key!==context(view.scope,m)) return;
     panel.remote=!!panel.query;

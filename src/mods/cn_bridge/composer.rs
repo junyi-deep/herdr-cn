@@ -1,6 +1,6 @@
 //! Explicit screenshot pastes in one team tab. Only this scope's unsubmitted
 //! generated paths may be unlinked, never the user's selected files.
-use super::{HostError, HostResult, Instance, RUNTIME, SNAPSHOT, Value, json, to_host};
+use super::{HostError, HostResult, Instance, TEAM_MOD, SNAPSHOT, Value, json, to_host};
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -20,7 +20,7 @@ impl Draft {
     pub fn new(inst: &Instance) -> Self {
         let p = &inst.props;
         Self {
-            origin: (inst.name == RUNTIME && p["page"] == "team" && p["overlay"].is_null())
+            origin: (inst.name == TEAM_MOD && p["page"] == "team" && p["overlay"].is_null())
                 .then(|| json!({"space":p["space"],"project":p["project"],"id":p["team"]})),
             images: RefCell::default(),
         }
@@ -143,7 +143,7 @@ mod tests {
     use super::*;
     fn team() -> Instance {
         Instance {
-            name: RUNTIME.into(),
+            name: TEAM_MOD.into(),
             props: json!({"page":"team","space":"s","project":"p","team":"m"}),
         }
     }

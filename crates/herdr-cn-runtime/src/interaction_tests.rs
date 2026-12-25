@@ -205,6 +205,10 @@ fn live_approvals_are_one_shot_and_scoped_to_the_verified_role() {
     for decision in ["allow", "deny"] {
         let caller = f.live(approval(), LIMIT);
         let mut req = f.request(true);
+        let overview = f.rt.team_overview(&f.scope).unwrap();
+        assert_eq!(overview["conversations"][0]["status"], "waiting_permission");
+        assert!(overview.get("interactions").is_none());
+        assert!(!overview.to_string().contains("private fixture input"));
         req["decision"] = json!(decision);
         let mut other = f.scope.clone();
         other["id"] = json!(f.other);
@@ -229,6 +233,10 @@ fn live_approvals_are_one_shot_and_scoped_to_the_verified_role() {
         assert!(f.rt.request(req).is_err());
         let after = f.rt.request(f.scope.clone()).unwrap();
         assert_eq!(after["interactions"], json!([]));
+        assert_eq!(
+            f.rt.team_overview(&f.scope).unwrap()["conversations"],
+            after["conversations"]
+        );
         assert!(!after.to_string().contains("private fixture input"));
     }
 }
@@ -841,7 +849,7 @@ fn delete_only_tool_roles_leaves_the_inherited_terminal_running() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(stopped, [f.owner.clone()]);
+    assert_eq!(stopped.as_slice(), std::slice::from_ref(&f.owner));
     assert!(f.rt.request(f.scope.clone()).is_err());
     assert_eq!(workspace_review(&f.rt, "s").len(), 1);
 }

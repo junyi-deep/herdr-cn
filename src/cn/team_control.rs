@@ -286,8 +286,8 @@ pub(crate) fn delete_workspace_teams(
             if owned.peek().is_none() {
                 continue;
             }
-            let snapshot = rt.request(json!({"op":"team_snapshot","space":team["space"],
-                "project":team["project"],"id":team["id"],"size":1}))?;
+            let snapshot = rt.team_overview(&json!({"op":"team_snapshot","space":team["space"],
+                "project":team["project"],"id":team["id"]}))?;
             if !owned.all(|s| shell_seat(&snapshot, s)) {
                 return Err(CHANGED.to_string());
             }
@@ -342,8 +342,8 @@ fn existing(core: &Core, r: &Value) -> Result<Option<String>, String> {
 
 fn shell(core: &Core, r: &Value) -> Result<Value, String> {
     let snapshot = runtime()?
-        .request(json!({"op":"team_snapshot","id":r["id"],"space":r["space"],
-        "project":r["project"],"size":1}))?;
+        .team_overview(&json!({"op":"team_snapshot","id":r["id"],"space":r["space"],
+        "project":r["project"]}))?;
     if !offline_seat(&snapshot["conversations"], r) {
         return Err(CHANGED.into());
     }

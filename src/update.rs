@@ -48,48 +48,6 @@ fn beside(root: &Path, suffix: &str) -> PathBuf {
     root.with_file_name(name)
 }
 
-/// The UI must not block on proxy authentication or a large package probe.
-#[derive(Default)]
-struct Probe {
-    testing: bool,
-    result: Option<String>,
-}
-static PROBE: Mutex<Probe> = Mutex::new(Probe {
-    testing: false,
-    result: None,
-});
-
-pub fn proxy(request: serde_json::Value) -> Result<serde_json::Value, String> {
-    let dir = crate::mods::app_dir();
-    let mut probe = PROBE.lock().unwrap();
-    let settings = match request["op"].as_str() {
-        Some("proxy.get") => network::read(&dir)?,
-        Some("proxy.set") if !probe.testing => {
-            probe.result = None;
-            network::save(&dir, request)?
-        }
-        Some("proxy.test") if !probe.testing => {
-            let config = network::read(&dir)?;
-            probe.testing = true;
-            probe.result = None;
-            std::thread::spawn(move || {
-                let result = network::test_connection(&dir);
-                let mut probe = PROBE.lock().unwrap();
-                probe.testing = false;
-                probe.result = Some(result.err().unwrap_or_else(|| "ok".into()));
-                drop(probe);
-                crate::cn::changed();
-            });
-            config
-        }
-        _ => return Err("未知操作或连接测试正在进行 / Unknown operation or test in progress".into()),
-    };
-    let mut value = settings.public();
-    value["testing"] = serde_json::json!(probe.testing);
-    value["test"] = serde_json::json!(probe.result);
-    Ok(value)
-}
-
 /// The core the app runs, from its `server.status`, and a newer release waiting.
 #[derive(Clone, Default, serde::Serialize)]
 pub struct CoreInfo {

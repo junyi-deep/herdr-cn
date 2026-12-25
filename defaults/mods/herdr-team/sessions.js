@@ -1,16 +1,34 @@
+import { increments, pageWindow, searchCrews } from "./list-model.js";
+import { pager } from "./pagination.js";
+import { teamMod } from "./identity.js";
 import { div, svg } from "gpui-kit";
-import { h_flex, Input } from "gpui-base";
+import { h_flex } from "gpui-base";
 import { run } from "herdr";
-import { workspacePicker, creationOrigin } from "./workspaces.js";
-import { row, column, text, title, label, button } from "./controls.js";
+import { workspacePicker } from "./workspaces.js";
+import { creationOrigin } from "./workspace-scope.js";
+import { row, column, text, title, label, button, templateField } from "./controls.js";
 import { sourceArgs, sourcePickers } from "./session-sources.js";
 import { creationLaunch, creationOptions, resetLaunch } from "./launch-args.js";
 
 export const sessions = {
   results() {
     const query = this.entry.query.ref.value().trim().toLowerCase();
-    return this.data.crews.filter(c => [c.name,...c.members.flatMap(p => [p.id,p.display_name || "",p.role,p.agent])]
-      .some(value => value.toLowerCase().includes(query)));
+    return searchCrews(this.data.crews,query);
+  },
+
+  moveTemplate(key,cx) {
+    if (!this.entry || this.menu || this.choice!==undefined || !Object.hasOwn(increments,key)) return false;
+    this.seekTemplate(this.cursor+increments[key]);
+    cx.stop_propagation();
+    cx.notify();
+    return true;
+  },
+
+  seekTemplate(index) {
+    // The empty-team command follows the final template, even after filtering.
+    const page=pageWindow(this.results().length+1,index);
+    this.cursor=page.index;
+    this.resultsScroll.scroll_to_item(page.index-page.start);
   },
 
   selectTemplate(crew) {
@@ -58,7 +76,7 @@ export const sessions = {
         this.permission = "collaboration";
         this.entry.query.ref.set_value("");
       }
-      run("tab.new",{space:scope.space,name,mod:"herdr-cn",
+      run("tab.new",{space:scope.space,name,mod:teamMod,
         props:{page:"team",team:id,...scope,...(same?{origin:pane}:{})}});
     });
   },
@@ -67,9 +85,17 @@ export const sessions = {
     const {l} = t, naming = this.choice !== undefined, crew = this.choice, scope = this.scope;
     const input = naming ? this.entry.name : this.entry.query;
     const prompt = l(naming ? "Team name" : "Search team templates");
-    const options = this.results();
+    const options = naming ? [] : this.results();
+    const page=pageWindow(options.length+1,this.cursor);
+    const currentPage=()=>this.choice===undefined && !this.menu && options===this.results() &&
+      page.start===pageWindow(options.length+1,this.cursor).start;
+    const jump=index=>{
+      if (!currentPage()) return;
+      this.seekTemplate(index);
+      this.entry.query.ref.focus();
+    };
     const rowHeight = 46, gap = 2;
-    const resultHeight = Math.min(options.length+1,5)*(rowHeight+gap)-gap;
+    const resultHeight = Math.min(page.end-page.start,5)*(rowHeight+gap)-gap;
     const select = (id,caption,icon,action,selected,detail) =>
       button(t,id,caption,action,"icon",icon,detail ? caption+" · "+detail : caption)
         .aria_selected(selected).justify_start().h(rowHeight).w_full().flex_none().px(10).gap(10).rounded(8)
@@ -92,10 +118,13 @@ export const sessions = {
         .child(button(t,"change",choice,() => this.resetChoice(),"plain","chevron-left",l("Change template")+" · "+choice).px(6))
         .when(crew?.members.length,el=>el.child(label(t,l("Members")+" · "+crew.members.length).flex_none()))))
       .child(column().gap(6)
-        .child(h_flex().w_full().min_w(0).h(46).flex_none().pl(12).pr(naming?7:12).items_center().gap(8).rounded(12).bg(t.surface)
-          .border_1().border_color(input.active ? t.accent : t.input)
-          .when(!naming,el => el.child(svg("mods/workspace-chrome/search.svg").size(16).flex_none().text_color(t.muted)))
-          .child(Input.new(input.ref).flex_1().h(36).min_w(0).text_size(14).text_color(t.foreground).accessibility_label(prompt))
+        .child(templateField(t,input,prompt,naming)
+          .when(!naming,el=>{
+            el.key_context("TeamTemplates");
+            for (const key of Object.keys(increments))
+              el.on_action("team_templates_"+key,(_e,cx)=>this.moveTemplate(key,cx));
+            return el;
+          })
           .when(naming,el => el.child(button(t,"create",l("Create team"),() => { if (this.scope===scope) this.create(); },"primary",
             this.smallRoles?null:"check").flex_none())))
         .child(workspacePicker(this,t))
@@ -109,11 +138,20 @@ export const sessions = {
       .when(!naming,el => el.child(column().gap(4).p(5).rounded(12).border_1().border_color(t.border)
         .when(!options.length,box => box.child(label(t,this.data.crews.length ? l("No matches") : l("No template yet.")).p(8)))
         .child(column().id("cn-template-results").gap(gap).h(resultHeight).overflow_y_scrollbar().mode("hover").track_scroll(this.resultsScroll)
-        .children(options.map((c,i) =>
-          select("choose-"+c.id,c.name,"team",() => this.selectTemplate(c),this.cursor===i,summary(c.members))))
-        .child(select("empty",l("Empty team"),"plus",() => this.selectTemplate(null),this.cursor===options.length)))
+        .children(options.slice(page.start,page.end).map((c,i) =>
+          select("choose-"+c.id,c.name,"team",() => {
+            if (!currentPage()) return;
+            this.cursor=page.start+i;
+            this.selectTemplate(c);
+          },page.index===page.start+i,summary(c.members))))
+        .when(page.end>options.length,list=>list.child(select("empty",l("Empty team"),"plus",() => {
+          if (!currentPage()) return;
+          this.cursor=options.length;
+          this.selectTemplate(null);
+        },page.index===options.length))))
+        .when(page.count>page.size,list=>list.child(pager(t,"templates",page,jump)))
         .child(div().h(1).mx(7).bg(t.border))
-        .child(button(t,"manage",l("Team templates"),() => run("mod.open",{name:"herdr-cn"}),"plain","layers")
+        .child(button(t,"manage",l("Team templates"),() => run("mod.open",{name:teamMod}),"plain","layers")
           .w_full().justify_start().px(10).gap(10).h(34).text_color(t.muted))));
   },
 
@@ -125,6 +163,8 @@ export const sessions = {
     const entered = this.entry.name.ref.value();
     this.draftName = entered && entered !== this.choice?.name ? entered : undefined;
     this.choice = undefined;
+    this.sourceChoices = this.search = this.creationLayout = null;
+    this.seekTemplate(this.cursor);
     this.error = "";
     this.entry.query.ref.focus();
   },

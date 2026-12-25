@@ -16,7 +16,7 @@ pub(crate) use option_sets::Projection;
 pub enum Content {
     Terminal { terminal: String },
     Mod {
-        #[serde(rename = "mod")]
+        #[serde(rename = "mod", deserialize_with = "crate::cn::team_mod::read_name")]
         name: String,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         props: Value,
@@ -252,7 +252,7 @@ pub enum HeaderContent {
     /// `"tabs"`: Herdr's plain built-in tab strip (fallback).
     Builtin(String),
     Mod {
-        #[serde(rename = "mod")]
+        #[serde(rename = "mod", deserialize_with = "crate::cn::team_mod::read_name")]
         name: String,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         props: Value,

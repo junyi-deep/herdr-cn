@@ -8,7 +8,7 @@ fn fixture() -> (Model, Value, HashMap<String, Value>) {
         Node::block(
             id,
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props: json!({"page":page,"space":"s","project":"/same","team":"demo","pane_names":{"a":{"name":"Leader","owner":"oa"}}}),
             },
         )

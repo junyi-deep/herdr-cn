@@ -45,7 +45,7 @@ export default class WorkspaceChrome extends View {
         .child(row("settings", "settings", "Settings", false, () => run("app.settings"))
           .when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(collapsed ? dot.absolute().top(5).right(6) : dot)))
         .when(checking() || cn({op:"team_enabled"})?.enabled!==false,
-          el=>el.child(row("missions", "layers", "Missions and crews", false, () => run("mod.open", { name: "herdr-cn" }))));
+          el=>el.child(row("missions", "layers", "Missions and crews", false, () => run("mod.open", { name: "herdr-team" }))));
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))

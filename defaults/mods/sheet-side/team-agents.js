@@ -2,15 +2,18 @@ import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { cn } from "herdr";
 import { teamTip } from "./workspace-folders.js";
-import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, teamStatus, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
+import { readTeams, openTeam, roleAvatar, roleLabel, roleColor, agentState, teamStatus, teamText, contextMenu, teamMenu, teamsEnabled } from "./teams.js";
 
-export function withTeamAgents(native, sp, grouped) {
-  if (!teamsEnabled()) return native;
-  const bySpace = readTeams(sp);
+export function withTeamAgents(view, native, sp, grouped) {
+  view.hasRoles = false;
+  const bySpace = readTeams(sp,teamsEnabled());
+  if (!bySpace.size) return native;
   const active = cn({op:"team_views"})?.find(v=>v.active && v.page==="team");
   const verified = new Map();
   const roles = [];
   for (const w of sp) {
+    if (w.machine) continue;
+    const workspace = {id:w.id,name:w.name,folder:w.folder};
     for (const team of bySpace.get(w.id) ?? []) {
       const current = active?.space===w.id && active.id===team.id && active.project===team.project;
       for (const role of team.roles) {
@@ -20,7 +23,7 @@ export function withTeamAgents(native, sp, grouped) {
         // Keep age, pin and helper bookkeeping separate from native terminals,
         // including while a restart is still checking the original session.
         const address = "team:"+JSON.stringify([w.id,team.id,role.member]);
-        roles.push({space:w.id,space_name:w.name,address,seq:0,team,role,workspace:w,
+        roles.push({space:w.id,space_name:w.name,address,seq:0,team,role,workspace,
           status:agentState(role.status),
           activity:current && !active.terminal,
           focused:current && !!role.terminal && active.terminal===role.terminal});
@@ -28,12 +31,18 @@ export function withTeamAgents(native, sp, grouped) {
     }
   }
   if (!roles.length) return native;
-  const list = native.filter(a=>!a.space || verified.get(a.address)!==a.space).concat(roles);
-  if (grouped) {
-    const order = new Map(sp.map((w,i)=>[w.id,i]));
-    list.sort((a,b)=>(order.get(a.space)??Infinity)-(order.get(b.space)??Infinity));
-  }
-  return list;
+  view.hasRoles = true;
+  const list = native.filter(a=>!a.space || verified.get(a.address)!==a.space);
+  if (!grouped) return list.concat(roles);
+  // Stable workspace order, with unknown workspaces last. Avoid sorting the
+  // native agents a second time just to insert their workspace's role rows.
+  const buckets = new Map(), rest = [];
+  for (const w of sp) buckets.set(w.id,[]);
+  for (const a of list) (buckets.get(a.space) ?? rest).push(a);
+  for (const a of roles) buckets.get(a.space).push(a);
+  const result = [];
+  for (const bucket of buckets.values()) for (const a of bucket) result.push(a);
+  return result.concat(rest);
 }
 
 // A role already represented under its team is not also a native helper.
@@ -76,8 +85,8 @@ export function teamRows(t, agent, foldedTeams, ageFor, byPriority) {
   const folded = foldedTeams.has(id);
   const selected = activity || (folded && roles.some(a=>a.focused));
   const status = byPriority ? agent.role.status : teamStatus(team);
-  const toggle = cn({op:"translate",text:folded ? "Expand roles" : "Collapse roles"})+" · "+team.name;
-  const title = teamTip(workspace,team,[cn({op:"translate",text:"Open team activity"}),team.name,roleLabel(status)].join(" · "));
+  const toggle = teamText(folded ? "Expand roles" : "Collapse roles")+" · "+team.name;
+  const title = teamTip(workspace,team,[teamText("Open team activity"),team.name,roleLabel(status)].join(" · "));
   const button = (suffix,tip,action)=>h_flex().id(id+suffix).role("button").tab_index(0)
     .accessibility_label(tip).tooltip(tip).items_center().rounded(7).cursor_pointer()
     .border_1().border_color("#00000000").focus(s=>s.border_color(t.accent))
@@ -122,21 +131,29 @@ export function roleRow(t, a, rail, ageFor, branch) {
 // Capture only the sections and live helper families represented by this
 // view. Preserve Core's native ordering, helper ownership and forced alerts.
 export function agentFolder(view,groups,helpers,readChoices,writeChoices) {
-  return closed => {
-    if (!closed) view.folded.clear();
-    for (const {id,state,members} of groups) {
-      if (state === "idle") {
-        view.autoIdle = false;
-        view.idleOpen = !closed;
-        if (view.persist) localStorage.setItem("idle.open",String(!closed));
-      } else if (closed) view.folded.add(id);
-      if (closed) for (const {agent} of members) {
-        if (agent.roles?.length > 1) view.folded.add("agent-team-"+agent.workspace.id+"-"+agent.team.id);
-      }
+  const ids = [], parents = [];
+  let idle = false;
+  for (const {id,state,members} of groups) {
+    if (state === "idle") idle = true;
+    else ids.push(id);
+    for (const {agent} of members) {
+      if (agent.roles?.length > 1) ids.push("agent-team-"+agent.workspace.id+"-"+agent.team.id);
     }
+  }
+  for (const [address,kids] of helpers) if (kids.length) parents.push(address);
+  // Do not retain whole team, workspace or terminal snapshots in the handler.
+  return closed => {
+    if (closed) for (const id of ids) view.folded.add(id);
+    else view.folded.clear();
+    if (idle) {
+      view.autoIdle = false;
+      view.idleOpen = !closed;
+      if (view.persist) localStorage.setItem("idle.open",String(!closed));
+    }
+    if (!parents.length) return;
     const choices = readChoices();
     let changed = false;
-    for (const [address,kids] of helpers) if (kids.length && choices[address] !== closed) {
+    for (const address of parents) if (choices[address] !== closed) {
       choices[address] = closed;
       changed = true;
     }

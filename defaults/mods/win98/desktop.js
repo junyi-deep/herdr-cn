@@ -106,7 +106,7 @@ export default class Desktop {
       ),
       this.item(u, "mines", "mines", "Mines", { open: () => perform({ app: "mines" }) }),
       this.item(u, "sol", "sol", "Solitaire", { open: () => perform({ app: "sol" }) }),
-      ...(teamsEnabled() ? [this.item(u, "missions", "programs", "Missions", { open: () => run("mod.open", { name: "herdr-cn" }) })] : []),
+      ...(teamsEnabled() ? [this.item(u, "missions", "programs", "Missions", { open: () => run("mod.open", { name: "herdr-team" }) })] : []),
     ];
     return root(
       u,

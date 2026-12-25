@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { cn, panes, pickFolder, spaces } from "herdr";
+import { panes, pickFolder, spaces } from "herdr";
 import { button, column, label, text } from "./controls.js";
 import { picker } from "./members.js";
 import { closeSearch, current, searchMenu, startSearch } from "./search-picker.js";
@@ -17,19 +17,6 @@ function firstTerminal(space) {
   for (const tab of space.tabs) if (byTab.has(tab.id)) return byTab.get(tab.id).cwd;
 }
 
-// The origin is where the editor lives. The destination is the user's
-// selection, which may be an inactive workspace with the same display name.
-export function creationOrigin(view) {
-  const {space,project} = view.scope, origin = view.options;
-  const all = spaces(), target = all.find(s=>s.id===space && !s.machine);
-  const home = all.find(s=>s.id===origin.space && !s.machine && s.active);
-  const pane = view.view?.pane;
-  if (!pane || !home || !target || !project || (target.folder ? target.folder!==project : view.oneOff!==view.scope) ||
-      (home.folder || "")!==(origin.project || "")) return;
-  if (cn({op:"team_views"}).some(v=>v.active && v.page==="create" && v.space===home.id &&
-      v.pane===pane && (v.create_entry ?? 0)===(view.lastEntry ?? 0) && (v.project || "")===(origin.project || ""))) return pane;
-}
-
 export function readEntry(view) {
   const entry=view.view?.create_entry;
   if (entry && view.lastEntry!==entry) {
@@ -42,6 +29,7 @@ export function readEntry(view) {
   // remount this pane or change the runtime revision. Rebind before reading
   // templates and permission memory, including when B has been removed.
   const target=local(view.scope.space);
+  view.destination=target;
   if (target && !target.folder && view.oneOff===view.scope) return;
   changeScope(view,view.scope.space,target?.folder || "");
 }
@@ -56,7 +44,7 @@ function changeScope(view,space,project,oneOff=false) {
 }
 
 export function workspacePicker(view,t) {
-  const id="workspace", active=local(view.scope.space), open=view.menu===id;
+  const id="workspace", active=view.destination, open=view.menu===id;
   const {project} = view.scope;
   const title=t.en?"Workspace · Team start directory":"工作区 · 小队启动目录";
   const hint=t.en?"Search by workspace, path or ID":"搜索工作区名称、路径或 ID";

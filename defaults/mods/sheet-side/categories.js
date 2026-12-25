@@ -37,17 +37,19 @@ function categoryHeadings(items) {
   return headings;
 }
 
-function selectedCategory(items) {
+function selectedCategory(items,work) {
   const picked = shared(selectionKey);
   if (!items.length || !picked || !(picked.machine===null || typeof picked.machine==="string")) return;
-  if (picked.machine && !spaces().some(w=>w.machine===picked.machine)) return;
+  if (picked.machine && !(work ?? spaces()).some(w=>w.machine===picked.machine)) return;
   const name = picked.id==="" ? categoryText("Uncategorized") : items.find(c=>c.id===picked.id)?.name;
   if (name) return {...picked,name};
 }
 
-export function newSpaceButton(side,t) {
+export function newSpaceButton(side,t,snapshot) {
   const current = () => categoriesVisible() && selectedCategory(categoryList());
-  const picked = current();
+  // Draw from the same category list as the headings. At activation, check
+  // the identity again against live storage before starting a workspace.
+  const picked = snapshot ? snapshot.picked : current();
   const label = picked ? [categoryText("New space"),picked.machine,picked.name].filter(Boolean).join(" · ") : "New space";
   return side.button(t,"sheet-new-space","plus",label,() => {
     const live = current();
@@ -118,17 +120,22 @@ export class SpaceCategories {
     this.bySpace = new Map();
   }
 
-  refresh() {
+  refresh(work) {
     this.visible = categoriesVisible();
     this.items = this.visible ? categoryList() : [];
     this.headings = this.items.length ? categoryHeadings(this.items) : [];
-    this.picked = selectedCategory(this.items);
+    this.picked = selectedCategory(this.items,work);
     if (this.picked?.created) this.folded.delete(JSON.stringify([this.picked.machine,this.picked.id]));
     this.bySpace.clear();
     for (const category of this.items) for (const key of category.members) this.bySpace.set(key,category.id);
   }
 
   category(w) { return this.bySpace.get(spaceKey(w)) ?? ""; }
+
+  visibleSpaces(work) {
+    if (!this.items.length || !this.folded.size) return work;
+    return work.filter(w => !this.folded.has(JSON.stringify([w.machine ?? null,this.category(w)])));
+  }
 
   beginDrag(w,category) {
     this.drag = {key:spaceKey(w),machine:w.machine ?? null,id:w.id,category,visible:this.visible};

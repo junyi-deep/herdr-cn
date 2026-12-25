@@ -13,7 +13,7 @@ fn team_folder_history(cx: &mut gpui::TestAppContext) {
     }
     let (view, cx) = open_window(
         cx,
-        "herdr-cn",
+        crate::cn::team_mod::NAME,
         r#"import {View,div} from "gpui-kit"; export default class Team extends View {render(){return div();}}"#,
         json!({"id":"main","type":"block","content":{"tab":"active"}}),
     );
@@ -47,7 +47,7 @@ fn team_folder_history(cx: &mut gpui::TestAppContext) {
         this.live.insert("t1".into(), json!({"address":"t1","state":"live"}));
         this.live.insert("t2".into(), json!({"address":"t2","state":"live","labels":{
             "herdr-cn.slot-team":id,"herdr-cn.slot-core":"c","herdr-cn.slot":key,"herdr-cn.slot-owner":key}}));
-        let opened = this.open_mod_tab(&open,"Same","herdr-cn".into(),true).unwrap();
+        let opened = this.open_mod_tab(&open,"Same",crate::cn::team_mod::NAME.into(),true).unwrap();
         let pane = opened["pane"].as_str().unwrap();
         this.sync(window,cx);
         let slot = this.swap_view_slot(pane,"t2");
@@ -63,13 +63,13 @@ fn team_folder_history(cx: &mut gpui::TestAppContext) {
         let other = create(&current);
         let mut stale = open.clone();
         stale["props"]["project"] = json!(current);
-        assert!(this.open_mod_tab(&stale,"Same","herdr-cn".into(),true).is_err());
+        assert!(this.open_mod_tab(&stale,"Same",crate::cn::team_mod::NAME.into(),true).is_err());
         stale["props"]["project"] = json!(original);
         stale["props"]["team"] = other;
-        assert!(this.open_mod_tab(&stale,"Same","herdr-cn".into(),true).is_err());
+        assert!(this.open_mod_tab(&stale,"Same",crate::cn::team_mod::NAME.into(),true).is_err());
         stale["props"]["team"] = create(&unrelated);
         stale["props"]["project"] = json!(unrelated);
-        assert!(this.open_mod_tab(&stale,"Same","herdr-cn".into(),true).is_err());
+        assert!(this.open_mod_tab(&stale,"Same",crate::cn::team_mod::NAME.into(),true).is_err());
         assert_eq!(this.model.space("s").unwrap().tabs.len(),2);
         // Re-read the document without carrying over any ephemeral routes.
         let serialized = serde_json::to_vec(&Document::capture(&this.model,None)).unwrap();
@@ -78,7 +78,7 @@ fn team_folder_history(cx: &mut gpui::TestAppContext) {
         this.model = Default::default();
         serde_json::from_slice::<Document>(&serialized).unwrap().replace(&mut this.model,None);
         assert_eq!(this.team_views()[0]["project"],json!(original));
-        let reopened = this.open_mod_tab(&open,"Same","herdr-cn".into(),true).unwrap();
+        let reopened = this.open_mod_tab(&open,"Same",crate::cn::team_mod::NAME.into(),true).unwrap();
         assert_eq!(opened,reopened);
         assert_eq!(this.team_views()[0]["terminal"],"t2");
         assert_eq!(this.model.space("s").unwrap().tabs.len(),2);
@@ -86,7 +86,7 @@ fn team_folder_history(cx: &mut gpui::TestAppContext) {
             "operation_id":format!("team-delete-{}",id.as_str().unwrap())}),false).unwrap();
         assert!(super::teams::prune_deleted(&mut this.model,crate::cn::deleted_team));
         assert_eq!(this.model.space("s").unwrap().tabs.len(),1);
-        assert!(this.open_mod_tab(&open,"Same","herdr-cn".into(),true).is_err());
+        assert!(this.open_mod_tab(&open,"Same",crate::cn::team_mod::NAME.into(),true).is_err());
     });
     crate::cn::shutdown();
 }
@@ -127,7 +127,7 @@ fn team_terminal_switch(cx: &mut gpui::TestAppContext) {
         let role = Node::block(
             "pb",
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props: json!({"page":"team","team":"team","space":"s","project":"/one"}),
             },
         );
@@ -291,7 +291,7 @@ fn team_drag_interaction(cx: &mut gpui::TestAppContext) {
         let role = Node::block(
             "pb",
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props,
             },
         );
@@ -473,7 +473,7 @@ export default class Probe extends View {
         let role = Node::block(
             "pb",
             Content::Mod {
-                name: "herdr-cn".into(),
+                name: crate::cn::team_mod::NAME.into(),
                 props: props.clone(),
             },
         );
@@ -631,11 +631,11 @@ export default class Probe extends View {
             Some(super::Span::Weight { weight: 50. })
         );
         this.handle(
-            super::Request::TeamLayoutApplied {
+            super::Request::Cn(crate::mods::WindowAction::TeamLayoutApplied {
                 space: "s".into(),
                 project: "/one".into(),
                 team: "team".into(),
-            },
+            }),
             window,
             cx,
         );

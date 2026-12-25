@@ -197,15 +197,26 @@ fn card(data: &Value, ttl: Duration) -> Result<Value> {
 }
 
 pub fn snapshot(s: &Store, out: &mut Value) {
-    let team = out["team"]["id"].clone();
-    if let Some(roles) = out["conversations"].as_array_mut() {
+    if s.waiting.is_empty() {
+        return;
+    }
+    // One live binding check per card, shared by the status and activity
+    // projections. Never cache a binding across reads or reuse it in respond.
+    let live: Vec<_> = s
+        .waiting
+        .iter()
+        .filter(|p| {
+            p.request["team"] == out["team"]["id"]
+                && p.until > Instant::now()
+                && bind(s, &p.request).is_ok()
+        })
+        .collect();
+    if let Some(roles) = out.get_mut("conversations").and_then(Value::as_array_mut) {
         for role in roles {
-            if let Some(wait) = s.waiting.iter().find(|p| {
-                p.request["team"] == team
-                    && role["owner"] == p.owner()
-                    && p.until > Instant::now()
-                    && bind(s, &p.request).is_ok()
-            }) {
+            if let Some(wait) = live
+                .iter()
+                .find(|p| role["owner"] == p.owner() && p.until > Instant::now())
+            {
                 role["status"] = json!(if wait.card["kind"] == "approval" {
                     "waiting_permission"
                 } else {
@@ -214,15 +225,10 @@ pub fn snapshot(s: &Store, out: &mut Value) {
             }
         }
     }
-    if let Some(items) = out["interactions"].as_array_mut() {
+    if let Some(items) = out.get_mut("interactions").and_then(Value::as_array_mut) {
         items.extend(
-            s.waiting
-                .iter()
-                .filter(|p| {
-                    p.request["team"] == team
-                        && p.until > Instant::now()
-                        && bind(s, &p.request).is_ok()
-                })
+            live.into_iter()
+                .filter(|p| p.until > Instant::now())
                 .map(|p| p.card.clone()),
         );
     }

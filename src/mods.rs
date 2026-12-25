@@ -19,7 +19,7 @@ include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 
 mod cn_bridge;
 pub(crate) mod team_attention;
-pub use cn_bridge::{cn_changed, publish_team_panes, publish_team_views, publish_workspace_folders};
+pub use cn_bridge::{WindowAction, cn_changed, publish_team_panes, publish_team_views, publish_workspace_folders};
 
 #[cfg(test)]
 mod render_tests;
@@ -193,6 +193,8 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
         let target = mods.join(&name);
         if installed.get(&name).is_some_and(|was| target.exists() && as_shipped(&target, was)) {
             std::fs::remove_dir_all(&target)?;
+        } else if names.contains(crate::cn::team_mod::NAME) {
+            cn_bridge::keep_team_edit(mods, &name)?;
         }
         installed.remove(&name);
     }
@@ -342,7 +344,7 @@ pub fn clone_mod(name: &str, to: &str) -> std::io::Result<()> {
 }
 
 fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
-    if !valid_name(name) || !valid_name(to) {
+    if !valid_name(name) || !valid_name(to) || to.eq_ignore_ascii_case(crate::cn::team_mod::LEGACY) {
         return Err(std::io::Error::other("names use letters, digits, - or _"));
     }
     let source = mods.join(name);
@@ -553,12 +555,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 /// What mods ask of the window.
 pub enum Request {
     Run { name: String, args: Value },
-    TeamLayoutApplied { space: String, project: String, team: String },
-    TeamMode(Value),
-    WorkspaceFolderPick { space: String, project: String },
-    WorkspaceMove { overlay: String, action: String, destination: Value },
-    ReviewCategory { category: Value },
-    CommitCategory { overlay: String, confirm_idle: bool },
+    Cn(WindowAction),
     OpenOverlay { id: String, spec: Value },
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
@@ -1821,7 +1818,7 @@ fn mod_store_path(home: &Path, inst: &Instance) -> PathBuf {
         inst.props.to_string().hash(&mut h);
         format!("store-{:016x}.json", h.finish())
     };
-    home.join("data").join(&inst.name).join(file)
+    home.join("data").join(crate::cn::team_mod::storage(&inst.name)).join(file)
 }
 
 pub fn handle_link(

@@ -1,6 +1,8 @@
 //! App-owned bridge. A mod subscribes through the same invalidation path as
 //! spaces and panes. Neither the database nor the dispatcher lives in a view.
 mod adapter;
+mod proxy;
+pub(crate) mod team_mod;
 pub(crate) mod ordinary;
 mod ordinary_args;
 mod ordinary_store;
@@ -254,12 +256,22 @@ pub fn revision() -> u64 {
         .wrapping_add(RUNTIME.get().and_then(|r| r.as_ref().ok()).map_or(0, |r| r.revision()))
 }
 
+/// Native navigation skips the feed, template catalog and interaction cards.
+/// Mirror the shutdown and team-mode gates of the public request path.
+pub(crate) fn team_overview(props: &Value) -> Result<Value, String> {
+    if STOPPING.load(Ordering::Acquire) || !team_enabled() {
+        return Err("小队已暂停，请在设置中恢复 / Teams paused. Restore in settings.".into());
+    }
+    runtime()?.team_overview(&json!({"op":"team_snapshot","space":props["space"],
+        "project":props["project"],"id":props["team"]}))
+}
+
 pub fn call(req: Value, checking: bool) -> Result<Value, String> {
     match req["op"].as_str().unwrap_or_default() {
         "revision" => Ok(json!(revision())),
         "translate" => Ok(json!(tr(req["text"].as_str().unwrap_or_default()))),
         "preferences" => Ok(preferences().read().unwrap().snapshot()),
-        "proxy.get" => crate::update::proxy(req),
+        "proxy.get" => proxy::invoke(req),
         "team_enabled" if checking || RUNTIME.get().is_none() => Ok(json!({"enabled":true,"suspended":false})),
         "team_enabled" => Ok(runtime().and_then(Runtime::team_mode_flags)
             .unwrap_or_else(|_| json!({"enabled":false,"suspended":false}))),
@@ -280,7 +292,7 @@ pub fn call(req: Value, checking: bool) -> Result<Value, String> {
         "team_batch_review" | "team_batch" => team_control::batch::run(&req),
         "artifact.read" => read_artifact(&req).map(Value::String),
         "proxy.test" | "proxy.set" => {
-            let result = crate::update::proxy(req)?;
+            let result = proxy::invoke(req)?;
             changed();
             Ok(result)
         }

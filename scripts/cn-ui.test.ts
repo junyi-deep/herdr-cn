@@ -3,6 +3,9 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import "./cn-search.test.ts";
+import "./sidebar-performance.test.ts";
+import "./team-model.test.ts";
+import { teamViewTests } from "./team-view-cases";
 
 test("both platforms open enhanced search and keep a separate command palette binding", () => {
   const read = (path:string) => JSON.parse(readFileSync(new URL("../defaults/"+path,import.meta.url),"utf8"));
@@ -143,7 +146,18 @@ Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
   getItem:(k:string)=>cache.get(storageKey(k)) ?? null,
   setItem:(k:string,v:string)=>cache.set(storageKey(k),v),
 }});
-const {default:Workbench} = await import("../defaults/mods/herdr-cn/main.js");
+const {default:Workbench} = await import("../defaults/mods/herdr-team/main.js");
+test("custom layout block IDs do not hide the inline roles button",async()=>{
+  const {rolePanel}=await import("../defaults/mods/herdr-team/identity.js");
+  const children=[
+    {id:"herdr-team",content:{mod:"files"}},
+    {id:"herdr-cn",content:{mod:"herdr-team",props:{docked:true}}},
+  ];
+  const visible=(active:string)=>rolePanel({id:"panel-body",children,active});
+  expect(visible("herdr-team")).toBeFalse();
+  expect(visible("herdr-cn")).toBeTrue();
+  expect(visible("missing")).toBeFalse();
+});
 const {WorkspaceTree} = await import("../defaults/mods/sheet-side/workspace-tree.js");
 const {DeleteTeam} = await import("../defaults/mods/sheet-side/delete-team.js");
 const {cnPage} = await import("../defaults/frame/settings/pages/cn.js");
@@ -207,6 +221,7 @@ function click(id:string) {
   fn({},cx);
 }
 const sent = (op:string) => calls.filter(r=>r.op===op);
+teamViewTests(() => ({data,view,views,crew,start,team,draw,click,sent,cx}));
 
 async function openMove(kind:string) {
   const {default:Move} = await import("../defaults/mods/cn-move/main.js");
@@ -974,7 +989,7 @@ test("typed roles get valid handles on Enter or Save without copying a previous 
 });
 
 test("Git output preserves spaces and Unicode and excludes main, current and stale worktrees",async()=>{
-  const {linkedTrees}=await import("../defaults/mods/herdr-cn/members.js");
+  const {linkedTrees}=await import("../defaults/mods/herdr-team/members.js");
   const trees=["worktree D:/root","worktree D:/topic","worktree D:/目录 2","worktree D:/gone\0prunable removed"];
   expect(linkedTrees(trees.join("\0\0"),"D:\\topic")).toEqual(["D:/目录 2"]);
 });
@@ -1012,7 +1027,7 @@ function layoutDialog(trigger="layout-preview") {
   const parent=view, original=options;
   click(trigger);
   const overlay=sent("openOverlay").at(-1);
-  expect(overlay).toMatchObject({kind:"dialog",modal:true,mod:"herdr-cn",props:{page:"layout-edit"}});
+  expect(overlay).toMatchObject({kind:"dialog",modal:true,mod:"herdr-team",props:{page:"layout-edit"}});
   options={...structuredClone(overlay.props),overlay:"layout-overlay"};
   view=new Workbench();view.init({},cx);
   draw().sizes.get("cn-root")!({width:900},cx);
@@ -1859,7 +1874,7 @@ test("retry follows the role's actual permission independently of the team defau
 function openDialog(button:string,page:string) {
   click(button);
   const dialog=sent("openOverlay").at(-1);
-  expect(dialog).toMatchObject({kind:"dialog",frame:"none",mod:"herdr-cn",modal:true,props:{...scope,page,team:"m1",pane:"p1"}});
+  expect(dialog).toMatchObject({kind:"dialog",frame:"none",mod:"herdr-team",modal:true,props:{...scope,page,team:"m1",pane:"p1"}});
   expect(dialog).not.toHaveProperty("height");
   expect(dialog.props).not.toHaveProperty("crew");
   options={...dialog.props,overlay:"team-dialog"};
@@ -1950,7 +1965,7 @@ test("overflow moves only the role name, and all three rows keep their places",(
 });
 test("isolated sidebar and team mod roots render the same automatic and custom avatars",()=>{
   const source=(mod:string)=>readFileSync(new URL("../defaults/mods/"+mod+"/portraits.js",import.meta.url),"utf8");
-  expect(source("herdr-cn")).toBe(source("sheet-side"));
+  expect(source("herdr-team")).toBe(source("sheet-side"));
 });
 test("avatar picker offers all twelve local presets, automatic selection and validated custom text",()=>{
   team("roles");

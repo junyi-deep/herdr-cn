@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, MAIN_DB, OptionalExtension, Params, Row, params};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -236,7 +237,7 @@ impl Store {
         match op {
             "teams" if req["roles"] == true => return crate::sidebar::teams(self, req),
             "teams" | "templates" | "team_snapshot" => {
-                let mut result = crate::teams::read(&self.db, req, &self.diagnostic)?;
+                let mut result = crate::team_view::read(&self.db, req, &self.diagnostic)?;
                 if op != "teams" {
                     crate::workspace_permission::snapshot(&self.db, req, &mut result)?;
                 }
@@ -370,18 +371,23 @@ pub fn active(db: &Connection) -> Result<Vec<Mission>> {
         "SELECT doc FROM missions WHERE state NOT IN ('cancelled','completed')
             AND json_array_length(doc,'$.tasks') > 0 ORDER BY rowid",
         [],
-        |r| r.get::<_, String>(0),
-    )?
-    .into_iter()
-    .map(|s| Ok(serde_json::from_str(&s)?))
-    .collect()
+        |r| document(r, 0),
+    )
+}
+
+// Decode a single document while SQLite still owns the column. In particular,
+// a template list should never materialize a second Vec of all serialized docs.
+pub(crate) fn document<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
+    let raw = row.get_ref(column)?;
+    let invalid = |error| rusqlite::Error::FromSqlConversionFailure(column, raw.data_type(), error);
+    let text = raw.as_str().map_err(|error| invalid(Box::new(error)))?;
+    serde_json::from_str(text).map_err(|error| invalid(Box::new(error)))
 }
 
 pub fn load(db: &Connection, id: &str) -> Result<Mission> {
-    let doc: String = db
-        .query_row("SELECT doc FROM missions WHERE id=?", [id], |r| r.get(0))
-        .context("找不到任务组 / Mission not found")?;
-    Ok(serde_json::from_str(&doc)?)
+    db.prepare_cached("SELECT doc FROM missions WHERE id=?")?
+        .query_row([id], |r| document(r, 0))
+        .context("找不到任务组 / Mission not found")
 }
 pub fn save(db: &Connection, m: &Mission) -> Result<()> {
     db.execute("INSERT INTO missions VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET doc=excluded.doc,state=excluded.state",
@@ -390,11 +396,9 @@ pub fn save(db: &Connection, m: &Mission) -> Result<()> {
 }
 
 pub fn target(db: &Connection, owner: &str) -> Result<Target> {
-    Ok(serde_json::from_str(&db.query_row(
-        "SELECT target FROM sessions WHERE owner=?",
-        [owner],
-        |r| r.get::<_, String>(0),
-    )?)?)
+    Ok(db
+        .prepare_cached("SELECT target FROM sessions WHERE owner=?")?
+        .query_row([owner], |r| document(r, 0))?)
 }
 
 // '@' is excluded by valid_id, so team messages cannot alias a user task.
@@ -517,14 +521,9 @@ const ATTENTION: &str =
         AND json_extract(t.value,'$.state') IN ('interrupted','failed')";
 
 pub fn templates(db: &Connection) -> Result<Vec<Value>> {
-    Ok(
-        list(db, "SELECT doc FROM crews ORDER BY rowid DESC", [], |r| {
-            r.get::<_, String>(0)
-        })?
-        .into_iter()
-        .map(|s| serde_json::from_str::<Value>(&s))
-        .collect::<Result<Vec<_>, _>>()?,
-    )
+    list(db, "SELECT doc FROM crews ORDER BY rowid DESC", [], |r| {
+        document(r, 0)
+    })
 }
 
 fn snapshot(db: &Connection, req: &Value, diagnostic: &str) -> Result<Value> {

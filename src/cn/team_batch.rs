@@ -151,7 +151,7 @@ pub(in crate::cn) fn run(req: &Value) -> Result<Value, String> {
         .try_lock()
         .map_err(|_| "请等待当前角色操作完成 / Another operation is in progress".to_string())?;
     let rt = runtime()?;
-    let snapshot=rt.request(json!({"op":"team_snapshot","space":req["space"],"project":req["project"],"id":req["id"],"size":1}))?;
+    let snapshot=rt.team_overview(&json!({"op":"team_snapshot","space":req["space"],"project":req["project"],"id":req["id"]}))?;
     let current = review(req, &snapshot)?;
     if req["op"] == "team_batch_review" {
         return Ok(current);

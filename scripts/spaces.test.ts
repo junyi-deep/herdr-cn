@@ -715,7 +715,7 @@ test("sidebar templates keep their button in the rail and footer and open the te
     expect(settings.id).toBe("sheet-settings");
     templates.on_click({}, cx);
   }
-  expect(calls).toEqual(Array(2).fill({op:"mod.open", name:"herdr-cn"}));
+  expect(calls).toEqual(Array(2).fill({op:"mod.open", name:"herdr-team"}));
 });
 
 test("a team popup consumes only one action across redraws and cancellation keeps the team", () => {
@@ -794,7 +794,7 @@ test("same-named teams in two workspaces open and request deletion independently
   expectSheetButton(open,name+" · "+tr("No roles yet"));
   expect(open.childrenList.at(-1).bg).toBe("dim");
   expectSheetButton(remove,"删除小队 · "+name);
-  expect(remove.childrenList[0].path).toBe("mods/herdr-cn/trash.svg");
+  expect(remove.childrenList[0].path).toBe("mods/herdr-team/trash.svg");
   remove.on_mouse_down_left({},cx);
   remove.on_click({},cx);
   expect(cx.stops).toBe(2);
@@ -804,7 +804,7 @@ test("same-named teams in two workspaces open and request deletion independently
   expect(overlays[0]).toMatchObject({mod:"sheet-side",kind:"dialog",frame:"none",modal:true,
     props:{deleteTeam:{id:"b",space:"s2",name,project:"/two"}}});
   first.childrenList[0].on_click({},cx);
-  expect(calls).toEqual([{op:"tab.new",space:"s1",name,mod:"herdr-cn",
+  expect(calls).toEqual([{op:"tab.new",space:"s1",name,mod:"herdr-team",
     props:{page:"team",space:"s1",team:"a",project:"/one",team_target:"feed"}}]);
   expect(overlays).toHaveLength(1);
   expect(cx.stops).toBe(3);
@@ -845,7 +845,7 @@ test("sidebar move actions leave the clicked tab popup open for the host, includ
   expect(state.closed).toEqual([]);
   spaces[0].machine="ssh";
   expect(open().branch.map((it:any)=>it.label)).toEqual(["Rename tab","Move to workspace…","Close tab"]);
-  tabs.panes=[{tab:"t8",mod:"herdr-cn"}];
+  tabs.panes=[{tab:"t8",mod:"herdr-team"}];
   expect(open().branch.map((it:any)=>it.label)).toEqual(["Rename tab","Close tab"]);
 });
 
@@ -882,7 +882,7 @@ test("sidebar context menus use the clicked workspace, ordinary tab and owner-sc
     expectSheetButton(button,action==="rename"?"Rename role":"Remove role");
     button.on_key_down({key:"enter"},cx);
     expect(overlays.at(-1)).not.toHaveProperty("height");
-    expect(overlays.at(-1)).toMatchObject({mod:"herdr-cn",modal:true,kind:"dialog",frame:"none",props:{
+    expect(overlays.at(-1)).toMatchObject({mod:"herdr-team",modal:true,kind:"dialog",frame:"none",props:{
       page:"role-action",action,member:"dev",owner:"route3",team:"a",space:"s1",project:"/one"}});
   }
 });
@@ -1034,7 +1034,7 @@ test("expanded spaces keep tab order, reuse each team tab and append closed team
     {id:"saved",name:"联调",named:true,settled:true},
   ]});
   spaces[1].tabs = [{id:"else",name:"联调",active:true,named:true}];
-  tabs.panes = [{tab:"shell",program:{name:"cmd",icon:"shell.svg",tint:true}},{tab:"create",mod:"herdr-cn"}];
+  tabs.panes = [{tab:"shell",program:{name:"cmd",icon:"shell.svg",tint:true}},{tab:"create",mod:"herdr-team"}];
   tabs.views = [{page:"team",space:"s1",project:"/one",id:"a",active:true,terminal:"t2",tab:"live"},
     {page:"create",space:"s1",tab:"create"}];
   const rows = draw(160);
@@ -1051,7 +1051,7 @@ test("expanded spaces keep tab order, reuse each team tab and append closed team
   expect(open.childrenList.at(-1).bg).toBe("blocked");
   expect(remove.id).toBe("space-team-s1-a-delete");
   expectSheetButton(rows[3],"前端 · @dev · "+tr("Working"));
-  expect(rows[3].childrenList[0].path).toBe("mods/herdr-cn/avatars/cat.svg");
+  expect(rows[3].childrenList[0].path).toBe("mods/herdr-team/avatars/cat.svg");
   expect(rows[3].childrenList.at(-1).bg).toBe("working");
   expect(rows[3].aria_selected).toBeTrue();
   expectSheetButton(rows[4],"@qa · "+tr("Initialization failed"));
@@ -1065,7 +1065,7 @@ test("expanded spaces keep tab order, reuse each team tab and append closed team
   expect(rows[9].id).toBe("space-tab-else");
   expect(rows[9].aria_selected).toBeFalse();
   for (const node of [rows[3],rows[4],open,rows[5],rows[6],rows[9]]) node.on_click({},cx);
-  const target = {op:"tab.new",space:"s1",mod:"herdr-cn",name:"联调",
+  const target = {op:"tab.new",space:"s1",mod:"herdr-team",name:"联调",
     props:{page:"team",space:"s1",team:"a",project:"/one"}};
   expect(calls).toEqual([
     {...target,props:{...target.props,team_target:{member:"dev",terminal:"t2",owner:"route2"}}},
@@ -1178,7 +1178,7 @@ test("four idle roles form one team beside a separate native agent and its own t
       expect(child.childrenList[0].h).toBe(i===3?15:30);
       child.on_click({},cx);
       const {member,owner,terminal}=roles[i];
-      expect(calls.at(-1)).toMatchObject({op:"tab.new",space:"s1",mod:"herdr-cn",
+      expect(calls.at(-1)).toMatchObject({op:"tab.new",space:"s1",mod:"herdr-team",
         props:{page:"team",space:"s1",project:"/repo",team:"a",team_target:{member,owner,terminal}}});
     }
     row(children[0]).on_mouse_down_right({},cx);
@@ -1258,11 +1258,11 @@ test("sidebar agents include team-only sessions, route clicks, and count visible
   ]);
   expectSheetButton(rows[3],"Project · 联调 · 开发 · @dev · "+tr("Idle"));
   expect(rows[3].bg).toBe("selected");
-  expect(rows[3].childrenList[1].path).toBe("mods/herdr-cn/avatars/fox.svg");
+  expect(rows[3].childrenList[1].path).toBe("mods/herdr-team/avatars/fox.svg");
   expect(rows[3].childrenList.at(-1).bg).toBe("idle");
   rows[3].on_click({},cx);
   rows[2].on_click({},cx);
-  const target = {op:"tab.new",space:"s1",mod:"herdr-cn",name:"联调",
+  const target = {op:"tab.new",space:"s1",mod:"herdr-team",name:"联调",
     props:{page:"team",space:"s1",team:"a",project:"/repo"}};
   expect(calls).toEqual([
     {...target,props:{...target.props,team_target:{member:"dev",terminal:"t2",owner:"owner-2"}}},
@@ -1399,7 +1399,7 @@ test("workspace agent teams fold independently and open activity or the selected
   expand.on_click({},cx);
   expect(rows()[1].childrenList[1].aria_selected).toBeTrue();
   rows()[3].on_click({},cx);
-  const target={op:"tab.new",space:"s1",mod:"herdr-cn",name:"联调",
+  const target={op:"tab.new",space:"s1",mod:"herdr-team",name:"联调",
     props:{page:"team",space:"s1",team:"a",project:"/repo"}};
   expect(calls).toEqual([
     {...target,props:{...target.props,team_target:"feed"}},
@@ -1464,7 +1464,7 @@ test("workspace headers filter whole team, agent and command branches by pane id
   tabs.teams.set("s1",[{id:"ta",space:"s1",project:"/repo",name:"Same",roles:[{member:"dev",status:"ready"}]}]);
   tabs.views = [{page:"team",space:"s1",id:"ta",project:"/repo",tab:"team"}];
   tabs.revision++;
-  tabs.panes = [{tab:"team",mod:"herdr-cn"},{tab:"shell",mod:"files"},{tab:"shell",terminal:"t2"},
+  tabs.panes = [{tab:"team",mod:"herdr-team"},{tab:"shell",mod:"files"},{tab:"shell",terminal:"t2"},
     {tab:"agent",terminal:"t3"},{tab:"agent",terminal:"t4",program:{agent:true,name:"Agent"}},{tab:"mod",mod:"editor"}];
   const ids = () => draw().map((r:any) => Object.hasOwn(r,"id") ? r.id : r.childrenList[1].id);
   expect(ids()).toEqual(["space-s1","space-team-s1-ta","space-role-s1-ta-dev","space-tab-shell","space-tab-agent","space-tab-mod","space-s2"]);

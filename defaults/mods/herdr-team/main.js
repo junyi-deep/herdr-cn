@@ -1,15 +1,18 @@
 // Workspace tabs and the dock read the same Rust snapshot. Only user actions
 // submit commands. Remounting a tab never creates a process or replays a message.
+import { teamMod } from "./identity.js";
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { cn, checking, props, closeOverlay, run, theme, settings, spaces } from "herdr";
 import { language } from "./locale.js";
-import { row, column, text, label, button, fields, dialogSurface } from "./controls.js";
-import { initSearch } from "./search-picker.js";
-import { readEntry } from "./workspaces.js";
+import { column, text, label, button, fields, dialogSurface } from "./controls.js";
+import { increments } from "./list-model.js";
+import { initSearch, closeSearch, current } from "./search-picker.js";
+import { viewData } from "./view-data.js";
 import { sessions } from "./sessions.js";
 import { backLaunch } from "./launch-args.js";
 import { batchDialog, reviewBatch } from "./team-batch.js";
+import { initLibrary, templateLibrary } from "./template-library.js";
 import { forms } from "./forms.js";
 import { activity } from "./activity.js";
 import { initComposer } from "./composer.js";
@@ -22,37 +25,6 @@ import { teamLayout } from "./team-layout.js";
 import { layoutFrame } from "./layout-frame.js";
 
 const teamsEnabled = () => checking() || cn({op:"team_enabled"})?.enabled!==false;
-
-const zh = {
-  "Session layout":"会话布局", "Edit layout":"编辑布局", "Reset":"重置", "Tab":"标签页",
-  "Drag a card to move it. Drag a divider to resize, or double-click it to split equally.":"拖动卡片移动会话，拖动分隔线调整大小，双击分隔线恢复等分。",
-  "Resize columns":"调整左右宽度", "Resize rows":"调整上下高度",
-  "Resize layout editor width":"调整布局弹窗宽度", "Resize layout editor height":"调整布局弹窗高度",
-  "Resize layout editor":"调整布局弹窗宽高",
-  "Drag or use arrow keys. Double-click or press Enter to restore the default size.":"拖动或用方向键调整，双击或按回车恢复默认尺寸。",
-  "Drag or use arrow keys. Double-click to split equally.":"拖动或用方向键微调，双击恢复等分。",
-  "Rename tab":"重命名标签页", "Double-click to rename":"双击重命名", "Tab name":"标签页名称",
-  "Move into tab":"移入标签页", "New tab":"新标签页", "Default layout":"默认布局",
-  "Use at most 64 characters without control characters.":"标签页名称限 64 个字符，不能含控制字符。",
-  "Sessions":"会话", "Terminal":"终端", "Apply layout":"应用布局", "Confirm tab name":"确认标签页名称",
-  "Apply to draft":"应用到草稿", "Layout draft":"布局草稿",
-  "Apply to the draft, then save the template to keep this layout.":"先应用到草稿，再点「保存模板」保留此布局。",
-  "Check the layout and try again.":"请检查布局后重试。",
-  "Move to a separate tab":"移到独立标签页", "Separate tab":"独立标签", "Move session":"移动会话",
-  "Move to a new tab before":"独立成页并插入到此页之前", "Select a session, then place it":"点选目标卡片边缘放置，也可聚焦目标后按方向键。",
-  "Left":"左侧", "Right":"右侧", "Above":"上方", "Below":"下方","Use at most 8 nested splits.":"分屏最多嵌套 8 层。",
-  "Create a team":"创建智能小队", "Team name":"队伍名称", "Enter a team name.":"请输入队伍名称。",
-  "Empty team":"空白小队", "Change template":"切换模板", "Search team templates":"搜索小队模板",
-  "Role sessions":"角色会话", "Open a team in the workspace.":"从工作区选择一个小队。",
-  "Reinitialize":"重新初始化", "Checked":"已核对", "Close role tab":"关闭角色标签",
-  "View roles":"查看角色", "No roles yet":"还没有角色", "Back to activity":"返回动态",
-  "Check the terminal before marking this message as checked.":"请先检查终端。核对后不会重发这条消息。",
-  "Start the conversation":"发送第一条消息", "Switch role":"切换角色",
-  "The workspace is unavailable.":"当前工作区不可用。", "Use template":"使用模板",
-  "This role is not ready.":"此角色尚未就绪。", "New team":"新建小队",
-  "Choose a member":"选择成员", "Back to latest":"回到最新消息",
-  "Enter to send · Shift+Enter for a new line":"Enter 发送 · Shift+Enter 换行",
-};
 
 export default class Workbench extends View {
   init(_props,cx) {
@@ -79,14 +51,28 @@ export default class Workbench extends View {
     this.layoutDialog = this.options.overlay && this.page==="layout-edit";
     if (this.layoutDialog && !checking()) this.initLayoutEditor();
     if (this.page==="create" || this.page==="team" || this.docked) initSearch(this,cx);
+    if (this.page==="templates") initLibrary(this);
     if (this.page === "create") {
       this.permission = "collaboration";
       this.entry = fields({query:"",name:""},[],{query:l("Search team templates"),name:l("Team name")});
       this.resultsScroll = ScrollHandle.new();
+      cx.bind_keys?.(Object.keys(increments).map(key=>({
+        keystroke:key, action:"team_templates_"+key, context:"TeamTemplates > Input",
+      })));
       this.entry.query.ref.on("change",(_e,cx) => {
         this.cursor=0; this.resultsScroll.scroll_to_item(0); cx.notify();
       });
-      this.entry.query.ref.on("submit",(_e,cx) => { this.selectTemplate(this.results()[this.cursor] || null); cx.notify(); });
+      this.entry.query.ref.on("submit",(_e,cx) => {
+        if (this.menu || this.choice!==undefined) return;
+        const options=this.results();
+        if (this.cursor>options.length) {
+          this.seekTemplate(0);
+          cx.notify();
+          return;
+        }
+        this.selectTemplate(options[this.cursor] || null);
+        cx.notify();
+      });
       this.entry.name.ref.on("change",(_e,cx) => { this.review = null; cx.notify(); });
       this.entry.name.ref.on("submit",(_e,cx) => { this.create();cx.notify(); });
       // The workspace restores pane focus after mounting the mod.
@@ -128,89 +114,7 @@ export default class Workbench extends View {
   words() {
     const pref = cn({op:"preferences"});
     this.preferences = pref;
-    const lang = language(pref.locale);
-    return {...lang, en:pref.locale==="en",l:key => pref.locale!=="en" && Object.hasOwn(zh,key) ? zh[key] : lang.l(key)};
-  }
-
-  read() {
-    if (this.dialog || this.layoutDialog) return;
-    const views = cn({op:"team_views"}) || [];
-    const opt = this.options;
-    this.view = views.find(v => this.docked ? v.active && v.page==="team" :
-      v.space===opt.space && v.page===this.page && (v.id || "")===(opt.team || ""));
-    if (this.page==="create") readEntry(this);
-    if (this.page==="team" && (!this.view || this.view.project !== this.scope.project)) {
-      this.cache = this.current = null;
-      this.data = {crews:[]};
-      this.unavailable = this.t.l("The workspace is unavailable.");
-      return;
-    }
-    const id = this.docked ? this.view?.id : opt.team;
-    if (this.docked) {
-      if (this.current !== id) this.switchDraft(this.view);
-      if (this.current !== id) { this.error = ""; this.notice = ""; }
-      this.scope = {space:this.view?.space,project:this.view?.project};
-    }
-    this.current = id;
-    // Looking at a turn can change its indicator without changing the team database.
-    const key = JSON.stringify([cn({op:"revision",roles:true}),id,this.scope,this.offset]);
-    if (key === this.cache) return;
-    this.data = {crews:[]};
-    try {
-      if (this.page === "team" || this.docked) {
-        if (id) {
-          const next = cn({op:"team_snapshot",...this.scope,id,page:this.offset,size:50});
-          if (next.team.id !== id || next.team.space !== this.scope.space || next.team.project !== this.scope.project)
-            throw Error(this.t.l("The workspace is unavailable."));
-          if (!this.docked && !this.showPeople && !this.form) {
-            // A late receipt can remove a tall diagnostic, and a terminal
-            // prompt can appear without a new message. Follow these layout
-            // changes only if the reader was at the bottom before this update.
-            const latest = JSON.stringify([next.feed[0]?.id,next.interactions?.map(c=>c.id),
-              next.feed.filter(m=>m.error || ["uncertain","failed","cancelled"].includes(m.state)).map(m=>[m.id,m.state]),
-              next.conversations.filter(r=>["waiting_permission","waiting_input","blocked","waiting_auth","waiting_startup"].includes(r.status))
-                .map(r=>[r.owner,r.status])]);
-            const incoming = !this.offset && this.latest !== latest;
-            if (this.sent || !this.cache || (incoming && this.nearBottom())) {
-              this.scroll.scroll_to_item(1);
-              this.unread = false;
-            } else if (incoming) this.unread = true;
-            this.latest = latest;
-          }
-          this.sent = false;
-          this.data = next;
-        }
-      } else this.data = cn({op:"templates",...(this.page==="create" ? this.scope : {})});
-      this.unavailable = "";
-    } catch(e) { this.unavailable = String(e.message ?? e); }
-    this.cache = key;
-  }
-
-  nearBottom() {
-    return this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 40;
-  }
-
-  switchDraft(view) {
-    // Keep unfinished role forms in this dock only. A draft belongs to a
-    // specific workspace, project, team and membership snapshot.
-    this.drafts ??= new Map();
-    this.menu = this.review = null;
-    if (this.form) {
-      this.form.menu = null;
-      this.drafts.set(this.current,this.form);
-      this.form = null;
-    }
-    const draft = this.drafts.get(view?.id);
-    if (draft && draft.target.space===view.space && draft.target.project===view.project) {
-      this.form = draft;
-      this.drafts.delete(view.id);
-    }
-    if (this.drafts.size > 4) {
-      const oldest = this.drafts.keys().next().value;
-      this.releaseForm(this.drafts.get(oldest));
-      this.drafts.delete(oldest);
-    }
-    this.scroll.scroll_to_item(0);
+    return language(pref.locale);
   }
 
   fail(message) { this.review = null; this.error = this.t.l(message); }
@@ -243,7 +147,8 @@ export default class Workbench extends View {
   }
 
   back() {
-    if (this.menu) this.menu = null;
+    if (current(this.search)) closeSearch(this.search);
+    else if (this.menu) this.menu = null;
     else if (this.composerReview || this.commandList) { this.composerReview=null; this.commandList=false; }
     else if (this.review) this.review = null;
     else if (this.form?.menu) this.form.menu = null;
@@ -269,16 +174,11 @@ export default class Workbench extends View {
       .child(button(t,"start",l("New team"),() => {
         if (!teamsEnabled()) return;
         const s = spaces().find(s => s.active && !s.machine);
-        if (s) run("tab.new",{mod:"herdr-cn",name:l("New team"),space:s.id,props:{page:"create",space:s.id,project:s.folder}});
+        if (s) run("tab.new",{mod:teamMod,name:l("New team"),space:s.id,props:{page:"create",space:s.id,project:s.folder}});
         else run("space.new");
       },"","team"));
     if (this.page === "create") return this.creation(t);
-    if (this.page === "templates") return column().gap(12)
-      .child(this.templates(t))
-      .child(row().w_full().gap(4).pt(3)
-        .child(button(t,"agent-settings",l("Agent settings"),() => run("app.settings",{section:"look"}),"plain","settings"))
-        .child(div().flex_1())
-        .child(button(t,"backup",l("Database backup"),() => this.mutate({op:"backup"},r => this.notice=r.path),"icon","archive")));
+    if (this.page === "templates") return templateLibrary(this,t);
     if (!this.data.team) return div();
     return this.showPeople ? this.memberCards(t) : this.feed(t);
   }
@@ -294,6 +194,9 @@ export default class Workbench extends View {
         .when(!!id,el=>el.child(button(t,"disabled-close",t.l("Close"),()=>closeOverlay(id))));
     }
     if (!checking()) this.read();
+    // Outside clicks or a dock switch detach the popup. Drop its response,
+    // query and pending ticket closures rather than pinning another form.
+    if (this.search && !current(this.search)) this.search=null;
     if (this.page==="create" || this.form?.target) this.syncLaunchPermission();
     if (this.review && !this.reviewCurrent()) this.review = null;
     const {l} = t;
@@ -326,10 +229,7 @@ export default class Workbench extends View {
             ["up","down","escape"].includes(e.key) && this.mentionAtCaret())
           return this.mentionMove(e.key,cx);
         if (e.key==="escape") this.back();
-        else if (this.entry && !this.menu && this.choice===undefined && ["up","down"].includes(e.key)) {
-          this.cursor = Math.max(0,Math.min(this.results().length,this.cursor+(e.key==="up"?-1:1)));
-          this.resultsScroll.scroll_to_item(this.cursor);
-        } else return;
+        else { this.moveTemplate(e.key,cx); return; }
         cx.stop_propagation();cx.notify();
       });
     if (this.layoutDialog) return layoutFrame(this,t,root.child(this.layoutEditor(t)));
@@ -357,4 +257,4 @@ export default class Workbench extends View {
   }
 }
 
-Object.assign(Workbench.prototype,forms,sessions,activity,permissions,dialogs,mentions,interactions,teamLayout,roleActions);
+Object.assign(Workbench.prototype,viewData,forms,sessions,activity,permissions,dialogs,mentions,interactions,teamLayout,roleActions);

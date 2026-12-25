@@ -1,12 +1,11 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { spaceControls, agentControls } from "./sidebar-controls.js";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
-import { sidebarDialog, templateButton } from "./team-actions.js";
-import { teamsEnabled } from "./teams.js";
+import { sidebarDialog, drawSidebarMenu, templateButton } from "./team-actions.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -73,7 +72,7 @@ export default class SheetSide extends View {
   }
 
   footer(t, narrow) {
-    const templates = teamsEnabled() && templateButton(t, narrow, this.button.bind(this));
+    const templates = templateButton(t, narrow, this.button.bind(this));
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
@@ -140,18 +139,12 @@ export default class SheetSide extends View {
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, list)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
-        .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
-          .on_click(toggleSidebar).child("»"))));
+        .child(this.button(t, "sheet-agents-expand", "chevron-right", "Expand sidebar", toggleSidebar))));
   }
 
   render() {
     const t = theme();
-    if (this.menu) {
-      const o = props();
-      if ((o?.renameTeam || o?.deleteTeam || ["team","role"].includes(o?.menu)) && !teamsEnabled())
-        return this.button(t,"disabled-close","x","Close",()=>closeOverlay(o.overlay));
-      return this.menu.render(t);
-    }
+    if (this.menu) return drawSidebarMenu(this,t,props());
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

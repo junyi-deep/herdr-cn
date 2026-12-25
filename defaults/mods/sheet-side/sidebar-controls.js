@@ -2,29 +2,29 @@ import { div } from "gpui-kit";
 import { h_flex, Popup } from "gpui-base";
 import { spaces } from "herdr";
 import { SidebarMenu, icon } from "./menus.js";
-import { categoriesVisible, newSpaceButton, openCategories, toggleCategories } from "./categories.js";
-import { sessionFilter, toggleSessionType } from "./workspace-tree.js";
+import { newSpaceButton, openCategories, toggleCategories } from "./categories.js";
+import { toggleSessionType } from "./workspace-tree.js";
 
 // Fold changes belong to this view's machines, workspaces and agent list.
 // Keep its popup in this VM, with the same keyboard handling as row menus.
 function sidebarPopup(side,t,id,glyph,label,items,active=false) {
   const open = side.dropdown?.id === id;
   const dismiss = () => { if (side.dropdown?.id === id) side.dropdown = null; };
-  const actions = items.map(item => ({...item,action:() => {
+  const actions = () => items().map(item => ({...item,action:() => {
     if (side.dropdown?.id !== id) return;
     if (!item.mark) dismiss();
     item.action();
   }}));
   const trigger = side.button(t,id,glyph,label,(_e,cx) => {
     if (open) dismiss();
-    else side.dropdown = {id,menu:new SidebarMenu({dismiss},cx,actions)};
+    else side.dropdown = {id,menu:new SidebarMenu({dismiss},cx,actions())};
     cx.notify();
   }).aria_selected(open || active).when(open || active,el => el.bg(t.selected))
     .when(active,el => el.relative().child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
   const popup = () => Popup.new(id+"-popup",trigger).anchor("top_right");
   if (!open) return popup();
   // Keep focus and the current keyboard row while updating checkmarks.
-  side.dropdown.menu.branch = actions;
+  side.dropdown.menu.branch = actions();
   // Outside capture runs for both bounds. A click on a row or the trigger
   // must still reach it. A click elsewhere should also work on the first try.
   let outside = 0;
@@ -49,7 +49,7 @@ function foldMenu(side,t,agents) {
       }
     }
   };
-  return sidebarPopup(side,t,agents ? "sheet-agent-fold" : "sheet-space-fold","expand-all",label,[
+  return sidebarPopup(side,t,agents ? "sheet-agent-fold" : "sheet-space-fold","expand-all",label,()=>[
     {label:"Expand all",action:() => fold(false)},
     {label:"Collapse all",action:() => fold(true)},
   ]);
@@ -60,11 +60,12 @@ export function agentControls(side,t,sort) {
 }
 
 export function spaceControls(side,t,narrow) {
-  const add = newSpaceButton(side,t);
+  const tree = side.spaces.tree;
+  const add = newSpaceButton(side,t,narrow ? undefined : tree.categories);
   if (narrow) return add;
-  const {selected,all,enabled} = sessionFilter();
-  const show = categoriesVisible();
-  const items = [["all","All","layers"],...(enabled?[["teams","Teams","team"]]:[]),["agents","Agent sessions","monitor"],
+  const {selected,all,enabled} = tree.filter;
+  const show = tree.categories.visible;
+  const items = () => [["all","All","layers"],...(enabled?[["teams","Teams","team"]]:[]),["agents","Agent sessions","monitor"],
     ["commands","Command lines","terminal"],["categories","Show categories","folder"]].map(([value,label,glyph]) => {
     const master = value === "all";
     const category = value === "categories";

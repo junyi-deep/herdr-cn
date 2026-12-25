@@ -1,6 +1,9 @@
+import { layoutOf, leaves, tabIndex, share, withRatio, depth, namesFor, draft, expected, validName,
+  remap, validLayout, moveTab } from "./layout-tree.js";
+import { openTeamOverlay, teamAssets } from "./identity.js";
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, ScrollHandle } from "gpui-base";
-import { cn, openOverlay, closeOverlay } from "herdr";
+import { cn, closeOverlay } from "herdr";
 import { button, column, label, text, title, fields, release } from "./controls.js";
 import { avatar, avatarPreset } from "./portraits.js";
 
@@ -11,18 +14,6 @@ const sides={left:["←","Left"],right:["→","Right"],top:["↑","Above"],botto
 // Ratios live only in the CN draft. Do not mutate the original tree: it is
 // also used for reset and the runtime's optimistic concurrency check.
 const gutter=10;
-const share=node=>node.ratio ?? 50;
-const validRatio=n=>n===undefined || (Number.isInteger(n) && n>=10 && n<=90);
-function withRatio(node,path,ratio) {
-  if (!path) {
-    const next={...node,ratio};
-    if (ratio===50) delete next.ratio;
-    return next;
-  }
-  const child=path[0];
-  return {...node,[child]:withRatio(node[child],path.slice(1),ratio)};
-}
-
 function adjust(d,handle,ratio,cx) {
   if (d.active!==handle.tab || !Number.isFinite(ratio)) return;
   const value=Math.max(handle.min,Math.min(handle.max,Math.round(ratio)));
@@ -73,41 +64,6 @@ function divider(view,t,d,tab,path,node,minA,minB) {
   return grip;
 }
 
-export const layoutOf = team => team.layout ?? team.crew.members.map(m=>m.id);
-export const leaves = node => typeof node==="string" ? [node] : [...leaves(node.a),...leaves(node.b)];
-const depth=n=>typeof n==="string" ? 0 : 1+Math.max(depth(n.a),depth(n.b));
-const namesFor=(owner,tree)=>tree.map((_,i)=>owner?.tab_names?.[i] || "");
-const draft=(tree,names)=>({tree,names:names || tree.map(()=>"")});
-const expected=team=>({expected_layout:layoutOf(team),expected_tab_names:namesFor(team,layoutOf(team))});
-const validName=s=>typeof s==="string" && [...s].length<=64 && !/[\u0000-\u001f\u007f-\u009f]/u.test(s);
-
-// Use stable draft keys for template rows. An ID can be edited, or temporarily
-// empty. Removing a leaf collapses its old split, preserving the surviving tab.
-function mapTree(node,map) {
-  if (typeof node==="string") return map(node);
-  const a=mapTree(node.a,map), b=mapTree(node.b,map);
-  return a==null || b==null ? a ?? b : {...node,a,b};
-}
-function remap(d,map,ids=[]) {
-  const tree=[], names=[];
-  d.tree.forEach((n,i)=>{
-    const next=mapTree(n,map);
-    if (next!=null) { tree.push(next); names.push(d.names[i]); }
-  });
-  const present=new Set(tree.flatMap(leaves));
-  for (const id of ids) if (!present.has(id)) { tree.push(id); names.push(""); }
-  return draft(tree,names);
-}
-
-function validLayout(original,{tree,names}) {
-  if (!Array.isArray(tree) || !Array.isArray(names) ||
-      tree.length!==names.length || !names.every(validName)) return false;
-  const remaining=new Set(original.flatMap(leaves));
-  const valid=(node,level)=>typeof node==="string" ? remaining.delete(node) :
-    level<8 && ["row","column"].includes(node?.axis) && validRatio(node.ratio) && valid(node.a,level+1) && valid(node.b,level+1);
-  return tree.every(n=>valid(n,0)) && !remaining.size;
-}
-
 // Read before previewing and before submission, even if the form hasn't
 // rendered since Apply. Only the originating mod instance can take the reply.
 function returned(d) {
@@ -119,28 +75,6 @@ function returned(d) {
   return d;
 }
 
-function moveTab(d,from,to,side) {
-  const src=d.tree.findIndex(n=>leaves(n).includes(from));
-  const dst=d.tree.findIndex(n=>leaves(n).includes(to));
-  if (src<0 || (dst<0 && side!=="last") || (side==="join" && dst===src) ||
-      (side!=="before" && to===from)) return;
-  const tree=[...d.tree],names=[...d.names];
-  const reduced=mapTree(tree[src],id=>id===from ? null:id);
-  const name=reduced==null ? names[src] : "";
-  if (reduced==null) { tree.splice(src,1); names.splice(src,1); }
-  else tree[src]=reduced;
-  const i=side==="last" ? tree.length : dst-(reduced==null && src<dst ? 1:0);
-  if (side==="before" || side==="last") {
-    tree.splice(i,0,from); names.splice(i,0,name);
-  } else if (side==="join") tree[i]={axis:"row",a:tree[i],b:from};
-  else {
-    const first=side==="left" || side==="top";
-    tree[i]=mapTree(tree[i],id=>id!==to ? id : {axis:["left","right"].includes(side)?"row":"column",
-      a:first ? from:to,b:first ? to:from});
-  }
-  return {tree,names,index:i};
-}
-
 function edge({local_position:p,bounds:b}) {
   const x=p.x/b.width, y=p.y/b.height;
   return Math.min(x,1-x)<=Math.min(y,1-y) ? (x<.5?"left":"right") : (y<.5?"top":"bottom");
@@ -149,7 +83,7 @@ const inside=(p,b)=>b && p.x>=b.x && p.y>=b.y && p.x<b.x+b.width && p.y<b.y+b.he
 function open(props) {
   // Native overlay dimensions are fixed at open. Resize our own surface
   // within the transparent modal so the live draft and inputs stay mounted.
-  openOverlay({mod:"herdr-cn",kind:"dialog",frame:"none",modal:true,width:1,height:1,props:{page:"layout-edit",...props}});
+  openTeamOverlay(1,{page:"layout-edit",...props},1);
 }
 
 function previewIcon(t,tree) {
@@ -425,7 +359,7 @@ export const teamLayout = {
         .on_mouse_move(drop(to,"join",i))
         .when(i===active,el=>el.bg(t.surface).border_color(t.input))
         .when(hover,el=>el.bg(t.selected).border_color(t.accent))
-        .child(svg("mods/herdr-cn/layout-grid.svg").size(15).text_color(i===active?t.foreground:t.muted).flex_none())
+        .child(svg(teamAssets+"layout-grid.svg").size(15).text_color(i===active?t.foreground:t.muted).flex_none())
         .child(text(captionText,i===active?t.foreground:t.muted).font_medium().truncate());
     };
     const insert=(tree,i)=>{
@@ -451,12 +385,13 @@ export const teamLayout = {
           .child(svg("mods/workspace-chrome/plus.svg").size(14)).child(label(t,l("New tab"))))))
       .child(button(t,"layout-rename",l("Rename tab"),()=>this.renameTab(active),"icon","square-pen",
         l("Rename tab")+" · "+caption(d,active)).flex_none());
+    const positions=tabIndex(d.tree);
     const source=m=>control(t,"source-"+m.id,l("Move session")+" · "+m.name,()=>select(m.id,true))
       .w_full().h(40).px(8).justify_start().gap(8).cursor_grab().flex_none().aria_selected(moving===m.id)
       .on_mouse_down("left",start(m.id))
       .when(moving===m.id,el=>el.bg(t.selected).border_color(t.input))
       .child(face(t,m,26)).child(text(m.name,t.foreground).truncate().flex_1())
-      .child(label(t,String(1+d.tree.findIndex(n=>leaves(n).includes(m.id)))).flex_none().min_w(16).text_center());
+      .child(label(t,String(1+positions.get(m.id))).flex_none().min_w(16).text_center());
     // The scroller measures its immediate child. Carry both minimums up the
     // split tree so every tile is reachable even on a short, narrow preview.
     const tile=(node,path="")=>{
@@ -513,7 +448,7 @@ export const teamLayout = {
       .on_window_mouse_up("left",end).on_window_mouse_move(track)
       .child(h_flex().w_full().min_w(0).h(56).px(this.wide?18:10).gap(this.smallRoles?4:8).items_center()
         .flex_none().border_b(1).border_color(t.border)
-        .when(!this.smallRoles,el=>el.child(svg("mods/herdr-cn/layout-grid.svg").size(18).flex_none().text_color(t.muted)))
+        .when(!this.smallRoles,el=>el.child(svg(teamAssets+"layout-grid.svg").size(18).flex_none().text_color(t.muted)))
         .child(title(t,l("Session layout")).text_size(this.smallRoles?15:17).line_height("24px")
           .flex_1().truncate().tooltip(l("Session layout")))
         .child(button(t,"layout-reset",l("Reset"),reset,"plain").flex_none().px(this.smallRoles?6:10))
