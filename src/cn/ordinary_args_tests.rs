@@ -134,6 +134,22 @@ fn shell_started_cli_uses_foreground_arguments_and_never_parses_an_arbitrary_com
 }
 
 #[test]
+fn a_manual_windows_claude_uses_the_foreground_not_the_login_prompt() {
+    let mut r = json!({
+        "pid": 41,
+        "argv": ["powershell.exe", "-NoExit", "-Command", "prompt hook"],
+        "foreground": {"name": "claude.exe", "pid": 42,
+            "argv": [r"C:\Tools\claude.exe", "--dangerously-skip-permissions", "private prompt"]}
+    });
+    assert_eq!(
+        restored(r.clone(), ID),
+        ["--dangerously-skip-permissions", "--resume", ID]
+    );
+    r["foreground"] = Value::Null;
+    assert!(capture(&r).is_none());
+}
+
+#[test]
 fn windows_and_npm_launchers_supply_no_executable_or_script_to_restore() {
     for argv in [
         json!([

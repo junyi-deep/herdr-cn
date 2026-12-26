@@ -82,6 +82,7 @@ impl AppWindow {
     // Revalidate before reattach_if_needed can reuse a short address.
     // Preserve the ordering: a handoff or dropped view already requires sync.
     pub(in crate::window) fn team_listing_changed(&mut self) -> bool {
+        crate::cn::ordinary::observe();
         self.recover_team_returns()
             || self.check_team_handoffs(true)
             || (!self.swapped.is_empty()

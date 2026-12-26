@@ -23,12 +23,17 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "ordinary_watch.rs"]
+mod monitor;
+pub(super) use monitor::{checkpoint, watch};
+pub(crate) use monitor::{observe, reconnect};
+
 static SKIPPED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn take_warning() -> bool {
     SKIPPED.swap(false, Ordering::Relaxed)
 }
 
-fn layout(core: &Core) -> Option<(Model, u64)> {
+pub(super) fn layout(core: &Core, timeout: Duration) -> Option<(Model, u64)> {
     let Outcome::Read(doc, version) = mirror_sync::round_timeout(
         core,
         Work {
@@ -36,7 +41,7 @@ fn layout(core: &Core) -> Option<(Model, u64)> {
             version: 0,
             write: None,
         },
-        Duration::from_secs(2),
+        timeout,
     )
     .1
     else {
@@ -103,6 +108,7 @@ fn capture(
     space: &crate::model::Space,
     tab: &str,
     pane: &str,
+    previous: Option<&Saved>,
 ) -> Option<Saved> {
     let labels = &r["labels"];
     let address = r["address"].as_str()?;
@@ -131,11 +137,8 @@ fn capture(
         .map(PathBuf::from)
         .unwrap_or_else(|| initial_cwd.clone());
     let session = id(r, &agent, &home, &cwd, args.explicit)?;
-    native::check_session(&agent, &home, &cwd, &session).ok()??;
     let executable = PathBuf::from(agent_path(&agent)?);
-    launcher(&agent, &executable).ok()?;
-    ordinary_args::resume(&agent, &args.flags, &session)?;
-    Some(Saved {
+    let row = Saved {
         core: core.hello["core"]["id"].as_str()?.to_owned(),
         space: space.id.clone(),
         tab: tab.into(),
@@ -146,6 +149,7 @@ fn capture(
         created_ms: r["created_ms"].as_u64()?,
         pid: u32::try_from(r["pid"].as_u64()?).ok()?,
         turn: r["turn"].as_u64().unwrap_or(0),
+        working: hc::status_word(&r["status"]) == "working",
         folder: space.folder.clone().into(),
         cwd,
         initial_cwd,
@@ -154,21 +158,43 @@ fn capture(
         flags: args.flags,
         session,
         executable,
-    })
+    };
+    // Foreground and native registration can change without a new PTY.
+    // Re-read them above; avoid rescanning the whole history directory per
+    // turn. The launch path still unconditionally revalidates the history.
+    if !previous.is_some_and(|old| {
+        old.core == row.core
+            && old.agent == row.agent
+            && old.session == row.session
+            && old.executable == row.executable
+            && old.cwd == row.cwd
+            && old.home == row.home
+    }) {
+        native::check_session(&row.agent, &row.home, &row.cwd, &row.session).ok()??;
+        launcher(&row.agent, &row.executable).ok()?;
+    }
+    Some(row)
 }
 
-fn collect(core: &Core) -> Option<Vec<Saved>> {
-    let (model, _) = layout(core)?;
+fn collect(core: &Core, previous: &[Saved], timeout: Duration) -> Option<Vec<Saved>> {
     let mut list = core
-        .call_timeout("terminal.list", json!({}), Duration::from_secs(2))
+        .call_timeout("terminal.list", json!({}), timeout)
         .ok()?;
     let mut by_addr = HashMap::new();
     for r in list["terminals"].as_array_mut()? {
         if r["state"] != "live" {
             continue;
         }
-        by_addr.insert(r["address"].as_str()?.to_owned(), r.take());
+        let addr = r["address"].as_str()?;
+        if is_local_terminal(addr) && by_addr.insert(addr.to_owned(), r.take()).is_some() {
+            return None;
+        }
     }
+    if by_addr.is_empty() {
+        return Some(vec![]);
+    }
+    let (model, _) = layout(core, timeout)?;
+    let prior: HashMap<_, _> = previous.iter().map(|s| (s.address.as_str(), s)).collect();
     let mut saved = Vec::new();
     for space in &model.spaces {
         if space.machine.is_some() {
@@ -179,20 +205,14 @@ fn collect(core: &Core) -> Option<Vec<Saved>> {
                 let Some(row) = p.terminal().and_then(|a| by_addr.get(a)) else {
                     continue;
                 };
-                if let Some(s) = capture(core, row, space, &tab.id, &p.id) {
+                let last = prior.get(row["address"].as_str()?).copied();
+                if let Some(s) = capture(core, row, space, &tab.id, &p.id, last) {
                     saved.push(s);
                 }
             }
         }
     }
     Some(ordinary_store::independent(saved))
-}
-
-pub(super) fn save(core: &Core) {
-    let rows = collect(core).unwrap_or_default();
-    if ordinary_store::save(&mods::app_dir(), &rows).is_err() {
-        tracing::warn!("Could not checkpoint local agent sessions");
-    }
 }
 
 fn address(model: &Model, s: &Saved) -> bool {
@@ -271,7 +291,7 @@ fn resume(core: &Core, s: &Saved, record: &Value) -> Option<()> {
         &mut env,
     )
     .ok()?;
-    let (mut model, version) = layout(core)?;
+    let (mut model, version) = layout(core, Duration::from_secs(2))?;
     if !address(&model, s) || !ordinary_store::parked(s, &get(core, &s.address)?) {
         return None;
     }
@@ -283,6 +303,9 @@ fn resume(core: &Core, s: &Saved, record: &Value) -> Option<()> {
     if let (Some(cols), Some(rows)) = (record["cols"].as_u64(), record["rows"].as_u64()) {
         start["size"] = json!({"cols":cols,"rows":rows});
     }
+    if super::STOPPING.load(Ordering::Acquire) {
+        return None;
+    }
     let started = core
         .call_timeout("terminal.run", start, Duration::from_secs(5))
         .ok()?;
@@ -291,6 +314,7 @@ fn resume(core: &Core, s: &Saved, record: &Value) -> Option<()> {
     let new = get(core, next)?;
     if new["state"] != "live"
         || new["address"] != next
+        || new["created_ms"].as_u64().is_none_or(|n| n == 0)
         || new["labels"]["herdr.launch"] != token
         || new["labels"]["herdr.space"] != s.space
         || !ordinary_store::parked(s, &get(core, &s.address)?)
@@ -308,6 +332,26 @@ fn resume(core: &Core, s: &Saved, record: &Value) -> Option<()> {
     ) {
         return None;
     }
+    // Only attach the tab label once the new leaf is committed. A stale
+    // document must not force an unadopted PTY into a tab chosen elsewhere.
+    let live = get(core, next)?;
+    if live["address"] != next
+        || live["state"] != "live"
+        || live["created_ms"] != new["created_ms"]
+        || live["labels"]["herdr.launch"] != token
+        || live["labels"]["herdr.space"] != s.space
+        || live["labels"]["herdr.tab"]
+            .as_str()
+            .is_some_and(|tab| !tab.is_empty())
+    {
+        return None;
+    }
+    core.call_timeout(
+        "terminal.label",
+        json!({"terminal":next,"labels":{"herdr.tab":s.tab}}),
+        Duration::from_secs(2),
+    )
+    .ok()?;
     // Use the upstream park semantics. Do not kill a shell or its children.
     if !ordinary_store::parked(s, &get(core, &s.address)?) {
         return None;
@@ -329,6 +373,7 @@ fn resume(core: &Core, s: &Saved, record: &Value) -> Option<()> {
 }
 
 pub(super) fn restore(core: &Core) {
+    super::ordinary_names::recover(core);
     let Ok(rows) = ordinary_store::take(&mods::app_dir()) else {
         SKIPPED.store(true, Ordering::Relaxed);
         return;
@@ -355,11 +400,15 @@ pub(super) fn restore(core: &Core) {
             std::thread::sleep(Duration::from_millis(80));
             record = get(core, &s.address);
         }
-        let Some(r) = record else { continue };
-        if r["state"] != "live" || r["pid"] == s.pid || r["created_ms"] != s.created_ms {
+        let Some(r) = record else {
+            SKIPPED.store(true, Ordering::Relaxed);
+            continue;
+        };
+        if r["state"] == "live" && r["pid"] == s.pid && r["created_ms"] == s.created_ms {
             continue;
         }
-        if resume(core, s, &r).is_none() {
+        if r["state"] != "live" || r["created_ms"] != s.created_ms || resume(core, s, &r).is_none()
+        {
             SKIPPED.store(true, Ordering::Relaxed);
         }
     }
@@ -368,7 +417,7 @@ pub(super) fn restore(core: &Core) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn saved() -> Saved {
+    pub(super) fn saved() -> Saved {
         let dir = std::env::temp_dir();
         Saved {
             core: "c".into(),
@@ -380,6 +429,7 @@ mod tests {
             created_ms: 1,
             pid: 42,
             turn: 1,
+            working: false,
             folder: dir.clone(),
             home: dir.clone(),
             launch: "l".into(),
@@ -403,6 +453,7 @@ mod tests {
             Tab::new("a", "Work", "p1", "t1"),
         );
         assert!(m.split("p1", Axis::Column, "p2", "t2"));
+        m.tab_mut("a").unwrap().root.find_mut("p1").unwrap().title = Some("Review".into());
         m.add_tab_unselected("s", Tab::new("b", "Work", "p3", "t3"));
         let original = Document::capture(&m, None);
         for (key, value) in [
@@ -420,12 +471,42 @@ mod tests {
         assert_eq!(original, Document::capture(&m, None));
         replace(&mut m, &row, "t4").unwrap();
         assert_eq!(m.all_addresses(), ["t4", "t2", "t3"]);
+        let tab = m.space("s").unwrap().tab("a").unwrap();
+        assert_eq!(tab.name, "Work");
+        assert_eq!(
+            tab.root.find("p1").unwrap().title.as_deref(),
+            Some("Review")
+        );
         assert!(replace(&mut m, &row, "t5").is_none());
         let mut changed = row.clone();
         changed.address = "t4".into();
         replace(&mut m, &changed, "t1").unwrap();
         assert_eq!(original, Document::capture(&m, None));
     }
+    #[test]
+    fn failed_core_reads_are_not_an_authoritative_empty_listing() {
+        for response in [
+            None,
+            Some(json!({})),
+            Some(json!({"terminals":[{"state":"live"}]})),
+            Some(json!({"terminals":[{"state":"live","address":"t1"}]})),
+        ] {
+            let core = hc::with_test_rpc(move |req| {
+                if req["method"] == "terminal.list" {
+                    return response.clone().map(Ok);
+                }
+                Some(Err(json!({"message":"disconnected"})))
+            });
+            assert!(collect(&core, &[], Duration::from_millis(50)).is_none());
+        }
+        let core = hc::with_test_rpc(|_| Some(Ok(json!({"terminals":[]}))));
+        assert!(
+            collect(&core, &[], Duration::from_secs(1))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn conflicting_or_non_session_reports_do_not_provide_recovery_authority() {
         let s = saved();

@@ -1,4 +1,4 @@
-//! One shutdown snapshot per application profile. Claim by rename before
+//! One live checkpoint per application profile. Claim by rename before
 //! decoding, so a crash or a second window never retries an uncertain launch.
 //! The caller filters CLI options before saving and checks them again on use.
 use herdr_cn_runtime::is_local_terminal;
@@ -23,7 +23,7 @@ const IO: &str = "无法安全存取普通会话恢复记录 / Cannot access ses
 // winner's exclusive read or delete. Never retry a claimed conversation.
 static CHECKPOINT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Saved {
     pub core: String,
@@ -34,6 +34,10 @@ pub(super) struct Saved {
     pub address: String,
     pub created_ms: u64,
     pub turn: u64,
+    // Core ends a working turn when it loses a holder. Old checkpoints
+    // have no such evidence and must still match the original turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
     pub launch: String,
     pub pid: u32,
     pub folder: PathBuf,
@@ -174,6 +178,13 @@ fn restrict(file: &fs::File) -> io::Result<()> {
 }
 
 fn write(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private(dir, NAME, bytes)
+}
+
+pub(super) fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, INVALID));
+    }
     let tmp = dir.join(format!(".ordinary-{}.tmp", Uuid::new_v4()));
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -194,7 +205,7 @@ fn write(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, dir.join(NAME))
+        fs::rename(&tmp, dir.join(name))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -219,7 +230,7 @@ pub(super) fn save(dir: &Path, rows: &[Saved]) -> Result<(), String> {
     write(dir, &bytes).map_err(|_| IO.into())
 }
 
-fn read(path: &Path) -> Result<Vec<Saved>, String> {
+pub(super) fn read_private(path: &Path) -> Result<Vec<u8>, String> {
     if !path.symlink_metadata().is_ok_and(|m| private(&m)) {
         return Err(INVALID.into());
     }
@@ -246,7 +257,11 @@ fn read(path: &Path) -> Result<Vec<Saved>, String> {
     if bytes.len() as u64 > LIMIT {
         return Err(INVALID.into());
     }
-    let rows: Vec<Saved> = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    Ok(bytes)
+}
+
+fn read(path: &Path) -> Result<Vec<Saved>, String> {
+    let rows: Vec<Saved> = serde_json::from_slice(&read_private(path)?).map_err(|_| INVALID)?;
     validate(&rows)?;
     Ok(rows)
 }
@@ -296,6 +311,23 @@ fn gone(pid: u32) -> bool {
     }
 }
 
+// Core 0.1.23 on Windows starts its default shell with a prompt hook to
+// track the working directory. Recognize only that exact argument, never
+// execute it or accept generic -Command (including Core's __resume helper).
+// Recheck this against the pinned Windows binary on a Core upgrade.
+fn core_prompt(options: &[Value]) -> bool {
+    let [stay, flag, body] = options else {
+        return false;
+    };
+    stay == "-NoExit"
+        && flag == "-Command"
+        && body.as_str().is_some_and(|s| {
+            s.len() == 266
+                && crate::update::sha256(s.as_bytes())
+                    == "8e1a9c3b70051f30554792d4f2e14345bf3fe9042181ce6c6f1ae804504a053d"
+        })
+}
+
 fn shell(argv: &Value) -> Option<String> {
     let (command, options) = argv.as_array()?.split_first()?;
     let name = Path::new(command.as_str()?)
@@ -307,10 +339,11 @@ fn shell(argv: &Value) -> Option<String> {
         "sh" | "zsh" | "bash" | "fish" | "dash" | "ksh" | "nu" => {
             &["-l", "-i", "-li", "-il", "--login", "--interactive"]
         }
-        #[cfg(windows)]
-        "cmd" | "cmd.exe" => &["/d", "/q"],
-        #[cfg(windows)]
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+        "cmd" | "cmd.exe" if cfg!(windows) => &["/d", "/q"],
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" if cfg!(windows) => {
+            if core_prompt(options) {
+                return Some(name);
+            }
             &["-nologo", "-noexit", "-noprofile", "-login"]
         }
         _ => return None,
@@ -338,21 +371,40 @@ pub(super) fn parked(s: &Saved, record: &Value) -> bool {
         return false;
     };
     let same_cwd = |v: &Value| {
-        v.as_str()
-            .is_some_and(|p| Path::new(p) == s.initial_cwd || Path::new(p) == s.cwd)
+        let Some(path) = v.as_str().map(Path::new) else {
+            return false;
+        };
+        if path == s.initial_cwd || path == s.cwd {
+            return true;
+        }
+        // Windows PowerShell may expand a short (8.3) directory name.
+        // Require a positive filesystem match, never a case-folded prefix.
+        #[cfg(windows)]
+        if path.is_absolute()
+            && let Ok(actual) = path.canonicalize()
+        {
+            return [&s.initial_cwd, &s.cwd]
+                .into_iter()
+                .any(|dir| dir.canonicalize().is_ok_and(|p| p == actual));
+        }
+        false
     };
     let label = |key: &str, value: &str| labels.get(key).map_or(value.is_empty(), |v| v == value);
     let fg = &record["foreground"];
-    let foreground_shell = if fg.is_null() {
-        cfg!(windows)
-    } else {
-        fg["pid"] == pid
-            && fg["name"]
-                .as_str()
-                .is_some_and(|n| n.trim_start_matches('-').eq_ignore_ascii_case(&name))
-            && shell(&fg["argv"]).as_ref() == Some(&name)
-            && same_cwd(&fg["cwd"])
-    };
+    // On Windows the initial list can predate the first job observation.
+    // The root argv alone may also describe Core's own resume operation.
+    let foreground_shell = fg["pid"] == pid
+        && fg["name"].as_str().is_some_and(|n| {
+            let process = n.trim_start_matches('-');
+            process.eq_ignore_ascii_case(&name)
+                || (cfg!(target_os = "macos")
+                    && process == "bash"
+                    && name == "sh"
+                    && record["argv"][0] == "/bin/sh"
+                    && fg["argv"][0] == "/bin/sh")
+        })
+        && shell(&fg["argv"]).as_ref() == Some(&name)
+        && same_cwd(&fg["cwd"]);
     valid(s)
         && record["address"] == s.address
         && record["created_ms"] == s.created_ms
@@ -363,7 +415,9 @@ pub(super) fn parked(s: &Saved, record: &Value) -> bool {
         && record["reason"].is_null()
         && record["status"].is_null()
         && record["reported"] == false
-        && (record["turn"] == 0 || record["turn"] == s.turn)
+        && (record["turn"] == 0
+            || record["turn"] == s.turn
+            || (s.working && s.turn.checked_add(1).is_some_and(|n| record["turn"] == n)))
         && same_cwd(&record["cwd"])
         && foreground_shell
         && label("herdr.space", &s.space)

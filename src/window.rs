@@ -961,6 +961,7 @@ impl AppWindow {
             loop {
                 let Ok(core) = this.update(cx, |this, _| this.core.clone()) else { break };
                 core.closed().await;
+                if this.update(cx, |this, _| crate::cn::ordinary_names::remember(&core, this.documents.get(""), &this.model)).is_err() { break; }
                 tracing::warn!("lost the core; reconnecting");
                 crate::telemetry::count("core_lost");
                 let mut failures = 0u32;
@@ -975,7 +976,9 @@ impl AppWindow {
                         }).is_err() { return; }
                     }
                     cx.background_executor().timer(delay).await;
-                    if let Ok(core) = cx.background_executor().spawn(async { crate::setup::connect() }).await {
+                    if let Ok(core) = cx.background_executor().spawn(async {
+                        crate::setup::connect().inspect(|fresh| crate::cn::ordinary::reconnect(fresh))
+                    }).await {
                         break core;
                     }
                     failures = failures.saturating_add(1);
@@ -2451,6 +2454,7 @@ impl AppWindow {
             let result = crate::mirror_sync::round_timeout(&self.core, work, deadline.saturating_duration_since(Instant::now()));
             self.documents_updated(None, vec![result], window, cx);
         }
+        crate::cn::ordinary_names::remember(&self.core, self.documents.get(""), &self.model);
         self.save_view();
     }
 
@@ -4378,10 +4382,7 @@ impl AppWindow {
                     match crate::update::apply(crate::update::Apply::Explicit) {
                         Ok(true) => {}
                         Ok(false) => return self.fail("no update is ready yet"),
-                        Err(error) => {
-                            let reason = format!("Couldn't replace Herdr's files: {error}.");
-                            return self.fail(if cfg!(windows) { format!("Close Herdr's terminals (or restart Windows) and try again. {reason}") } else { reason });
-                        }
+                        Err(error) => return self.fail(error.to_string()),
                     }
                     self.drain_documents(window, cx);
                 }

@@ -229,6 +229,7 @@ fn main() {
                         });
                     }
                 }
+                cn::checkpoint_for_exit();
                 mods::finish_shared();
                 telemetry::quit();
                 let _ = update::apply(update::Apply::Automatic);

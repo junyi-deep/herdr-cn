@@ -5,10 +5,13 @@
 use herdr_cn_update::{self as network, Release as AppRelease};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::settings::UpdateMode;
+
+mod cn_install;
+pub use cn_install::{after_update, restart_bundled};
 
 const EVERY: Duration = Duration::from_secs(60 * 60);
 /// After a failed check or download (offline, a damaged file).
@@ -299,6 +302,8 @@ impl Updater {
             crate::update_notes::cache(&release.notes, manual);
         }
         tracing::info!("downloading Herdr {version}");
+        #[cfg(windows)]
+        let _install = network::windows_install::reserve(root).map_err(|e| e.to_string())?;
         let work = beside(root, ".download");
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -541,14 +546,7 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
 /// A receipt is published only after the archive and its executable were verified.
 /// Legacy stages without one are left for the normal checker to download again.
 fn staged_version(root: &Path) -> Option<String> {
-    let staged = beside(root, ".new");
-    let receipt = beside(root, ".new.json");
-    let release = network::manifest(&std::fs::read(&receipt).ok()?).ok()?;
-    if let Err(e) = release.verify_tree(&staged) {
-        tracing::warn!("update: {e}");
-        return None;
-    }
-    (version_of(&staged).as_deref() == Some(release.version.as_str())).then_some(release.version)
+    cn_install::staged_release(root).map(|release| release.version)
 }
 
 fn verified_stage(root: &Path) -> Option<String> {
@@ -575,8 +573,7 @@ pub fn leave_install_folder() {
 
 /// Puts the downloaded version in place of this one. The running app keeps
 /// its files open, so it can go on until it quits. Ok(false) means nothing is ready.
-/// Windows lets a running program's folder be renamed, not deleted: the old
-/// one goes on the next start (`after_update`).
+/// Windows keeps byte-identical Core files in place when possible.
 #[derive(Clone, Copy)]
 pub enum Apply {
     Automatic,
@@ -593,24 +590,8 @@ pub fn apply(apply: Apply) -> std::io::Result<bool> {
     if !allows_apply(state.mode, disabled_by_env(), apply) || state.ready.is_none() {
         return Ok(false);
     }
-    if state.ready != verified_stage(&root) {
-        state.ready = None;
-        let error = "暂存包已损坏，请重新下载 / Staged update failed integrity check";
-        state.error = Some(error.into());
-        return Err(std::io::Error::other(error));
-    }
-    let owner = OWNER
-        .get()
-        .ok_or_else(|| std::io::Error::other("Core 或数据库尚未就绪 / Runtime not healthy"))?;
-    if let Err(e) = crate::cn::prepare_update() {
-        state.error = Some(e.clone());
-        return Err(std::io::Error::other(e));
-    }
-    let marker_body = serde_json::json!({"from":env!("CARGO_PKG_VERSION"),"to":state.ready,"core_id":owner});
-    if let Err(error) = crate::persist::write_atomic(&marker(), marker_body.to_string()).and_then(|_| swap(&root)) {
-        let _ = std::fs::remove_file(marker());
-        crate::cn::update_aborted();
-        state.error = Some(format!("替换失败，请关闭占用文件的程序后重试 / Swap blocked ({error})"));
+    if let Err(error) = cn_install::commit(&root, &mut state) {
+        state.error = Some(error.to_string());
         return Err(error);
     }
     state.ready = None;
@@ -636,17 +617,9 @@ fn replace_install(root: &Path, staged: &Path, old: &Path) -> std::io::Result<()
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn replace_install(root: &Path, staged: &Path, old: &Path) -> std::io::Result<()> {
-    fn move_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-        for wait in [50, 100, 200] {
-            match std::fs::rename(from, to) {
-                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(wait)),
-                result => return result,
-            }
-        }
-        std::fs::rename(from, to)
-    }
+    use std::fs::rename as move_dir;
     move_dir(root, old)?;
     if let Err(error) = move_dir(staged, root) {
         if let Err(rollback) = move_dir(old, root) {
@@ -660,6 +633,7 @@ fn replace_install(root: &Path, staged: &Path, old: &Path) -> std::io::Result<()
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn swap(root: &Path) -> std::io::Result<()> {
     let staged = beside(root, ".new");
     let old = beside(root, ".old");
@@ -755,97 +729,21 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     }
 }
 
-fn marker() -> PathBuf {
-    crate::mods::app_dir().join(".updated")
-}
-
-static OWNER: OnceLock<String> = OnceLock::new();
-
-/// A helper locked by a previous Core must not be killed. The local restart
-/// RPC leaves programs running under their existing terminal holders.
-pub fn restart_bundled() -> Result<(), String> {
-    if checks_app().is_none() || !marker().exists() {
-        return Ok(());
-    }
-    let failure = "无法验证升级的 Core 会话，请检查运行目录 / Cannot verify upgraded Core ownership";
-    let marker: serde_json::Value = serde_json::from_slice(&std::fs::read(marker()).map_err(|e| e.to_string())?).map_err(|_| failure)?;
-    if marker["to"] != env!("CARGO_PKG_VERSION") {
-        return Ok(());
-    }
-    let (session, socket) = crate::core_bin::endpoint(&crate::mods::app_dir());
-    let owner = marker["core_id"].as_str().filter(|v| !v.is_empty()).ok_or(failure)?;
-    let call = |action: &str| -> Result<serde_json::Value, String> {
-        let out = crate::core_bin::command()
-            .env("HC_SESSION", &session)
-            .env("HC_SOCKET", &socket)
-            .args(["--json", "server", action])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(failure.into());
-        }
-        serde_json::from_slice(&out.stdout).map_err(|_| failure.into())
-    };
-    // status may not start a stopped Core. The normal connect path handles that.
-    let Ok(status) = call("status") else { return Ok(()) };
-    if status["core"]["id"] != owner {
-        return Err(failure.into());
-    }
-    if status["version"] != crate::core_bin::PIN || cfg!(windows) {
-        let next = call("restart")?;
-        if next["core"]["id"] != owner || next["version"] != crate::core_bin::PIN {
-            return Err(failure.into());
-        }
-    }
-    Ok(())
-}
-
-fn matches_update(marker: &serde_json::Value, owner: &str) -> bool {
-    marker["to"] == env!("CARGO_PKG_VERSION") && !owner.is_empty() && marker["core_id"] == owner
-}
-
-/// Only called after the host has validated Core and opened/migrated the
-/// scheduler database. Never roll old code onto a newer database automatically.
-pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
-    let Some(root) = checks_app() else { return };
-    let Some(owner) = connected.hello["core"]["id"].as_str() else {
-        return;
-    };
-    let owner = owner.to_owned();
-    if matches!(marker().try_exists(), Ok(false)) {
-        let _ = OWNER.set(owner);
-        return;
-    }
-    std::thread::spawn(move || {
-        let expected = std::fs::read(marker()).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .is_some_and(|record| matches_update(&record, &owner));
-        if !expected || !connected
-            .call("server.status", serde_json::json!({}))
-            .is_ok_and(|s| s["version"] == crate::core_bin::PIN && s["core"]["id"] == connected.hello["core"]["id"])
-        {
-            UPDATER.state.lock().unwrap().error =
-                Some("升级版本或 Core 健康检查失败，已保留旧版本 / Update health check failed. Previous version retained".into());
-            return;
-        }
-        let old = beside(&root, ".old");
-        if old.exists()
-            && let Err(err) = std::fs::remove_dir_all(&old)
-        {
-            tracing::warn!("Waiting for old program handles to close: {err}");
-        }
-        if std::fs::remove_file(marker()).is_ok() {
-            let _ = OWNER.set(owner);
-        } else {
-            UPDATER.state.lock().unwrap().error = Some("升级记录无法清理，请检查目录权限 / Cannot clear upgrade marker. Check permissions".into());
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::cn_install::{matches_update, restart_required};
+
+    #[test]
+    fn only_unchanged_in_place_core_skips_the_windows_restart() {
+        let pin = serde_json::json!({"version":crate::core_bin::PIN});
+        let keep = serde_json::json!({"keep_core":true});
+        assert!(!restart_required(&keep, &pin, true));
+        assert!(restart_required(&keep, &serde_json::json!({"version":"other"}), true));
+        assert!(restart_required(&serde_json::json!({}), &pin, true));
+        assert!(restart_required(&serde_json::json!({"keep_core":false}), &pin, true));
+        assert!(!restart_required(&serde_json::json!({}), &pin, false));
+    }
 
     #[test]
     fn rollback_or_foreign_core_never_authorizes_cleanup() {
@@ -928,7 +826,7 @@ mod tests {
         std::fs::remove_dir_all(work).unwrap();
     }
 
-    // Windows' remove_dir_all deletes the file blocker, so the swap goes through there.
+    // Windows install transactions have their own tests in herdr-cn-update.
     #[cfg(unix)]
     #[test]
     fn failed_swap_keeps_the_download_and_reports_the_os_error() {
@@ -951,6 +849,7 @@ mod tests {
         std::fs::remove_dir_all(work).unwrap();
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn replacing_a_bundle_preserves_the_previous_copy_and_user_files() {
         let work = std::env::temp_dir().join(format!("herdr-cn-swap-{}", std::process::id()));
@@ -968,6 +867,7 @@ mod tests {
         std::fs::remove_dir_all(work).unwrap();
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn failed_install_restores_the_previous_version() {
         let work = std::env::temp_dir().join(format!("herdr-update-rollback-{}", std::process::id()));

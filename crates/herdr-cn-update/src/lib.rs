@@ -3,6 +3,8 @@
 mod api;
 mod credential;
 mod network;
+#[cfg(any(windows, test))]
+pub mod windows_install;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 pub use network::{child_proxy_env, download, read, save, start_json_post};
 use ring::{
@@ -132,11 +134,26 @@ pub fn manifest(bytes: &[u8]) -> Result<Release, String> {
 
 /// Use the same deterministic digest as packaging/release.py. Verify all
 /// files before starting any staged executable, including on crash recovery.
-fn digest_tree(root: &Path) -> Result<String, String> {
+type Inventory = std::collections::BTreeMap<String, [u8; 32]>;
+
+fn inventory(root: &Path) -> Result<Inventory, String> {
+    fn kind(path: &Path) -> Result<fs::FileType, String> {
+        let meta = path.symlink_metadata().map_err(io)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Junctions can look like directories. Never descend through one
+            // when picking the files an update will replace.
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(INTEGRITY.into());
+            }
+        }
+        Ok(meta.file_type())
+    }
     fn walk(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
         for child in fs::read_dir(dir).map_err(io)? {
             let item = child.map_err(io)?;
-            let kind = item.file_type().map_err(io)?;
+            let kind = kind(&item.path())?;
             if kind.is_dir() {
                 walk(&item.path(), paths)?
             } else if kind.is_file() {
@@ -147,7 +164,7 @@ fn digest_tree(root: &Path) -> Result<String, String> {
         }
         Ok(())
     }
-    if !root.symlink_metadata().map_err(io)?.is_dir() {
+    if !kind(root)?.is_dir() {
         return Err(INTEGRITY.into());
     }
     let mut paths = Vec::new();
@@ -160,20 +177,28 @@ fn digest_tree(root: &Path) -> Result<String, String> {
             .to_str()
             .ok_or(INTEGRITY)?
             .replace('\\', "/");
-        if items.insert(name, file).is_some() {
+        if items.insert(name, file_hash(&file)?).is_some() {
             return Err(INTEGRITY.into());
         }
     }
     if items.is_empty() {
         return Err(INTEGRITY.into());
     }
+    Ok(items)
+}
+
+fn digest_tree(root: &Path) -> Result<String, String> {
+    Ok(digest_inventory(&inventory(root)?))
+}
+
+fn digest_inventory(items: &Inventory) -> String {
     let mut tree = Sha256::new();
-    for (name, path) in items {
+    for (name, hash) in items {
         tree.update(name.as_bytes());
         tree.update([0]);
-        tree.update(file_hash(&path)?);
+        tree.update(hash);
     }
-    Ok(format!("{:x}", tree.finalize()))
+    format!("{:x}", tree.finalize())
 }
 
 impl Release {

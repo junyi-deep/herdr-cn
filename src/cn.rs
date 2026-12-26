@@ -5,6 +5,7 @@ mod proxy;
 pub(crate) mod team_mod;
 pub(crate) mod ordinary;
 mod ordinary_args;
+pub(crate) mod ordinary_names;
 mod ordinary_store;
 pub(crate) mod relocate;
 pub(crate) mod team_control;
@@ -228,6 +229,7 @@ pub fn start(core: Arc<Core>) -> bool {
     match RUNTIME.get_or_init(|| Runtime::start_teams(mods::app_dir(), adapter::Local)) {
         Ok(_) => {
             ordinary::restore(&core);
+            ordinary::watch();
             true
         }
         Err(e) => {
@@ -376,6 +378,11 @@ fn preview_stays_in_project_and_rejects_binary_or_oversize_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 pub fn prepare_update() -> Result<(), String> {
+    // The first attempt can be blocked by a Windows file lock. Preserve
+    // identities before any interruption, even if the swap never starts.
+    if !STOPPING.load(Ordering::Acquire) && runtime().is_ok() {
+        ordinary::checkpoint(false);
+    }
     runtime()?.prepare_update()
 }
 pub fn update_aborted() {
@@ -387,9 +394,12 @@ pub fn stop_dispatch() {
     STOPPING.store(true, Ordering::Release);
     if let Ok(r) = runtime() {
         r.freeze();
-        if let Some(core) = CORE.read().unwrap().clone() {
-            ordinary::save(&core);
-        }
+        ordinary::observe();
+    }
+}
+pub fn checkpoint_for_exit() {
+    if runtime().is_ok() {
+        ordinary::checkpoint(true);
     }
 }
 pub fn shutdown() {

@@ -27,6 +27,7 @@ fn row() -> Saved {
         address: "t1".into(),
         created_ms: 321,
         turn: 4,
+        working: false,
         pid: 2_000_000_000,
         folder: home.clone(),
         initial_cwd: home.clone(),
@@ -147,15 +148,22 @@ fn forged_ambiguous_or_unfiltered_rows_are_never_restored() {
     }
     let mut extra = json!([first]);
     extra[0]["task"] = json!("private task");
-    for bad in [
-        serde_json::to_vec(&extra).unwrap(),
-        b"[".to_vec(),
-        vec![b' '; LIMIT as usize + 1],
-    ] {
+    for bad in [serde_json::to_vec(&extra).unwrap(), b"[".to_vec()] {
         write(dir, &bad).unwrap();
         assert!(take(dir).is_err());
         assert!(take(dir).unwrap().is_empty());
     }
+    assert!(write(dir, &vec![b' '; LIMIT as usize + 1]).is_err());
+    write(dir, b"[]").unwrap();
+    // An oversized file arriving outside the writer must also fail on read.
+    OpenOptions::new()
+        .write(true)
+        .open(dir.join(NAME))
+        .unwrap()
+        .set_len(LIMIT + 1)
+        .unwrap();
+    assert!(take(dir).is_err());
+    assert!(take(dir).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -188,6 +196,11 @@ fn only_a_fresh_empty_shell_at_the_original_address_can_be_replaced() {
     assert!(parked(&s, &retained));
     retained["turn"] = json!(s.turn + 1);
     assert!(!parked(&s, &retained));
+    s.working = true;
+    assert!(parked(&s, &retained));
+    retained["turn"] = json!(s.turn + 2);
+    assert!(!parked(&s, &retained));
+    s.working = false;
     for (path, value) in [
         ("/address", json!("t2")),
         ("/created_ms", json!(123)),
@@ -197,6 +210,7 @@ fn only_a_fresh_empty_shell_at_the_original_address_can_be_replaced() {
         ("/turn", json!(1)),
         ("/reported", json!(true)),
         ("/cwd", json!(s.home.join("elsewhere"))),
+        ("/foreground", Value::Null),
         ("/foreground/cwd", json!(s.home.join("elsewhere"))),
         ("/foreground/name", json!("node")),
         ("/foreground/argv", json!(["/bin/zsh", "-c", "exit"])),
@@ -227,4 +241,60 @@ fn only_a_fresh_empty_shell_at_the_original_address_can_be_replaced() {
     assert!(parked(&s, &moved));
     s.pid = std::process::id();
     assert!(!parked(&s, &moved));
+}
+
+#[test]
+fn system_login_shell_may_have_the_macos_bash_process_name() {
+    let s = row();
+    let mut r = parked_shell(&s);
+    r["argv"] = json!(["/bin/sh", "-l"]);
+    r["foreground"]["name"] = json!("bash");
+    r["foreground"]["argv"] = r["argv"].clone();
+    assert_eq!(parked(&s, &r), cfg!(target_os = "macos"));
+    for argv in [json!(["/other/sh", "-l"]), json!(["/bin/sh", "-c", "run"])] {
+        r["foreground"]["argv"] = argv;
+        assert!(!parked(&s, &r));
+    }
+}
+
+#[test]
+fn a_powershell_command_or_unobserved_launch_is_not_an_idle_prompt() {
+    for args in [
+        json!(["-NoExit", "-Command", "start-agent"]),
+        json!(["-NoExit", "-Command", " ".repeat(266)]),
+        json!(["-NoExit", "-Command", "__resume", "anything"]),
+    ] {
+        assert!(!core_prompt(args.as_array().unwrap()));
+    }
+}
+
+// Point at the unpacked, checksum-verified Windows release when re-pinning
+// Core. Check bytes in place without running or copying any Core code here.
+#[test]
+#[ignore = "requires HERDR_CN_TEST_WINDOWS_CORE pointing at the pinned Windows executable"]
+fn released_windows_prompt_matches_only_the_exact_core_hook() {
+    let exe = fs::read(std::env::var_os("HERDR_CN_TEST_WINDOWS_CORE").unwrap()).unwrap();
+    let marker = b"$global:__hc_prompt";
+    let offset = exe
+        .windows(marker.len())
+        .position(|part| part == marker)
+        .unwrap();
+    let body = std::str::from_utf8(&exe[offset..offset + 266]).unwrap();
+    let mut args = json!(["-NoExit", "-Command", body]);
+    assert!(core_prompt(args.as_array().unwrap()));
+    args[2] = json!(format!("{body} "));
+    assert!(!core_prompt(args.as_array().unwrap()));
+    args[2] = json!(format!("{}!", &body[1..]));
+    assert!(!core_prompt(args.as_array().unwrap()));
+    #[cfg(windows)]
+    for name in ["pwsh.exe", "powershell.exe"] {
+        let s = row();
+        let mut r = parked_shell(&s);
+        r["argv"] = json!([name, "-NoExit", "-Command", body]);
+        r["foreground"]["name"] = json!(name);
+        r["foreground"]["argv"] = r["argv"].clone();
+        assert!(parked(&s, &r));
+        r["foreground"]["argv"][3] = json!("__resume");
+        assert!(!parked(&s, &r));
+    }
 }
