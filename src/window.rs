@@ -4047,6 +4047,7 @@ impl AppWindow {
             "terminal.copy" | "terminal.paste" | "terminal.paste_image" => {
                 if let Some(t) = self.focused_terminal(window, cx) {
                     t.view.update(cx, |v, cx| match name {
+                        "terminal.paste" | "terminal.paste_image" if person && v.paste_claude(name, self.live.get(&t.address), window, cx) => {}
                         "terminal.paste" => v.paste(cx),
                         "terminal.paste_image" => v.paste_image(cx),
                         // A command, not a key: copy and leave the selection.
@@ -8397,6 +8398,7 @@ export default class TestSettings extends Settings {
     }
 
     include!("window/team_tests.rs");
+    include!("window/claude_paste_tests.rs");
 
     #[test]
     fn layout_terminals_survive_stream_loss_until_confirmed_closed() {

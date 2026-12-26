@@ -1,6 +1,11 @@
 # herdr-cn
 
-## [0.3.11] - 2026-12-26
+## [0.3.11] - 2026-12-27
+
+### Claude Code 图片粘贴
+
+- **截图可直接粘贴到本机 Claude Code 分屏。** Windows 用 Ctrl+V、Shift+Insert 或 Ctrl+Shift+V，macOS 用 ⌘V 或 Ctrl+V。等输入框出现 `[Image #1]` 后再发送。可连续粘贴多张，切换分屏或提前按回车会取消还在处理的图片。
+- 图片副本存放在应用数据目录的 `clipboard-images` 中。下次成功粘贴图片时清理已满 7 天的副本。
 
 ### Windows 升级与普通会话恢复
 

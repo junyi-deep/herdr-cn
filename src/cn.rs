@@ -1,6 +1,8 @@
 //! App-owned bridge. A mod subscribes through the same invalidation path as
 //! spaces and panes. Neither the database nor the dispatcher lives in a view.
 mod adapter;
+pub(crate) mod claude_paste;
+mod clipboard_file;
 mod proxy;
 pub(crate) mod team_mod;
 pub(crate) mod ordinary;

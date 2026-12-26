@@ -47,6 +47,24 @@ fn agent_name(name: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn foreground_claude(fg: &Value) -> bool {
+    let name = fg["name"].as_str().unwrap_or_default();
+    let direct = agent_name(name) == Some("claude");
+    if !direct && !matches!(base(name).as_str(), "node" | "npx") {
+        return false;
+    }
+    let argv = &fg["argv"];
+    let Some(program) = argv[0].as_str().filter(|s| !s.is_empty()) else {
+        return direct;
+    };
+    // Only inspect the executable and, for JS launchers, the package entry.
+    if matches!(base(program).as_str(), "node" | "npx") {
+        let entry = argv[1].as_str().unwrap_or_default();
+        return matches!(launcher(&[program.into(), entry.into()]), Some(("claude", _)));
+    }
+    direct && agent_name(program) == Some("claude")
+}
+
 fn launcher(argv: &[String]) -> Option<(&'static str, &[String])> {
     let (program, rest) = argv.split_first()?;
     if let Some(agent) = agent_name(program) {

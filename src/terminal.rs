@@ -1,6 +1,7 @@
 //! A pane showing one core terminal: bytes in from the core, frames drawn
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
+mod claude_paste;
 mod drag_paths;
 
 use crate::hc::{Core, Stream};
@@ -220,6 +221,7 @@ pub struct TerminalView {
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
+    image_pastes: claude_paste::Queue,
     grid: Rc<RefCell<Grid>>,
     focus: FocusHandle,
     was_focused: bool,
@@ -422,6 +424,7 @@ impl TerminalView {
             link_click_resolver: None,
             right_click_to_program: false,
             sending: Vec::new(),
+            image_pastes: Default::default(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
@@ -670,6 +673,7 @@ impl TerminalView {
     }
 
     pub fn detach(&self) {
+        self.image_pastes.invalidate();
         let g = self.grid.borrow();
         if let Some(ch) = g.channel {
             g.core.detach(ch);
@@ -823,6 +827,7 @@ impl TerminalView {
 
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.image_pastes.invalidate();
         self.focus_seen = true;
         self.pending_focus = false;
         if self.was_focused {
@@ -845,12 +850,17 @@ impl TerminalView {
     }
 
     fn send(&self, bytes: &[u8]) {
+        if self.image_pastes.pending() && (bytes.contains(&b'\r') || bytes.contains(&b'\n')) {
+            self.image_pastes.invalidate();
+        }
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
             g.vt.scroll_to_bottom();
+            #[cfg(test)]
+            self.image_pastes.sent.borrow_mut().push(bytes.to_vec());
             g.core.input(ch, bytes);
         }
     }
@@ -994,6 +1004,10 @@ impl TerminalView {
     /// if dropped; an image alone (a screenshot) as Ctrl+V pastes it.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
+        self.paste_item(item, cx);
+    }
+
+    fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
@@ -1244,6 +1258,7 @@ impl TerminalView {
 
     fn send_key_event(&mut self, ev: &KeyDownEvent, force_alt: bool, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
+        if k.key == "enter" { self.image_pastes.invalidate(); }
         // Typing clears a selection, as in Herdr.
         if !k.key.starts_with("shift") && !k.key.starts_with("control") && !k.key.starts_with("alt") {
             self.clear_selection(cx);
@@ -3297,6 +3312,7 @@ impl Render for TerminalView {
         let focused = terminal_focused || search_focused;
         let focus_seen = std::mem::replace(&mut self.focus_seen, true);
         if focused != self.was_focused {
+            if !focused { self.image_pastes.invalidate(); }
             self.was_focused = focused;
             let g = self.grid.borrow();
             // Restoring the window's focus handle is passive.
@@ -3351,7 +3367,7 @@ impl Render for TerminalView {
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
                         "terminal.copy" => Some(Box::new(gpui_base::input::Copy)),
-                        "terminal.paste" => Some(Box::new(gpui_base::input::Paste)),
+                        "terminal.paste" | "terminal.paste_image" => Some(Box::new(gpui_base::input::Paste)),
                         _ => None,
                     };
                     if let Some(action) = action {

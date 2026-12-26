@@ -134,7 +134,7 @@ fn private(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn restrict(file: &fs::File) -> io::Result<()> {
+pub(super) fn restrict(file: &fs::File) -> io::Result<()> {
     use std::{os::windows::io::AsRawHandle, ptr};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -280,7 +280,7 @@ pub(super) fn take(dir: &Path) -> Result<Vec<Saved>, String> {
 }
 
 #[cfg(unix)]
-fn gone(pid: u32) -> bool {
+pub(super) fn gone(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -292,7 +292,7 @@ fn gone(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn gone(pid: u32) -> bool {
+pub(super) fn gone(pid: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE},
         System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
