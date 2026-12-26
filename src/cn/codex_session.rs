@@ -410,6 +410,25 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn codex_writer_matches_only_one_active_thread_and_the_original_folder() {
+        // single_writer inspects every vnode descriptor of the target PID.
+        // Unrelated parallel tests can close a descriptor between the listing
+        // and the per-fd query, which must fail closed in the real probe.
+        const CHILD: &str = "HERDR_TEST_CODEX_WRITER";
+        const TEST: &str = "cn::adapter::codex_session::tests::codex_writer_matches_only_one_active_thread_and_the_original_folder";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         let home = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let cwd = home.join("demo");
         let locks = home.join("thread-writer-locks");
