@@ -22,6 +22,14 @@
 | 中文显示与提示 | 翻译通过 CN 词典及桥接选择应用范围。自有 Mod 负责自己的文案。Shell 和 GPUI 补足键盘焦点下视口内的提示层 | 检查中英文、第三方 Mod、鼠标和键盘焦点。官方提供相同翻译范围和焦点提示后删除相应补丁 |
 | 固定 Core、代理和升级 | [独立更新模块](../crates/herdr-cn-update) 与 [CN 启动适配](../src/cn/adapter.rs) 承担策略。App 仍须在连接、进程创建和更新入口执行这些策略 | 按[验收索引](cn-acceptance.md)检查固定路径、代理、签名和恢复。官方可配置等价的连接、网络和发行策略后再替换接入 |
 
+## App 31788417 → 369a3365
+
+三方合并核对 21 个路径，覆盖 3 个提交。没有子模块、公开 API 或文件重命名变化。同步 QuickJS JIT 0.14.2 的宿主和运行时、异步闭包回归测试、Syntect 有界解析及 Markdown 高亮测试。锁定依赖使用官方提交，移除旧的 `rquickjs-compat` 包，更新 `deny.toml`、LLRT 声明、许可清单和第三方声明。
+
+- 官方 `release.yml` 将 Intel Mac 验证命令的文件名移至 `-verify_arch` 前。CN 仅分发 Apple Silicon 和 Windows x64，[打包验证](../packaging/package.py) 已按该顺序校验 ARM64，保留原签名、回执和发布流程。若将来复用官方打包任务，核对两端归档和架构后移除对应的本地验证。
+- Cargo 工作区继续排除两个独立 CN crate，保留其依赖和 Windows 安装功能。合并锁文件时保留 CN 的 SQLite 依赖并引入上游新依赖，使用 `cargo metadata --locked` 检查。新引擎预生成的 Win64 类型已纠正，移除 CN 的 JIT 适配层。
+- 官方 `standard/fetch.rs` 的类型数组复制逻辑与 CN 的代理处理并存，`tests/standard_runtime.rs` 继续检查视图偏移和截断流。对应上游差异仍为 96 和 9 行，未增加源码差异额度。代理和 Windows 兼容性补丁的撤销条件见下文。
+
 ## Claude Code 图片粘贴
 
 对照 App `31788417`。Mod 无法同时读取原生剪贴板位图、确认当前终端输入通道和复用 VT 拖放编码。图像处理和身份核对独立于官方文件。
@@ -120,7 +128,7 @@ Core 接管可以保留存活的终端。完全停止后，重新创建的 shell
 | --- | --- | --- |
 | `engine/quickjs/mod.rs` | 两个依赖测试使用系统路径构造带代次标志的模块名。Windows 规范路径不能拼接 POSIX 分隔符。生产解析器仍核对代次与规范目录。另复用组件预算常量 | 同目录不同代次分别命中，外部依赖、入口和相对模块可加载，越界模块明确由目录边界校验拒绝 |
 | `process.rs`、`tests/standard_runtime.rs` | 仅修改夹具。子进程无 PATH，测试从系统解释器定位系统程序。LLRT 文本节点按快照实际编码比对 | 保留空环境、超时和进程树清理检查，完整核对快照中的 Windows 路径及其余字段 |
-| `vendor/quickjs-jit-runtime/cn-abi`、`engine/quickjs/mod.rs` | 固定的 QuickJS 0.12.11 在 Win64 预生成绑定中把 `size_t` 声明为 32 位，读取缓冲区的长度与偏移时会发生覆盖。Windows 对目标头文件启用 bindgen，通过独立模块将 JIT 使用的非负枚举值按其无符号接口提供。保留有符号状态和原生函数签名。其他平台直接转发 | 编译期检查宽度，默认优化下验证带偏移的视图、压缩往返及截断拒绝。上游绑定修正且相同检查通过后移除适配模块、依赖转接与对应清单项 |
+| `engine/quickjs/mod.rs`、`tests/standard_runtime.rs` | QuickJS JIT 0.14.2 的 Win64 MSVC 预生成绑定提供 64 位 `size_t`、无符号 JIT 枚举和 `JS_JIT_SLOT_NONE`。已删除 `cn-abi`、强制 bindgen 及依赖转接 | 保留编译期宽度断言和带偏移的压缩视图、截断拒绝测试。官方引入等价断言和回归测试后移除 |
 | `runtime.rs` | 仅在显示本地诊断时识别反斜杠前缀，不改变磁盘路径、访问判定或复制的原始诊断 | 相对化当前目录下的路径，外部路径和同名前缀的相邻目录保持原样 |
 | `engine/quickjs/standard/net.rs`、`tests/network.rs` | 本地关闭 TCP 时系统可能已经发送 EOF，但异步读取仍未被唤醒。每个 Socket 通过关闭信号通知读写任务，同时保留系统 shutdown。WebSocket 关闭测试在服务端核对对端的关闭帧，避免用本地写出完成代表握手完成 | 本机环回的两个挂起读在原 150 毫秒内结束，重复关闭安全，关闭后读为 EOF、写入失败，对端收到 EOF。WebSocket 要求服务端在 1 秒内收到关闭应答，再按原 10 毫秒步长核对关闭后的写入拒绝原因 |
 | `component_registry.rs`、`tests/render.rs` | 嵌套数组在进入 Rust 检查前可耗尽 JS 栈。没有保留状态时直接交给原转换器。有状态时迭代展开数组，JS 遍历与 Rust 共享 32 层和 10,000 节点上限 | 深度边界、过深、循环、总量、保留状态身份及伪造凭据测试通过。保持原有 50 毫秒渲染时限和 Rust 端校验 |

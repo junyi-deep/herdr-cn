@@ -4,13 +4,13 @@ import { cn } from "herdr";
 import { readEntry } from "./workspaces.js";
 
 export const viewData = {
-  read() {
+  read(cx) {
     if (this.dialog || this.layoutDialog) return;
     const opt = this.options;
     const views = this.page==="templates" && opt.overlay ? [] : cn({op:"team_views"}) || [];
     this.view = views.find(v => this.docked ? v.active && v.page==="team" :
       v.space===opt.space && v.page===this.page && (v.id || "")===(opt.team || ""));
-    if (this.page==="create") readEntry(this);
+    if (this.page==="create") readEntry(this,cx);
     if (this.page==="team" && (!this.view || this.view.project !== this.scope.project)) {
       this.cache = this.current = null;
       this.data = {crews:[]};

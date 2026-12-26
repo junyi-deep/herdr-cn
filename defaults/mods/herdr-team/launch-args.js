@@ -30,6 +30,17 @@ export function resetLaunch(view) {
   view.launchDraft=null;
 }
 
+// Two agents per role. Only the active CLI's draft can be submitted. Keep the
+// other set of arguments local to this editor until the workspace changes.
+export function swapLaunchDraft(view,id) {
+  const d=view.launchDraft;
+  if (!d) return;
+  d.parked ??= new Map();
+  const active=d.changes.get(id), saved=d.parked.get(id);
+  if (active) d.parked.set(id,active); else d.parked.delete(id);
+  if (saved) d.changes.set(id,saved); else d.changes.delete(id);
+}
+
 export function backLaunch(view) {
   const d=view.launchDraft;
   if (!d?.edit && !d?.review) return false;
@@ -54,6 +65,7 @@ function newDraft(members) {
 
 function startEdit(view,d,agent,member) {
   if (view.closed || view.launchDraft!==d || d.edit || d.review) return;
+  if (member && !d.members.includes(member)) return;
   view.menu=view.review=null;
   view.error="";
   const previous=member ? launchText(launchOptions(changed(d,member))) : "";

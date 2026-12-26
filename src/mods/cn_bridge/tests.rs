@@ -220,6 +220,11 @@ fn launch_options_require_the_original_dialog_and_active_team_pane() {
             .authorize(&json!({"op":"team_create","launch_args":[]}))
             .is_err()
     );
+    assert!(
+        editor
+            .authorize(&json!({"op":"team_create","agent_overrides":{"dev":"codex"}}))
+            .is_err()
+    );
     publish_team_views(
         json!([{"page":"team","id":"a","active":true,"space":"s","project":"/p","pane":"p2"}]),
     );
@@ -339,6 +344,12 @@ fn creation_binds_the_active_form_and_the_selected_local_workspace_by_id() {
     for op in ["team_sources", "team_create", "workspace_permission_reset"] {
         let req = json!({"op":op,"space":"b","project":"/b","origin":"p1"});
         assert!(panel.authorize(&req).is_ok());
+        let mut override_req = req.clone();
+        override_req["agent_overrides"] = json!({"dev":"codex"});
+        assert_eq!(panel.authorize(&override_req).is_ok(), op == "team_create");
+        assert!(stale.authorize(&override_req).is_err());
+        override_req["origin"] = json!("p2");
+        assert!(panel.authorize(&override_req).is_err());
         assert!(stale.authorize(&req).is_err());
         assert!(moved.authorize(&req).is_err());
         assert!(team.authorize(&req).is_err());

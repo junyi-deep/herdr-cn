@@ -329,7 +329,8 @@ impl Scope {
         if op.starts_with("layout_draft.") && !self.team {
             return Err("layout drafts require the team panel");
         }
-        if req.get("launch_args").is_some() && (op != "team_create" || self.create_origin.is_none())
+        if (req.get("launch_args").is_some() || req.get("agent_overrides").is_some())
+            && (op != "team_create" || self.create_origin.is_none())
         {
             return Err("launch overrides require the team creation form");
         }

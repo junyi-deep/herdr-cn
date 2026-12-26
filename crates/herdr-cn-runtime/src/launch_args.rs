@@ -145,6 +145,37 @@ fn override_member(member: &mut Member, change: &Value) -> Result<()> {
     Ok(())
 }
 
+// Apply only to the verified template's team-local copy. Even a flag understood
+// by both programs (e.g. --model) can refer to a different resource on the other
+// CLI. Validate any new launch options against that CLI's empty baseline.
+pub(super) fn override_agents(crew: &mut Crew, overrides: &Value) -> Result<()> {
+    const INVALID_AGENT: &str = "请检查角色与智能体 / Invalid role or agent";
+    let entries = overrides.as_object().context(INVALID_AGENT)?;
+    ensure!(
+        !crew.members.is_empty() && entries.len() <= crew.members.len(),
+        INVALID_AGENT
+    );
+    for (id, agent) in entries {
+        let member = crew
+            .members
+            .iter_mut()
+            .find(|m| m.id == *id)
+            .context(INVALID_AGENT)?;
+        let agent = agent.as_str().context(INVALID_AGENT)?;
+        ensure!(
+            matches!(agent, "claude" | "codex")
+                && matches!(member.agent.as_str(), "claude" | "codex"),
+            INVALID_AGENT
+        );
+        if member.agent != agent {
+            member.agent = agent.to_owned();
+            member.cli.clear();
+            member.args.clear();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn override_template(crew: &mut Crew, overrides: &Value) -> Result<()> {
     let entries = overrides.as_array().context(INVALID)?;
     ensure!(entries.len() <= crew.members.len(), "{INVALID}");

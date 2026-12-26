@@ -35,6 +35,126 @@ fn edit(data: &Value, which: usize, args: Value, op: &str) -> Value {
 }
 
 #[test]
+fn agent_overrides_preflight_only_the_new_claude_settings() {
+    let tmp = TempDir::new().unwrap();
+    let rt = crate::Runtime::start_teams(tmp.path().into(), Agents).unwrap();
+    rt.request(json!({"op":"save_crew","crew":{"id":"pair","name":"Pair","members":[
+        {"id":"前端","agent":"claude","role":"Dev","args":["--settings","old.json"]},
+        {"id":"后端","agent":"codex","role":"QA","cli":tmp.path().join("codex"),"args":["-c","x=1"]}
+    ]}})).unwrap();
+    let template = rt.request(json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let request = json!({"op":"team_create","name":"Review","space":"s","project":tmp.path(),
+        "origin":"p1","template":template,"agent_overrides":{"前端":"codex","后端":"claude"},
+        "launch_args":[{"member":"前端","args":["--profile","dev"]},
+                       {"member":"后端","args":["--settings","qa.json"]}]});
+    let targets = rt.preview_role_settings(&request).unwrap();
+    assert_eq!(targets.len(), 1);
+    let role = &targets[0].member;
+    assert_eq!(role.id, "后端");
+    assert_eq!(role.agent, "claude");
+    assert!(role.cli.is_empty());
+    assert_eq!(role.args, ["--settings", "qa.json"]);
+    assert_eq!(
+        rt.request(json!({"op":"teams","space":"s"})).unwrap()["teams"],
+        json!([])
+    );
+    let team = rt.request(request).unwrap();
+    let data = rt
+        .request(
+            json!({"op":"team_snapshot","space":"s","project":tmp.path(),
+        "id":team["id"]}),
+        )
+        .unwrap();
+    let members = &data["team"]["crew"]["members"];
+    assert_eq!(members[0]["args"], json!(["--profile", "dev"]));
+    assert_eq!(members[0]["agent"], "codex");
+    assert_eq!(members[1]["args"], json!(role.args));
+    assert_eq!(members[1]["agent"], "claude");
+    assert_eq!(
+        rt.request(json!({"op":"templates"})).unwrap()["crews"][0],
+        template
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn agent_overrides_bind_sources_atomically_without_rewriting_the_template() {
+    let tmp = TempDir::new().unwrap();
+    let mut s = open(tmp.path());
+    let binary = tmp.path().join("custom-claude");
+    s.request(&json!({"op":"save_crew","crew":{"id":"dev","name":"Dev","members":[
+        {"id":"a","agent":"claude","role":"Dev","cli":binary,"args":["--verbose"],"prompt":"Study"},
+        {"id":"b","agent":"claude","role":"QA","cli":binary,"args":["--model","default"]}
+    ]}})).unwrap();
+    let template = s.request(&json!({"op":"templates"})).unwrap()["crews"][0].clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    let create = json!({"op":"team_create","name":"Test","operation_id":"create",
+        "space":"s","project":tmp.path(),"origin":"p1","template":template,"workspace_choice":"",
+        "agent_overrides":{"a":"codex","b":"claude"},
+        "sources":{"a":{"mode":"resume","id":id},"b":{"mode":"fork","id":id}}});
+    let mut stale = template.clone();
+    stale["members"][0]["agent"] = json!("codex");
+    for (key, value) in [
+        ("template", stale),
+        ("origin", Value::Null),
+        ("agent_overrides", json!([])),
+        ("agent_overrides", json!({"a":"shell"})),
+        ("agent_overrides", json!({"absent":"codex"})),
+        ("agent_overrides", json!({"a":{"cli":binary}})),
+        ("permission", json!("full")),
+        ("launch_args", json!([{"member":"a","args":["--verbose"]}])),
+        (
+            "launch_args",
+            json!([{"member":"a","args":["--dangerously-bypass-approvals-and-sandbox"]}]),
+        ),
+    ] {
+        let mut invalid = create.clone();
+        invalid[key] = value;
+        assert!(s.request(&invalid).is_err(), "{key}");
+    }
+    // Fail after the first reservation. Neither the role nor workspace consent
+    // should survive, and the identical operation ID is still safe to use.
+    let mut duplicate = create.clone();
+    duplicate["agent_overrides"]["b"] = json!("codex");
+    duplicate["sources"]["b"]["mode"] = json!("resume");
+    assert!(s.request(&duplicate).is_err());
+    assert!(crate::native::reserved(&s.db, "codex").unwrap().is_empty());
+    assert!(prepare(&mut s, true).unwrap().is_none());
+    assert_eq!(
+        s.request(&json!({"op":"teams","space":"s"})).unwrap()["teams"],
+        json!([])
+    );
+    let team = s.request(&create).unwrap();
+    assert_eq!(s.request(&create).unwrap(), team);
+    drop(s);
+    let mut s = open(tmp.path());
+    let data = s
+        .request(
+            &json!({"op":"team_snapshot","space":"s","project":tmp.path(),
+        "id":team["id"]}),
+        )
+        .unwrap();
+    let mut expected = template.clone();
+    expected["members"][0]["agent"] = json!("codex");
+    expected["members"][0]["cli"] = json!("");
+    expected["members"][0]["args"] = json!([]);
+    assert_eq!(data["team"]["crew"], expected);
+    assert_eq!(
+        s.request(&json!({"op":"templates"})).unwrap()["crews"][0],
+        template
+    );
+    for row in data["conversations"].as_array().unwrap() {
+        let t = target(&s.db, row["owner"].as_str().unwrap()).unwrap();
+        let member = row["member"].as_str().unwrap();
+        assert_eq!(
+            t.member.agent,
+            if member == "a" { "codex" } else { "claude" }
+        );
+        assert_eq!(json!(t.source), create["sources"][member]);
+    }
+}
+
+#[test]
 fn only_reviewed_roles_restart_with_their_own_history_and_original_permissions() {
     let dir = TempDir::new().unwrap();
     let rt = crate::Runtime::start_teams(dir.path().into(), Agents).unwrap();

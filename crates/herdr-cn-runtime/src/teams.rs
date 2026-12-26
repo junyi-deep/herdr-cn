@@ -478,6 +478,10 @@ pub fn mutate(db: &Connection, v: &Value) -> Result<Value> {
             c.validate()?;
             c
         };
+        if let Some(overrides) = v.get("agent_overrides") {
+            required(v, "origin")?;
+            launch_args::override_agents(&mut crew, overrides)?;
+        }
         if let Some(overrides) = v.get("launch_args") {
             launch_args::override_template(&mut crew, overrides)?;
         }

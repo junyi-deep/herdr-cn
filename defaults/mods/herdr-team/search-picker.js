@@ -27,7 +27,7 @@ export function initSearch(view,cx) {
     const panel = view.search;
     if (!current(panel)) return;
     const item = matches(panel)[panel.cursor];
-    if (item) panel.choose(item,!!e.shift);
+    if (item) panel.choose(item,!!e.shift,cx);
     cx.notify();
   });
 }

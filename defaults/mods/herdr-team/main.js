@@ -11,6 +11,7 @@ import { initSearch, closeSearch, current } from "./search-picker.js";
 import { viewData } from "./view-data.js";
 import { sessions } from "./sessions.js";
 import { backLaunch } from "./launch-args.js";
+import { backBatch } from "./session-batch.js";
 import { batchDialog, reviewBatch } from "./team-batch.js";
 import { initLibrary, templateLibrary } from "./template-library.js";
 import { forms } from "./forms.js";
@@ -70,7 +71,7 @@ export default class Workbench extends View {
           cx.notify();
           return;
         }
-        this.selectTemplate(options[this.cursor] || null);
+        this.selectTemplate(options[this.cursor] || null,cx);
         cx.notify();
       });
       this.entry.name.ref.on("change",(_e,cx) => { this.review = null; cx.notify(); });
@@ -154,6 +155,7 @@ export default class Workbench extends View {
     else if (this.form?.menu) this.form.menu = null;
     else if (this.edit?.menu) this.edit.menu = null;
     else if (backLaunch(this)) return;
+    else if (backBatch(this)) return;
     else if (this.dialog) this.closeDialog();
     else if (this.layoutDialog) this.closeLayout();
     else if (this.form) this.finishForm();
@@ -183,17 +185,19 @@ export default class Workbench extends View {
     return this.showPeople ? this.memberCards(t) : this.feed(t);
   }
 
-  render() {
+  render(cx) {
     const colors = theme();
     const t = this.t = {...colors,rail:colors.canvas || colors.hover,zoom:settings().zoom || 1,...this.words()};
     if (this.inactive || !teamsEnabled()) {
+      this.batch?.cancel();
       this.cache=this.review=this.view=null;
       if (this.docked) return div().size_full();
       const id=this.options.overlay;
       return column().bg(t.surface).p(16).child(label(t,t.en?"Teams are disabled.":"小队功能已关闭。"))
         .when(!!id,el=>el.child(button(t,"disabled-close",t.l("Close"),()=>closeOverlay(id))));
     }
-    if (!checking()) this.read();
+    if (!checking()) this.read(cx);
+    if (this.batch && (!this.view?.active || this.menu)) this.batch.cancel();
     // Outside clicks or a dock switch detach the popup. Drop its response,
     // query and pending ticket closures rather than pinning another form.
     if (this.search && !current(this.search)) this.search=null;
@@ -246,8 +250,8 @@ export default class Workbench extends View {
       .child(v_flex().id("cn-scroll").w_full().min_h(0).min_w(0).items_center()
         .when(!fit,el=>el.flex_1()).when(fit,el=>el.flex_shrink(1))
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-        .when(this.page==="create",el => el.child(div().flex_1().max_h(150)))
-        .child(column().items_center().max_w(team ? 950 : 780)
+        .when(this.page==="create" && !this.batch,el => el.child(div().flex_1().max_h(150)))
+        .child(column().items_center().max_w(team || this.batch ? 950 : 780)
           .px(this.docked ? 10 : overlay ? (this.compactChat ? 16 : 22) : this.wide ? 26 : 14)
           .py(this.docked ? 9 : overlay ? 20 : 18).when(editFooter,el=>el.pt(t.shortEditor?12:20).pb(6)).child(this.pageBody(t)))
         .when(team,el => el.child(div().h(1).flex_none())))

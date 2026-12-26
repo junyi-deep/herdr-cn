@@ -17,13 +17,13 @@ function firstTerminal(space) {
   for (const tab of space.tabs) if (byTab.has(tab.id)) return byTab.get(tab.id).cwd;
 }
 
-export function readEntry(view) {
+export function readEntry(view,cx) {
   const entry=view.view?.create_entry;
   if (entry && view.lastEntry!==entry) {
     view.lastEntry=entry;
     // Re-entering through New Team also discards a one-off folder choice in
     // a folderless space. Merely focusing a tab does not change create_entry.
-    changeScope(view,view.options.space,view.options.project || "");
+    changeScope(view,view.options.space,view.options.project || "",cx);
   }
   // A form can be open in A while targeting B. Editing B's folder won't
   // remount this pane or change the runtime revision. Rebind before reading
@@ -31,16 +31,17 @@ export function readEntry(view) {
   const target=local(view.scope.space);
   view.destination=target;
   if (target && !target.folder && view.oneOff===view.scope) return;
-  changeScope(view,view.scope.space,target?.folder || "");
+  changeScope(view,view.scope.space,target?.folder || "",cx);
 }
 
-function changeScope(view,space,project,oneOff=false) {
+function changeScope(view,space,project,cx,oneOff=false) {
   if (space===view.scope.space && project===view.scope.project) return;
   resetLaunch(view);
   view.scope = {space,project};
   view.oneOff = oneOff ? view.scope : null;
   view.sourceChoices = view.review = view.search = view.menu = null;
   view.error = "";
+  view.batch?.retarget(cx);
 }
 
 export function workspacePicker(view,t) {
@@ -58,12 +59,12 @@ export function workspacePicker(view,t) {
       id:s.id, name:s.name || s.id, project:s.folder || "", index,
       search:[s.name,s.id,s.folder].join("\n").toLowerCase(),
     }));
-    const panel=startSearch(view,view,id,options,item=>{
+    const panel=startSearch(view,view,id,options,(item,_fork,cx)=>{
       if (!current(panel) || !item.search.includes(panel.query)) return;
       const target=local(item.id);
       closeSearch(panel);
       if (!target || (target.folder || "")!==item.project) return view.fail("The workspace is unavailable.");
-      if (view.scope.space!==item.id || item.project) changeScope(view,item.id,item.project);
+      if (view.scope.space!==item.id || item.project) changeScope(view,item.id,item.project,cx);
     });
   };
   const caption=active?.name || active?.id || missing;
@@ -81,7 +82,7 @@ export function workspacePicker(view,t) {
     return searchMenu(t,panel,hint,(item,focused)=>{
       const selected=item.id===view.scope.space;
       const path=item.project || t.l("Choose a working directory first.");
-      return button(t,id+"-"+item.index,item.name,()=>panel.choose(item),"icon",null,
+      return button(t,id+"-"+item.index,item.name,cx=>panel.choose(item,false,cx),"icon",null,
           [title,item.name,item.id,path].join(" · "))
         .w_full().aria_selected(selected).gap(6).px(8).justify_start()
         .when(focused,el=>el.bg(t.selected))
@@ -105,7 +106,7 @@ export function workspacePicker(view,t) {
       try {
         const path=await pickFolder({prompt:t.l("Choose folder")});
         const target=local(previous.space);
-        if (path && view.scope===previous && target && !target.folder) changeScope(view,target.id,path,true);
+        if (path && view.scope===previous && target && !target.folder) changeScope(view,target.id,path,cx,true);
       } catch(e) { view.error=String(e.message ?? e); }
       cx.notify();
     }),"plain","folder").justify_start()));

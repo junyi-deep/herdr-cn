@@ -134,7 +134,11 @@ mock.module("herdr",()=>({
   run:(op:string,args:any)=>calls.push({op,...args}),closeOverlay(id:string){calls.push({op:"closeOverlay",id})},
   openOverlay:(args:any)=>calls.push({op:"openOverlay",...args}),pickFiles:async()=>data.pickedFiles,pickFolder:async()=>data.pickedFolder,
 }));
-mock.module("gpui-kit",()=>({View:class{},div:element,svg:element,image:element}));
+mock.module("gpui-kit",()=>({View:class{},div:element,image:element,svg:(path:string)=>{
+  const icon=element();
+  icon.calls.svg=path;
+  return icon;
+}}));
 mock.module("gpui-base",()=>({
   h_flex:element,v_flex:element,InputState:state,TextareaState:state,Input:{new:element},Textarea:{new:element},
   Popup:{new:(id:string,trigger:Node)=>element().id(id).child(trigger)},
@@ -211,7 +215,7 @@ function draw() {
     for (const child of node.nodes) walk(child);
   }
   rendering=true;
-  try {walk(view.render());} finally {rendering=false;}
+  try {walk(view.render(cx));} finally {rendering=false;}
   return {buttons,labels,slots,actions,sizes};
 }
 function click(id:string) {
@@ -1382,6 +1386,8 @@ test("workspace picker searches roles and turns its own pane into a team on Ente
   expect(draw().buttons.has("cn-choose-crew1")).toBeTrue();
   view.entry.query.ref.listeners.get("submit")({},cx);
   expect(view.choice).toEqual(crew);
+  expect(bindingNode("board")).toBeDefined();
+  expect(sent("team_sources")).toHaveLength(1);
   view.entry.name.ref.set_value("接口设计");
   view.entry.name.ref.listeners.get("submit")({},cx);
   expect(sent("team_create")[0]).toMatchObject({...scope,name:"接口设计",template:crew,permission:"collaboration"});
@@ -1405,14 +1411,14 @@ test("native session choices are explicit per role, and a busy session can only 
   const busy={id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",busy:true,updated:10};
   const free={id:"33b7271d-e8e7-49f7-b9b1-7c10652d6abc",busy:false,updated:20};
   data.sources=[busy,free]; data.crews=[crew]; start("create");
-  click("choose-crew1");draw();draw();
   expect(sent("team_sources")).toHaveLength(0);
-  click("source-0");
-  expect(draw().buttons.has("cn-source-0-resume-0")).toBeFalse();
+  click("choose-crew1");draw();draw();
+  expect(sent("team_sources")).toHaveLength(1);
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeFalse();
   expect(sent("team_sources")[0]).toMatchObject({...scope,member:{agent:"codex"}});
-  click("source-0-resume-1");click("source-1");
+  click("batch-resume-1");click("batch-target-0");click("batch-agent-claude");
   expect(sent("team_sources")[1]).toMatchObject({...scope,member:{agent:"claude"}});
-  click("source-1-fork-0");click("create");
+  click("batch-fork-0");click("batch-target-1");click("create");
   expect(sent("team_create")[0]).toMatchObject({template:crew,
     sources:{dev:{mode:"resume",id:free.id},qa:{mode:"fork",id:busy.id}}});
   expect(sent("team_create")[0].template).not.toHaveProperty("sources");
@@ -1422,10 +1428,9 @@ test("native session choices are explicit per role, and a busy session can only 
 test("retained sessions require a fresh host check before preview and stay locked until the CLI exits",()=>{
   const id="99b7271d-e8e7-49f7-b9b1-7c10652d6ab6";
   data.sources=[{id,updated:10,busy:true,busyReason:"terminal",retained:"old-team-key"}];
-  data.crews=[crew]; start("create");
-  click("choose-crew1");click("source-1");
-  const stale=draw().buttons.get("cn-source-1-peek-0")!;
-  expect(draw().buttons.has("cn-source-1-resume-0")).toBeFalse();
+  team("roles");click("live-add");click("source-0");
+  const stale=draw().buttons.get("cn-source-0-peek-0")!;
+  expect(draw().buttons.has("cn-source-0-resume-0")).toBeFalse();
   failure="terminal changed";
   stale({},cx);
   expect(draw().labels).toContain("terminal changed");
@@ -1443,43 +1448,43 @@ test("retained sessions require a fresh host check before preview and stay locke
   late(cx);
   expect(sent("terminal.peek")).toHaveLength(0);
   data.slowPeek=false;
-  click("source-1-peek-0");
-  expect(sent("team_sources").at(-1)).toMatchObject({...scope,origin:"p1",member:{agent:"claude"},peek:{id,key:"old-team-key"}});
+  click("source-0-peek-0");
+  expect(sent("team_sources").at(-1)).toMatchObject({...scope,member:{agent:"claude"},peek:{id,key:"old-team-key"}});
   expect(sent("terminal.peek")).toEqual([{op:"terminal.peek",terminal:"t8"}]);
   expect(sent("terminal.kill")).toHaveLength(0);
-  data.sources=[{id,updated:10,busy:false}];click("source-1");
+  data.sources=[{id,updated:10,busy:false}];click("source-0");
   stale({},cx);expect(sent("terminal.peek")).toHaveLength(1);
-  click("source-1-resume-0");click("create");
-  expect(sent("team_create")[0].sources).toEqual({qa:{id,mode:"resume"}});
+  click("source-0-resume-0");
+  view.form.rows[0].input.id.ref.set_value("qa2");click("form-save");
+  expect(sent("team_add")[0].sources).toEqual({qa2:{id,mode:"resume"}});
 });
 
 test("a team cannot resume the same native session twice and choosing new clears its reservation",()=>{
   data.crews=[{...crew,members:crew.members.map(m=>({...m,agent:"codex"}))}];
   data.sources=[{id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",updated:10}];
   start("create");click("choose-crew1");
-  click("source-0");click("source-0-resume-0");click("source-1");
-  expect(draw().buttons.has("cn-source-1-resume-0")).toBeFalse();
-  view.back();click("source-0");click("source-0-new");click("source-1");
-  expect(draw().buttons.has("cn-source-1-resume-0")).toBeTrue();
-  click("source-1-new");click("create");
+  click("batch-resume-0");click("batch-target-0");
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeFalse();
+  click("batch-clear-0");
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeTrue();
+  click("create");
   expect(sent("team_create")[0]).not.toHaveProperty("sources");
 });
 
-test("an asynchronous native lookup only updates the currently open role picker",()=>{
+test("an asynchronous native lookup only updates the active agent on the board",()=>{
   data.crews=[crew];data.slow=true;
   data.sources=[{id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",busy:false,updated:10}];
-  start("create");click("choose-crew1");
+  start("create");
   const later:Function[]=[];
   const delayed={...cx,timer:{after:(_ms:number,fn:Function)=>later.push(fn)}};
-  draw().buttons.get("cn-source-0")!({},delayed);
+  draw().buttons.get("cn-choose-crew1")!({},delayed);
   expect(draw().labels).toContain("正在读取…");
-  view.back();
-  draw().buttons.get("cn-source-1")!({},delayed);
+  draw().buttons.get("cn-batch-agent-claude")!({},delayed);
   later[0](delayed);
   expect(sent("team_sources")).toHaveLength(2);
   later[1](delayed);
   expect(sent("team_sources").at(-1)).toMatchObject({...scope,ticket:"lookup",member:{agent:"claude"}});
-  expect(draw().buttons.has("cn-source-1-resume-0")).toBeTrue();
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeTrue();
   expect(sent("team_create")).toHaveLength(0);
 });
 
@@ -2673,14 +2678,46 @@ function findControl(node:Node|string,id:string):any {
   }
 }
 
-const keyInSearch=(key:string)=>draw().actions.get("herdr_search_"+key)!({},cx);
+// The workspace popup and the inline session list use the same action
+// names. Dispatch to the popup that owns the focused search input.
+function keyInSearch(key:string) {
+  const action="herdr_search_"+key;
+  function findAction(node:Node|string):Function|undefined {
+    if (typeof node==="string") return;
+    return node.calls.actions?.[action] || node.nodes.map(findAction).find(Boolean);
+  }
+  const popup=draw().slots.get("cn-popup-"+view.search.id)!;
+  findAction(popup)!({},cx);
+}
 const acceptSearch=(shift=false)=>view.filter.ref.listeners.get("submit")({shift},cx);
 const destination={id:"s2",name:"测试工作区",active:false,folder:"/tmp/bravo/demo",tabs:[]};
 const namedSource={id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab6",name:"同名会话",updated:1700000000};
 
+test("both session refresh icons are labelled and reload an empty list in both languages",()=>{
+  for (const [locale,tip] of [["zh-CN","刷新会话列表和占用状态"],["en","Refresh sessions and check availability"]]) {
+    prefs.locale=locale;
+    for (const picker of ["source-0","batch"]) {
+      data.sources=[];
+      if (picker==="source-0") {
+        team("roles");click("live-add");click(picker);
+        expect(bindingNode("board")).toBeUndefined();
+      } else {
+        data.crews=[crew];start("create");click("choose-crew1");
+      }
+      const button=find(view.render(),"cn-"+picker+"-refresh");
+      expect(button.calls).toMatchObject({role:"button",tab_index:0,tooltip:tip,accessibility_label:tip});
+      expect(button.nodes).toHaveLength(1);
+      expect(button.nodes[0].calls.svg).toBe("frame/settings/refresh.svg");
+      data.sources=[namedSource];click(picker+"-refresh");
+      expect(draw().labels).toContain(namedSource.name);
+      expect((view.form || view).sourceChoices?.size ?? 0).toBe(0);
+    }
+  }
+});
+
 test("the session title resumes in one click, busy titles are inert, refresh invalidates the old row",()=>{
-  data.crews=[crew];data.sources=[{...namedSource,currentWorkspace:true}];
-  start("create");click("choose-crew1");
+  data.sources=[{...namedSource,currentWorkspace:true}];
+  team("roles");click("live-add");
   draw().sizes.get("cn-trigger-source-0")!({width:342},cx);
   click("source-0");
   const pop=draw().slots.get("cn-popup-source-0")!;
@@ -2694,13 +2731,350 @@ test("the session title resumes in one click, busy titles are inert, refresh inv
   const stale=draw().buttons.get("cn-source-0-resume-0")!;
   data.sources=[{...namedSource,busy:true,busyReason:"native"}];
   click("source-0-refresh");stale({},cx);
-  expect(view.menu).toBe("source-0");
+  expect(view.form.menu).toBe("source-0");
   expect(view.filter.ref.value()).toBe("同名");
   expect(draw().buttons.has("cn-source-0-resume-0")).toBeFalse();
   expect(draw().labels).toContain("占用中");
   data.sources=[namedSource];click("source-0-refresh");click("source-0-resume-0");
-  expect(view.menu).toBeNull();
-  expect(view.sourceChoices.get(0)).toMatchObject({mode:"resume",id:namedSource.id});
+  expect(view.form.menu).toBeNull();
+  expect(view.form.sourceChoices.get(0)).toMatchObject({mode:"resume",id:namedSource.id});
+  click("source-0");click("source-0-new");click("form-save");
+  expect(sent("team_add")[0]).not.toHaveProperty("sources");
+});
+
+const otherSource={...namedSource,id:"a6ed6112-4113-425f-9549-36a000879cf4"};
+const busySource={...namedSource,id:"afea5164-88cf-4a2a-826d-58245efcb278",busy:true,busyReason:"native"};
+const claudePair={...crew,members:crew.members.map(m=>({...m,agent:"claude"}))};
+function openBindings(template=claudePair){
+  data.crews=[template];data.sources=[namedSource,otherSource,busySource];
+  start("create");view.render().calls.on_size_change({width:920},cx);
+  click("choose-crew1");
+}
+const bindingNode=(key:string)=>findControl(view.render(cx),"cn-batch-"+key);
+// Rerender between pointer events. The native host discards the previous
+// element tree once a drag changes its hover state.
+function dragBinding(action:string,role:number){
+  const start={x:15,y:12},position={x:320,y:35};
+  bindingNode(action).on_mouse_down.left({position:start,button:"left"},cx);
+  const move={position,pressed_button:"left",bounds:{x:290,y:20,width:200,height:36}};
+  bindingNode("board").on_window_mouse_move?.(move,cx);
+  bindingNode("target-"+role).on_mouse_move(move,cx);
+  const release=bindingNode("board").on_window_mouse_up.left;
+  return (end=position)=>release({position:end,button:"left"},cx);
+}
+
+test("choosing even a single-agent template opens both agent filters without a legacy dropdown",()=>{
+  openBindings();
+  expect(bindingNode("board")).toBeDefined();
+  expect(bindingNode("agent-claude").aria_selected).toBeTrue();
+  expect(bindingNode("agent-codex").aria_selected).toBeFalse();
+  expect(draw().buttons.has("cn-source-batch")).toBeFalse();
+  for (let i=0;i<claudePair.members.length;i++) {
+    expect(draw().buttons.has("cn-source-"+i)).toBeFalse();
+    expect(bindingNode("role-agent-"+i)).toBeDefined();
+  }
+  click("batch-agent-codex");
+  expect(sent("team_sources").at(-1)).toMatchObject({...scope,member:{agent:"codex"}});
+  expect(view.choice.members).toEqual(claudePair.members);
+  click("create");
+  expect(sent("team_create")[0].template).toEqual(claudePair);
+  expect(Object.keys(sent("team_create")[0].agent_overrides ?? {})).toHaveLength(0);
+});
+
+test("click and drag switch only the receiving roles and send overrides separately from the original template",()=>{
+  const template={...crew,members:crew.members.map(m=>({...m,cli:"/bin/"+m.agent,
+    args:m.agent==="claude"?["--model","opus"]:["--profile","work"]}))};
+  openBindings(template);
+  const saved=view.data.crews[0];
+  expect(view.choice).not.toBe(saved);
+  expect(view.choice.members[0]).not.toBe(saved.members[0]);
+  click("batch-resume-0");click("batch-target-1");
+  expect(view.choice.members[1].agent).toBe("codex");
+  expect(view.sourceChoices.get(1)).toMatchObject({agent:"codex",id:namedSource.id,mode:"resume"});
+  expect(view.choice.members[0]).toEqual(template.members[0]);
+  click("batch-agent-claude");
+  dragBinding("fork-2",0)();
+  expect(view.choice.members[0].agent).toBe("claude");
+  expect(view.sourceChoices.get(0)).toMatchObject({agent:"claude",id:busySource.id,mode:"fork"});
+  for (const member of view.choice.members) {
+    expect(member.cli || "").toBe("");
+    expect(member.args ?? []).toEqual([]);
+  }
+  expect(saved).toEqual(template);
+  click("permission");click("permission-full");click("create");
+  expect(sent("team_create")).toHaveLength(0);
+  click("full-confirm");
+  const req=sent("team_create")[0];
+  expect(req.confirm_full).toBeTrue();
+  expect(req.template).toEqual(template);
+  expect(req.agent_overrides).toEqual({dev:"claude",qa:"codex"});
+  expect(req.sources).toEqual({dev:{id:busySource.id,mode:"fork"},qa:{id:namedSource.id,mode:"resume"}});
+  expect(sent("save_crew")).toHaveLength(0);
+});
+
+test("manually switching one role follows its CLI, clears just that binding and can be undone",()=>{
+  openBindings();
+  dragBinding("resume-0",0)();
+  dragBinding("resume-1",1)();
+  click("batch-role-agent-0");
+  expect(bindingNode("agent-codex").aria_selected).toBeTrue();
+  expect(view.choice.members.map((m:any)=>m.agent)).toEqual(["codex","claude"]);
+  expect(view.sourceChoices.has(0)).toBeFalse();
+  expect(view.sourceChoices.get(1)).toMatchObject({id:otherSource.id,agent:"claude"});
+  click("batch-undo");
+  expect(view.choice.members).toEqual(claudePair.members);
+  expect(view.sourceChoices.get(0)).toMatchObject({id:namedSource.id,agent:"claude"});
+  click("batch-role-agent-1");
+  click("create");
+  const req=sent("team_create")[0];
+  expect(req.template).toEqual(claudePair);
+  expect(req.agent_overrides).toEqual({qa:"codex"});
+  expect(req.sources).toEqual({dev:{id:namedSource.id,mode:"resume"}});
+});
+
+test("undoing a cross-agent drop restores the original agent, launch options and binding together",()=>{
+  openBindings();
+  click("launch-options");
+  argumentEdit("edit-dev","--model opus");
+  dragBinding("resume-0",0)();
+  click("batch-agent-codex");
+  dragBinding("resume-1",0)();
+  expect(view.choice.members[0].agent).toBe("codex");
+  expect(view.sourceChoices.get(0)).toMatchObject({id:otherSource.id,agent:"codex"});
+  expect(view.launchDraft.changes.has("dev")).toBeFalse();
+  click("batch-undo");click("create");
+  const req=sent("team_create")[0];
+  expect(req.template).toEqual(claudePair);
+  expect(req.sources).toEqual({dev:{id:namedSource.id,mode:"resume"}});
+  expect(req.launch_args).toEqual([{member:"dev",args:["--model","opus"]}]);
+  expect(Object.keys(req.agent_overrides ?? {})).toHaveLength(0);
+});
+
+test("switching agents cannot discard an unapplied launch edit",()=>{
+  openBindings();
+  click("launch-options");click("launch-edit-dev");
+  const input=view.launchDraft.edit.input.args.ref;
+  input.set_value("--model opus");
+  click("batch-role-agent-0");
+  expect(view.choice.members[0].agent).toBe("claude");
+  expect(view.error).toContain("应用或取消");
+  click("batch-agent-codex");dragBinding("resume-0",0)();
+  expect(view.choice.members[0].agent).toBe("claude");
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  expect(input.value()).toBe("--model opus");
+  click("launch-apply");
+  dragBinding("resume-0",0)();click("create");
+  const req=sent("team_create")[0];
+  expect(req.agent_overrides).toEqual({dev:"codex"});
+  expect(req.sources).toEqual({dev:{mode:"resume",id:namedSource.id}});
+  expect(req).not.toHaveProperty("launch_args");
+});
+
+test("agent changes restore CLI-specific launch edits only when switching back",()=>{
+  openBindings();
+  click("launch-options");
+  argumentEdit("edit-dev","--settings ~/first.json");
+  click("batch-role-agent-0");
+  argumentEdit("edit-dev","--profile second");
+  click("batch-role-agent-0");
+  click("create");
+  const req=sent("team_create")[0];
+  expect(req.template).toEqual(claudePair);
+  expect(req.launch_args).toEqual([{member:"dev",args:["--settings","~/first.json"]}]);
+  expect(Object.keys(req.agent_overrides ?? {})).toHaveLength(0);
+});
+
+test("batch details show long titles while previews re-check the original retained terminal",()=>{
+  data.crews=[claudePair];
+  const name="长标题".repeat(80)+"末尾";
+  data.sources=[{...busySource,name,busyReason:"terminal",retained:"old-team-key"}];
+  start("create");click("choose-crew1");
+  click("batch-detail-0");
+  expect(draw().labels).toContain(name);
+  expect(draw().labels).toContain(busySource.id);
+  click("session-details-close");
+  expect(bindingNode("resume-0")).toBeUndefined();
+  const stale=draw().buttons.get("cn-batch-peek-0")!;
+  click("batch-peek-0");
+  expect(sent("team_sources").at(-1)).toMatchObject({...scope,origin:"p1",member:{agent:"claude"},
+    peek:{id:busySource.id,key:"old-team-key"}});
+  expect(sent("terminal.peek")).toEqual([{op:"terminal.peek",terminal:"t8"}]);
+  data.sources=[namedSource];click("batch-refresh");stale({},cx);
+  expect(sent("terminal.peek")).toHaveLength(1);
+  expect(sent("terminal.kill")).toHaveLength(0);
+});
+
+test("dragging sessions stages the chosen UUID, permits explicit forks and commits only on create",()=>{
+  openBindings();
+  expect(sent("team_sources")).toHaveLength(1);
+  expect(sent("team_sources")[0]).toMatchObject({...scope,origin:"p1",member:{agent:"claude"}});
+  expect(draw().buttons.has("cn-batch-resume-2")).toBeFalse();
+  const stale=draw().buttons.get("cn-batch-resume-1")!;
+  dragBinding("resume-1",0)();
+  expect(view.sourceChoices.get(0)).toMatchObject({id:otherSource.id,mode:"resume"});
+  expect(draw().buttons.has("cn-batch-resume-1")).toBeFalse();
+  stale({},cx);
+  draw().buttons.get("cn-batch-target-1")?.({},cx);
+  expect(view.sourceChoices.has(1)).toBeFalse();
+  click("batch-fork-1");click("batch-target-1");
+  expect(view.sourceChoices.get(1)).toMatchObject({id:otherSource.id,mode:"fork"});
+  dragBinding("fork-2",1)();
+  expect(view.sourceChoices.get(1)).toMatchObject({id:busySource.id,mode:"fork"});
+  expect(sent("team_create")).toHaveLength(0);
+  expect(sent("team_sources")).toHaveLength(1);
+  click("create");
+  expect(sent("team_create")).toHaveLength(1);
+  expect(sent("team_create")[0]).toMatchObject({template:claudePair,sources:{
+    dev:{id:otherSource.id,mode:"resume"},qa:{id:busySource.id,mode:"fork"}}});
+  expect(sent("team_create")[0].template).not.toHaveProperty("sources");
+});
+
+test("batch replacement, undo and clearing update reservations for all roles",()=>{
+  openBindings();
+  click("batch-resume-0");click("batch-target-0");
+  click("batch-resume-1");click("batch-target-0");
+  expect(view.sourceChoices.get(0).id).toBe(otherSource.id);
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeTrue();
+  click("batch-undo");
+  expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeFalse();
+  click("batch-resume-1");click("batch-target-1");
+  expect(draw().buttons.has("cn-batch-resume-1")).toBeFalse();
+  click("batch-clear-0");
+  expect(draw().buttons.has("cn-batch-resume-0")).toBeTrue();
+  click("batch-undo");
+  expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
+  click("batch-clear-0");click("create");
+  expect(sent("team_create")[0].sources).toEqual({qa:{id:otherSource.id,mode:"resume"}});
+});
+
+test("a missed drop or a stale release after a refresh cannot bind the former row",()=>{
+  openBindings();
+  dragBinding("resume-0",0)({x:600,y:35});
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  const cancelled=dragBinding("resume-1",1);
+  view.back();cancelled();
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  const release=dragBinding("resume-0",0);
+  data.sources=[otherSource];click("batch-refresh");release();
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  dragBinding("resume-0",0)();
+  expect(view.sourceChoices.get(0).id).toBe(otherSource.id);
+});
+
+test("moving the role list under a held pointer or changing templates cancels a drop",()=>{
+  openBindings();
+  const release=dragBinding("resume-0",0);
+  view.batch.roles.offset=()=>({y:65});
+  release();
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  const old=dragBinding("resume-1",1);
+  click("change");click("choose-crew1");
+  old();
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  expect(sent("team_create")).toHaveLength(0);
+});
+
+test("batch paging keeps the original IDs and remote search discards superseded results",()=>{
+  openBindings();
+  data.sources=Array.from({length:256},(_,i)=>({...namedSource,id:"00000000-0000-4000-8000-"+String(i).padStart(12,"0")}));
+  data.truncated=true;click("batch-refresh");
+  expect(bindingNode("resume-24")).toBeUndefined();
+  click("batch-next");dragBinding("resume-24",0)();
+  expect(view.sourceChoices.get(0).id).toBe(data.sources[24].id);
+  const later:Function[]=[], schedule=cx.timer.after;
+  try {
+    (cx.timer as any).after=(_:number,fn:Function)=>later.push(fn);
+    view.batch.filter.ref.set_value("Discard");
+    view.batch.filter.ref.set_value(otherSource.id);
+    data.truncated=false;data.sources=[otherSource];
+    for (const read of later) read(cx);
+  } finally {cx.timer.after=schedule;}
+  expect(sent("team_sources").filter(r=>r.query).map(r=>r.query)).toEqual([otherSource.id]);
+  dragBinding("resume-0",1)();
+  expect(view.sourceChoices.get(1).id).toBe(otherSource.id);
+});
+
+test("undoing a batch binding never revives full-access approval for a previous draft",()=>{
+  openBindings();
+  click("permission");click("permission-full");click("create");
+  const confirm=draw().buttons.get("cn-full-confirm")!;
+  dragBinding("resume-0",0)();
+  expect(draw().buttons.has("cn-full-confirm")).toBeFalse();
+  click("batch-undo");confirm({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  click("create");
+  const previousAgent=draw().buttons.get("cn-full-confirm")!;
+  click("batch-role-agent-1");
+  expect(draw().buttons.has("cn-full-confirm")).toBeFalse();
+  previousAgent({},cx);
+  expect(sent("team_create")).toHaveLength(0);
+  click("create");click("full-confirm");
+  expect(sent("team_create")[0]).toMatchObject({template:claudePair,confirm_full:true,agent_overrides:{qa:"codex"}});
+});
+
+test("narrow batch search supports keyboard selection, explicit fork and Escape without submitting",()=>{
+  openBindings();
+  view.render().calls.on_size_change({width:310},cx);
+  const input=view.batch.filter.ref;
+  const select=(id:string,shift=false)=>{
+    input.set_value(id);draw();
+    input.listeners.get("submit")({shift},cx);
+  };
+  select(otherSource.id);view.back();
+  expect(view.batch).toBeTruthy();
+  draw().buttons.get("cn-batch-target-0")?.({},cx);
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  select(otherSource.id);click("batch-target-0");
+  expect(view.sourceChoices.get(0)).toMatchObject({id:otherSource.id,mode:"resume"});
+  select(busySource.id,true);click("batch-target-1");
+  expect(view.sourceChoices.get(1)).toMatchObject({id:busySource.id,mode:"fork"});
+  view.back();
+  expect(bindingNode("board")).toBeDefined();
+  expect(view.sourceChoices.size).toBe(2);
+  expect(view.choice.id).toBe(crew.id);
+  expect(sent("team_create")).toHaveLength(0);
+});
+
+test("switching agents never carries the pending selection to another CLI",()=>{
+  openBindings(crew);
+  expect(sent("team_sources").at(-1)).toMatchObject({member:{agent:"codex"}});
+  click("batch-resume-0");
+  data.sources=[otherSource];click("batch-agent-claude");
+  expect(sent("team_sources").at(-1)).toMatchObject({member:{agent:"claude"}});
+  draw().buttons.get("cn-batch-target-1")?.({},cx);
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  click("batch-resume-0");click("batch-target-1");
+  data.sources=[namedSource];click("batch-agent-codex");
+  click("batch-resume-0");click("batch-target-0");click("create");
+  expect(sent("team_create")[0].sources).toEqual({
+    dev:{id:namedSource.id,mode:"resume"},qa:{id:otherSource.id,mode:"resume"}});
+});
+
+test("workspace changes invalidate batch gestures, undo and pending native queries",()=>{
+  workspaces.push(destination);
+  openBindings();
+  click("batch-resume-0");click("batch-target-0");
+  const undo=draw().buttons.get("cn-batch-undo")!;
+  const release=dragBinding("resume-1",1);
+  data.slow=true;
+  const pending:Function[]=[];
+  draw().buttons.get("cn-batch-refresh")!({},{...cx,timer:{after:(_:number,f:Function)=>pending.push(f)}});
+  expect(pending.length).toBeGreaterThan(0);
+  data.slow=false;data.sources=[];
+  click("workspace");click("workspace-1");
+  release();undo({},cx);
+  for(const read of pending)read(cx);
+  expect(view.scope).toEqual({space:"s2",project:destination.folder});
+  expect(bindingNode("board")).toBeDefined();
+  expect(bindingNode("resume-0")).toBeUndefined();
+  expect(bindingNode("undo")).toBeUndefined();
+  expect(sent("team_sources").at(-1)).toMatchObject({...view.scope,member:{agent:"claude"}});
+  expect(view.sourceChoices?.size ?? 0).toBe(0);
+  expect(sent("team_sources").some(r=>r.ticket==="lookup")).toBeFalse();
+  click("create");
+  expect(sent("team_create")[0]).toMatchObject({space:"s2",project:destination.folder});
+  expect(sent("team_create")[0]).not.toHaveProperty("sources");
 });
 
 test("a fresh entry into a folderless workspace clears a previous one-off folder and its session",async()=>{
@@ -2708,12 +3082,13 @@ test("a fresh entry into a folderless workspace clears a previous one-off folder
   data.crews=[crew];data.sources=[namedSource];
   start("create");views[0].project=options.project="";
   click("choose-crew1");
+  expect(sent("team_sources")).toHaveLength(0);
   data.pickedFolder="/tmp/one-off";
   let picked:Promise<void>;
   draw().buttons.get("cn-folder")!({},{...cx,spawn:(f:Function)=>picked=f(cx)});
   await picked!;
   expect(draw().labels).toContain(data.pickedFolder);
-  click("source-0");acceptSearch();
+  click("batch-resume-0");click("batch-target-0");
   expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
   views[0].create_entry=1;draw();
   expect(view.scope).toEqual({space:"s1",project:""});
@@ -2725,8 +3100,8 @@ test("session menus open toward the available space and stay inside a narrow win
   const host=globalThis as any, original=host.window;
   try {
     host.window={viewport_size:()=>({width:250,height:540})};
-    data.crews=[crew];data.sources=[namedSource];
-    start("create");click("choose-crew1");view.render().calls.on_size_change({width:250},cx);
+    data.sources=[namedSource];
+    team("roles");click("live-add");view.render().calls.on_size_change({width:250},cx);
     for (const [y,anchor] of [[20,"top_left"],[475,"bottom_left"]]) {
       findControl(view.render(),"cn-source-0").on_mouse_up.left({bounds:{y,height:36}},cx);
       click("source-0");
@@ -2747,8 +3122,8 @@ test("an automatic workspace name follows the first terminal, but the team keeps
   data.crews=[crew];start("create");click("choose-crew1");
   expect(draw().labels).toContain("工作区 · 小队启动目录");
   expect(draw().labels).toContain("首个终端当前目录 · /tmp/demo/child");
-  click("source-0");expect(sent("team_sources")[0]).toMatchObject(scope);
-  keyInSearch("escape");click("create");
+  expect(sent("team_sources")[0]).toMatchObject(scope);
+  click("create");
   expect(sent("team_create")[0]).toMatchObject(scope);
 });
 
@@ -2764,10 +3139,10 @@ test("the real inactive sidebar row opens its own create form even for duplicate
   data.crews=[{...crew,members:[{...crew.members[0],cwd:scope.project,worktree:scope.project+"/old"}]}];
   view=new Workbench();view.init({},cx);
   expect(draw().labels).toContain(destination.folder);
-  click("choose-crew1");click("source-0");
+  click("choose-crew1");
   expect(sent("team_sources")[0]).toMatchObject({origin:"p2",space:"s2",project:destination.folder,
     member:{agent:"codex",cwd:"",worktree:""}});
-  keyInSearch("escape");click("create");
+  click("create");
   expect(sent("team_create")[0]).toMatchObject({origin:"p2",space:"s2",project:destination.folder,
     template:data.crews[0]});
   expect(sent("tab.new")[1].props).toMatchObject({origin:"p2",space:"s2",project:destination.folder});
@@ -2777,7 +3152,7 @@ test("a searchable local destination replaces source IDs, approval and target wi
   data.crews=[crew]; data.sources=[namedSource];
   workspaces.push(destination,{...destination,id:"vm",machine:"remote",folder:"/remote"});
   start("create");click("choose-crew1");view.entry.name.ref.set_value("新队");
-  click("source-0");acceptSearch();
+  click("batch-resume-0");click("batch-target-0");
   click("permission");click("permission-full");click("create");
   const old=draw().buttons.get("cn-full-confirm")!;
   click("workspace");
@@ -2790,9 +3165,7 @@ test("a searchable local destination replaces source IDs, approval and target wi
   expect(view.sourceChoices).toBeNull();
   old({},cx);
   expect(sent("team_create")).toHaveLength(0);
-  click("source-0");
   expect(sent("team_sources").at(-1)).toMatchObject({origin:"p1",space:"s2",project:destination.folder});
-  keyInSearch("escape");
   expect(draw().labels).toContain("协作授权");
   click("permission");click("permission-full");click("create");click("full-confirm");
   const created=sent("team_create")[0];
@@ -2808,20 +3181,22 @@ test("a searchable local destination replaces source IDs, approval and target wi
 test("a removed or redirected target and an old session lookup cannot affect the new workspace",()=>{
   workspaces.push(destination);
   data.crews=[crew];data.sources=[namedSource];data.slow=true;
-  start("create");click("choose-crew1");
+  start("create");
   let late:Function;
-  draw().buttons.get("cn-source-0")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  draw().buttons.get("cn-choose-crew1")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  data.slow=false;data.sources=[otherSource];
   click("workspace");keyInSearch("down");acceptSearch();
-  late!(cx);
-  expect(sent("team_sources")).toHaveLength(1);
-  expect(view.scope.space).toBe("s2");
   const stale=draw().buttons;
+  late!(cx);
+  expect(sent("team_sources").map(r=>r.project)).toEqual([scope.project,destination.folder]);
+  expect(view.scope.space).toBe("s2");
+  expect(bindingNode("resume-0").tooltip).toContain(otherSource.id);
   workspaces[1]={...destination,folder:"/tmp/moved"};
-  stale.get("cn-create")!({},cx);stale.get("cn-source-0")!({},cx);
+  stale.get("cn-create")!({},cx);stale.get("cn-batch-refresh")!({},cx);
   expect(draw().labels).toContain("/tmp/moved");
-  stale.get("cn-create")!({},cx);stale.get("cn-source-0")!({},cx);
+  stale.get("cn-create")!({},cx);stale.get("cn-batch-refresh")!({},cx);
   workspaces.pop();click("create");
-  expect(sent("team_sources")).toHaveLength(1);
+  expect(sent("team_sources").map(r=>r.project)).toEqual([scope.project,destination.folder,"/tmp/moved"]);
   expect(sent("team_create")).toHaveLength(0);
 });
 
@@ -2829,13 +3204,14 @@ test("changing a selected workspace folder refreshes an open draft and clears ol
   workspaces.push(destination);
   data.crews=[crew];data.sources=[namedSource];
   start("create");click("choose-crew1");view.entry.name.ref.set_value("保留草稿");
-  click("workspace");click("workspace-1");click("source-0");acceptSearch();
+  click("workspace");click("workspace-1");click("batch-resume-0");click("batch-target-0");
   const layout=view.creationLayout;
   click("permission");
   const full=draw().buttons.get("cn-permission-full")!;
   full({},cx);click("create");
   const confirm=draw().buttons.get("cn-full-confirm")!;
   const next={space:destination.id,project:"/tmp/新目录/demo"};
+  data.sources=[{...namedSource,id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab7"}];
   workspaces[1]={...destination,folder:next.project};
   const changed=draw();
   expect(changed.labels).toContain(next.project);
@@ -2848,8 +3224,7 @@ test("changing a selected workspace folder refreshes an open draft and clears ol
   full({},cx);confirm({},cx);
   expect(view.permission).toBe("collaboration");
   expect(sent("team_create")).toHaveLength(0);
-  data.sources=[{...namedSource,id:"99b7271d-e8e7-49f7-b9b1-7c10652d6ab7"}];
-  click("source-0");acceptSearch();click("create");
+  click("batch-resume-0");click("batch-target-0");click("create");
   expect(sent("team_sources").at(-1)).toMatchObject({...next,origin:"p1"});
   expect(sent("team_create")[0]).toMatchObject({...next,origin:"p1",permission:"collaboration",
     sources:{dev:{mode:"resume",id:data.sources[0].id}}});
@@ -2858,21 +3233,25 @@ test("changing a selected workspace folder refreshes an open draft and clears ol
 });
 
 test("a saved folder replaces old grants and lookup tickets without disturbing other workspaces",()=>{
-  data.crews=[crew];data.sources=[namedSource];data.slow=true;
+  data.crews=[crew];data.sources=[namedSource];
   workspaces.push(destination);
   start("create");click("choose-crew1");click("workspace");click("workspace-1");
   data.workspace_permission={permission:"full",revision:"old-folder"};
   let late:Function;
-  draw().buttons.get("cn-source-0")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
+  data.slow=true;
+  draw().buttons.get("cn-batch-refresh")!({},{...cx,timer:{after:(_:number,f:Function)=>late=f}});
   expect(view.permission).toBe("full");
+  const list=view.batch.list;
   workspaces.push({...destination,id:"s3",folder:"/tmp/unrelated"});
-  draw();expect(view.menu).toBe("source-0");
+  draw();expect(view.batch.list).toBe(list);
+  data.slow=false;
   workspaces[1]={...destination,folder:"/tmp/new"};
   delete data.workspace_permission;
   draw();late!(cx);
-  expect(view.search).toBeNull();
+  expect(view.batch.list).not.toBe(list);
   expect(view.menu).toBeNull();
-  expect(sent("team_sources")).toHaveLength(1);
+  expect(sent("team_sources").some(r=>r.ticket==="lookup")).toBeFalse();
+  expect(sent("team_sources").at(-1)).toMatchObject({space:"s2",project:"/tmp/new"});
   click("create");
   expect(sent("team_create")[0]).toMatchObject({space:"s2",project:"/tmp/new",permission:"collaboration"});
   expect(sent("team_create")[0]).not.toHaveProperty("workspace_choice");
@@ -2889,8 +3268,8 @@ test("a remounted creation tab follows the new workspace directory while old tea
   options={...options,project:workspaces[0].folder};
   view=new Workbench();view.init({},cx);
   expect(draw().labels).toContain(workspaces[0].folder);
-  click("choose-crew1");click("source-0");acceptSearch();click("create");
-  expect(sent("team_sources")[0]).toMatchObject({space:scope.space,project:workspaces[0].folder});
+  click("choose-crew1");click("batch-resume-0");click("batch-target-0");click("create");
+  expect(sent("team_sources").at(-1)).toMatchObject({space:scope.space,project:workspaces[0].folder});
   expect(sent("team_create")[0]).toMatchObject({space:scope.space,project:workspaces[0].folder});
   team("roles");click("live-add");click("source-0");acceptSearch();click("form-save");
   expect(sent("team_sources").at(-1)).toMatchObject(scope);
@@ -2901,7 +3280,7 @@ test("reopening New Team resets only a cross-workspace destination, normal focus
   workspaces.push(destination);
   data.crews=[crew];data.sources=[namedSource];
   start("create");click("choose-crew1");view.entry.name.ref.set_value("草稿");
-  click("workspace");click("workspace-1");click("source-0");acceptSearch();
+  click("workspace");click("workspace-1");click("batch-resume-0");click("batch-target-0");
   views[0].active=false;draw();views[0].active=true;draw();
   expect(view.scope.space).toBe("s2");
   expect(view.sourceChoices.get(0).id).toBe(namedSource.id);
@@ -2915,11 +3294,10 @@ test("reopening New Team resets only a cross-workspace destination, normal focus
 });
 
 test("name and ID filters keep distinct native sources through keyboard selection, scrolling and busy states",()=>{
-  data.crews=[crew];
   data.sources=Array.from({length:60},(_,i)=>({...namedSource,
     id:"99b7271d-e8e7-49f7-b9b1-"+String(i).padStart(12,"0"),busy:i===0}));
   data.sources[58].name="测试".repeat(120)+"末尾";
-  start("create");click("choose-crew1");
+  team("roles");click("live-add");
   view.render().calls.on_size_change({width:250},cx);
   click("source-0");
   const pop=draw().slots.get("cn-popup-source-0")!;
@@ -2932,33 +3310,33 @@ test("name and ID filters keep distinct native sources through keyboard selectio
   expect(view.search.cursor).toBe(1);
   keyInSearch("up");
   acceptSearch();
-  expect(view.menu).toBe("source-0");
+  expect(view.form.menu).toBe("source-0");
   keyInSearch("down");acceptSearch();
-  expect(view.sourceChoices.get(0).id).toBe(data.sources[1].id);
-  click("source-1");click("source-1-next");
-  expect(draw().buttons.has("cn-source-1-resume-24")).toBeTrue();
-  click("source-1-detail-26");acceptSearch(true);
-  expect(view.sourceChoices.get(1)).toMatchObject({mode:"fork",id:data.sources[26].id});
-  click("source-1");
+  expect(view.form.sourceChoices.get(0).id).toBe(data.sources[1].id);
+  click("source-0");click("source-0-next");
+  expect(draw().buttons.has("cn-source-0-resume-24")).toBeTrue();
+  click("source-0-detail-26");acceptSearch(true);
+  expect(view.form.sourceChoices.get(0)).toMatchObject({mode:"fork",id:data.sources[26].id});
+  click("source-0");
   view.filter.ref.set_value("末尾");
   expect(draw().labels).toContain(data.sources[58].name);
-  click("source-1-detail-58");
+  click("source-0-detail-58");
   expect(draw().labels).toContain(data.sources[58].id);
   const details=findControl(view.render(),"cn-session-details");
   expect(details.h).toBeLessThan(100);
   expect("overflow_y_scrollbar" in details).toBeTrue();
   click("session-details-close");
   acceptSearch(true);
-  expect(view.sourceChoices.get(1)).toMatchObject({mode:"fork",id:data.sources[58].id});
-  click("source-1");view.filter.ref.set_value(data.sources[42].id);
-  acceptSearch(true);click("create");
-  expect(sent("team_create")[0].sources).toEqual({
-    dev:{id:data.sources[1].id,mode:"resume"},qa:{id:data.sources[42].id,mode:"fork"}});
+  expect(view.form.sourceChoices.get(0)).toMatchObject({mode:"fork",id:data.sources[58].id});
+  click("source-0");view.filter.ref.set_value(data.sources[42].id);
+  acceptSearch(true);
+  view.form.rows[0].input.id.ref.set_value("qa2");click("form-save");
+  expect(sent("team_add")[0].sources).toEqual({qa2:{id:data.sources[42].id,mode:"fork"}});
 });
 
 test("typing in a truncated source list gets a fresh ticket and ignores obsolete replies",()=>{
-  data.crews=[crew];data.sources=[namedSource];data.truncated=true;data.slow=true;
-  start("create");click("choose-crew1");
+  data.sources=[namedSource];data.truncated=true;data.slow=true;
+  team("roles");click("live-add");
   const later:Function[]=[];
   const schedule=cx.timer.after;
   try {
@@ -2971,11 +3349,12 @@ test("typing in a truncated source list gets a fresh ticket and ignores obsolete
     for (const read of later) read(cx);
   } finally {cx.timer.after=schedule;}
   expect(sent("team_sources")).toHaveLength(4);
-  expect(sent("team_sources")[2]).toMatchObject({...scope,origin:"p1",query:"second"});
+  expect(sent("team_sources")[2]).toMatchObject({...scope,query:"second"});
   expect(sent("team_sources")[2]).not.toHaveProperty("ticket");
   expect(sent("team_sources")[3]).toMatchObject({query:"second",ticket:"lookup"});
-  acceptSearch();click("create");
-  expect(sent("team_create")[0].sources.dev.id).toBe(data.sources[0].id);
+  acceptSearch();
+  view.form.rows[0].input.id.ref.set_value("qa2");click("form-save");
+  expect(sent("team_add")[0].sources).toEqual({qa2:{id:data.sources[0].id,mode:"resume"}});
 });
 
 function launchTemplate(extra:string[]=["--effort","high"]) {

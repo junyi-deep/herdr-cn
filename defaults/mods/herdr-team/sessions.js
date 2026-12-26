@@ -7,7 +7,8 @@ import { run } from "herdr";
 import { workspacePicker } from "./workspaces.js";
 import { creationOrigin } from "./workspace-scope.js";
 import { row, column, text, title, label, button, templateField } from "./controls.js";
-import { sourceArgs, sourcePickers } from "./session-sources.js";
+import { sourceArgs } from "./session-sources.js";
+import { batchBoard, initBatch } from "./session-batch.js";
 import { creationLaunch, creationOptions, resetLaunch } from "./launch-args.js";
 
 export const sessions = {
@@ -31,15 +32,20 @@ export const sessions = {
     this.resultsScroll.scroll_to_item(page.index-page.start);
   },
 
-  selectTemplate(crew) {
+  selectTemplate(crew,cx) {
+    this.batch?.close();
     resetLaunch(this);
     this.error = "";
     this.review = null;
     this.menu = null;
     this.created = null;
-    this.choice = crew;
+    // The runtime compares the full stored template, then applies only
+    // per-role overrides to the new team's private copy.
+    this.template = crew;
+    this.choice = crew && {...crew,members:crew.members.map(m=>({...m}))};
     this.sourceChoices = this.search = null;
     this.creationLayout = this.initPreview(crew);
+    if (crew?.members.length) initBatch(this,cx,creationOrigin(this));
     const name = this.entry.name.ref;
     const initial = this.draftName ?? crew?.name ?? "";
     name.set_value(initial);
@@ -56,22 +62,26 @@ export const sessions = {
     // A pending input event can outlive the workspace or the originating pane.
     const pane = creationOrigin(this);
     if (!pane) return this.fail("The workspace is unavailable.");
-    const template = this.choice || undefined;
+    const template = this.template || undefined;
+    const members = this.choice?.members || [];
+    const overrides = members.filter((m,i)=>m.agent!==template.members[i].agent);
     const launch = creationLaunch(this);
     if (!launch) return;
-    const sources = sourceArgs(this,this,template?.members || []);
+    const sources = sourceArgs(this,this,members);
     if (!sources) return;
     const scope = this.scope;
     this.launch({op:"team_create",...scope,origin:pane,name,template,...sources,...launch,
+      ...(overrides.length?{agent_overrides:Object.fromEntries(overrides.map(m=>[m.id,m.agent]))}:{}),
       ...this.creationLayoutArgs(),permission:this.permission},review,({id}) => {
       this.created = id;
+      this.batch?.close();
       resetLaunch(this);
       const same = this.options.space===scope.space;
       if (!same) {
         // Keep the original tab usable. It must never submit the previous
         // destination or a previous role's session when the user returns.
         this.scope = {space:this.options.space,project:this.options.project || ""};
-        this.choice = this.draftName = undefined;
+        this.template = this.choice = this.draftName = undefined;
         this.sourceChoices = this.search = this.creationLayout = null;
         this.permission = "collaboration";
         this.entry.query.ref.set_value("");
@@ -110,13 +120,13 @@ export const sessions = {
       return names.join(" · ");
     };
     const choice = crew?.name || l("Empty team");
-    return column().max_w(526).gap(14)
-      .child(row().justify_center().gap(9)
+    return column().max_w(this.batch?900:526).gap(this.batch?8:14)
+      .when(!this.batch,el=>el.child(row().justify_center().gap(9)
         .child(svg("mods/workspace-chrome/team.svg").size(22).flex_none().text_color(t.foreground))
-        .child(title(t,l("Create a team")).text_size(20).line_height("30px")))
+        .child(title(t,l("Create a team")).text_size(20).line_height("30px"))))
       .when(naming,el => el.child(h_flex().w_full().min_w(0).items_center().gap(8)
         .child(button(t,"change",choice,() => this.resetChoice(),"plain","chevron-left",l("Change template")+" · "+choice).px(6))
-        .when(crew?.members.length,el=>el.child(label(t,l("Members")+" · "+crew.members.length).flex_none()))))
+        .when(crew?.members.length && !this.smallRoles,el=>el.child(label(t,l("Members")+" · "+crew.members.length).flex_none()))))
       .child(column().gap(6)
         .child(templateField(t,input,prompt,naming)
           .when(!naming,el=>{
@@ -133,16 +143,16 @@ export const sessions = {
           "角色将在所选工作区启动，原模板中的目录和工作树保持不变。").whitespace_normal())))
       .when(naming,el => el.child(this.permissionPicker(t)))
       .when(crew?.members.length,el=>el.child(creationOptions(this,t,crew.members)))
-      .when(crew?.members.length,el=>el.child(sourcePickers(this,t,this,crew.members)))
+      .when(!!this.batch,el=>el.child(batchBoard(this,t)))
       .when(crew?.members.length,el => el.child(this.layoutPreview(t,this.creationLayout,crew.members)))
       .when(!naming,el => el.child(column().gap(4).p(5).rounded(12).border_1().border_color(t.border)
         .when(!options.length,box => box.child(label(t,this.data.crews.length ? l("No matches") : l("No template yet.")).p(8)))
         .child(column().id("cn-template-results").gap(gap).h(resultHeight).overflow_y_scrollbar().mode("hover").track_scroll(this.resultsScroll)
         .children(options.slice(page.start,page.end).map((c,i) =>
-          select("choose-"+c.id,c.name,"team",() => {
+          select("choose-"+c.id,c.name,"team",cx => {
             if (!currentPage()) return;
             this.cursor=page.start+i;
-            this.selectTemplate(c);
+            this.selectTemplate(c,cx);
           },page.index===page.start+i,summary(c.members))))
         .when(page.end>options.length,list=>list.child(select("empty",l("Empty team"),"plus",() => {
           if (!currentPage()) return;
@@ -156,13 +166,14 @@ export const sessions = {
   },
 
   resetChoice() {
+    this.batch?.close();
     resetLaunch(this);
     this.review = null;
     this.menu = null;
     this.permissionScope = null;
     const entered = this.entry.name.ref.value();
     this.draftName = entered && entered !== this.choice?.name ? entered : undefined;
-    this.choice = undefined;
+    this.template = this.choice = undefined;
     this.sourceChoices = this.search = this.creationLayout = null;
     this.seekTemplate(this.cursor);
     this.error = "";
